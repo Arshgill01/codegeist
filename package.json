@@ -1,0 +1,31 @@
+{
+  "name": "codegeist-2026-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Codegeist 2026 research dossier, direction strategy, and Atlassian Forge scaffold",
+  "engines": {
+    "node": "^22.23.4 || ^24.22.1 || >=26.12.1"
+  },
+  "scripts": {
+    "forge:check": "./scripts/forge-env.sh --check",
+    "forge:whoami": "./scripts/forge-env.sh whoami",
+    "forge:dev-spaces": "./scripts/forge-env.sh developer-spaces list",
+    "forge:site:provision": "./scripts/forge-env.sh site provision",
+    "forge:skills:status": "./scripts/forge-env.sh skills status",
+    "forge:skills:install": "./scripts/forge-env.sh skills install --scope project --no-mcp",
+    "app:ci": "npm --prefix app ci",
+    "app:install-deps": "npm --prefix app install",
+    "app:typecheck": "npm --prefix app run typecheck",
+    "app:validate:manifest": "node scripts/validate-manifest.mjs",
+    "app:check:bundle": "node scripts/check-bundle.mjs",
+    "app:verify": "npm run app:typecheck && npm run app:validate:manifest && npm run app:check:bundle",
+    "app:lint": "cd app && ../scripts/forge-env.sh lint",
+    "app:register": "cd app && ../scripts/forge-env.sh register",
+    "app:deploy": "cd app && ../scripts/forge-env.sh deploy",
+    "app:deploy:prod": "cd app && ../scripts/forge-env.sh deploy -e production",
+    "app:install:demo": "cd app && ../scripts/forge-env.sh install --demo-site",
+    "app:install": "cd app && ../scripts/forge-env.sh install",
+    "app:tunnel": "cd app && ../scripts/forge-env.sh tunnel",
+    "app:eligibility": "cd app && ../scripts/forge-env.sh eligibility"
+  }
+}
