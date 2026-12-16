@@ -50,4 +50,5 @@
 | `npm run app:validate:manifest` (`@forge/manifest@13.10.0`) | ✅ PASS (0 errors) |
 | `npm run app:check:bundle` (`@forge/bundler` Webpack + `ts-loader`) | ✅ PASS (`index.cjs` emitted, 0 errors, 0 warnings) |
 | `handleInspectContext` edge-case harness (non-string, transport error, auth-challenge rethrow, invalid JSON, `{}`, moved issue canonical key, HTTP 401/403/404/429/500) | ✅ PASS |
-| Authenticated `forge login`, `forge site provision`, `forge register`, `forge lint`, `forge deploy`, `forge install --demo-site`, external MCP `tools/call` | ⏳ Pending user Atlassian credentials |
+| Authenticated `forge login`, Developer Space creation, `forge register`, `forge lint` (with `app.rovo`), `forge deploy` (v2.1.0), `forge eligibility` (Runs on Atlassian), `forge site provision`, `forge install --demo-site` (`one-atlas-xgjj.atlassian.net`) | ✅ PASS (`No issues found`, Runs on Atlassian eligible, installed in Jira) |
+| Interactive Rovo Chat action invocation + external MCP `tools/call` (requires browser admin toggle) | ⏳ Ready to test on `https://one-atlas-xgjj.atlassian.net` |

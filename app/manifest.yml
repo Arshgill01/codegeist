@@ -1,24 +1,29 @@
 # Domain-agnostic Codegeist 2026 Forge starter manifest.
-# Run `npm run app:register` from the repository root once after `forge login`
-# to replace the placeholder app.id with your registered Forge App ARI.
-# Note: Before Dec 22 / Jan 5, 2027 enforcement, test adding `app.rovo` metadata
-# via authenticated `forge lint` / `forge deploy` (see docs/02).
+# Registered to Developer Space "Codegeist 2026" (app.id bound below).
 app:
-  id: ari:cloud:ecosystem::app/00000000-0000-0000-0000-000000000000
+  id: ari:cloud:ecosystem::app/64d133bf-e1f1-4b5f-ae85-a8a1ee9701b3
   runtime:
     name: nodejs24.x
+  rovo:
+    tag: cg26
+    description: Inspects verified Jira work item context via Rovo agent, skill, and MCP tools.
+    keywords:
+      - jira
+      - context
+      - inspection
 
 modules:
   rovo:agent:
     - key: context-starter-agent
       name: Context Inspector
-      description: Inspects Jira work item metadata under the calling user's permissions and reports verified fields.
+      description: Inspects Jira work item metadata under the calling user's
+        permissions and reports verified fields.
       prompt: >
         You inspect Jira work items using the `inspect-context` action and the
         `context-workflow` skill. Ask the user for a Jira issue key if none is
         provided. Report only fields returned by the tool, clearly distinguish
-        missing or inaccessible data from verified values, and surface structured
-        errors verbatim when an inspection fails.
+        missing or inaccessible data from verified values, and surface
+        structured errors verbatim when an inspection fails.
       conversationStarters:
         - "Inspect a Jira issue key I provide and report its verified fields"
       actions:
@@ -45,7 +50,8 @@ modules:
       name: Inspect Jira issue context
       function: context-action-fn
       actionVerb: GET
-      description: Fetches verified summary, status, type, priority, and assignee for a Jira issue key under the calling user's permissions.
+      description: Fetches verified summary, status, type, priority, and assignee for
+        a Jira issue key under the calling user's permissions.
       inputs:
         issueKey:
           title: Issue key

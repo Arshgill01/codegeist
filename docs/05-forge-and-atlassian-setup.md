@@ -9,12 +9,17 @@
   - Forge MCP: `https://mcp.atlassian.com/v1/forge/mcp`
   - Atlassian Design System MCP (`ads-mcp`): `https://mcp.atlassian.com/v1/ads/public/mcp`
 
-### Author Machine Snapshot (Dec 16, 2026)
+### Author Machine & Live Atlassian Snapshot (Dec 16, 2026)
 - Local Node LTS: `v24.22.3` (via `$NVM_DIR`, avoiding Homebrew Node `v26.8.2` which falls below `>=26.12.1`).
 - Installed `@forge/cli`: `16.1.0` (bundling `@forge/manifest@13.10.0`; npm registry already publishes `16.2.0` — upgrade before final deploy via `npm install -g @forge/cli@latest` under Node 24).
 - T3 Code project MCP servers registered: `forge` and `ads-mcp`.
 - GitHub CLI (`gh`) authenticated as `Arshgill01` (`origin` → `https://github.com/Arshgill01/codegeist.git`).
-- Still pending user credentials: `forge login`, `forge site provision`, `npm run app:register`.
+- Forge CLI authenticated (`forge whoami` verified).
+- Atlassian Developer Space: `Codegeist 2026` (`45a5128e-46dc-47ce-a114-b3193639cc4c`).
+- Registered Forge App: `codegeist-2026-starter` (`ari:cloud:ecosystem::app/64d133bf-e1f1-4b5f-ae85-a8a1ee9701b3`).
+  - Developer Console: `https://developer.atlassian.com/console/myapps/64d133bf-e1f1-4b5f-ae85-a8a1ee9701b3/overview`
+  - External MCP endpoint (after enabling per-app tool exposure in Atlassian Admin): `https://mcp.atlassian.com/forge/64d133bf-e1f1-4b5f-ae85-a8a1ee9701b3`
+- Enterprise Demo Site (Rovo-enabled): `https://one-atlas-xgjj.atlassian.net` (`development` v2.1.0 deployed, **Runs on Atlassian** eligible, installed in Jira).
 
 ---
 

@@ -23,9 +23,10 @@
     "app:register": "cd app && ../scripts/forge-env.sh register",
     "app:deploy": "cd app && ../scripts/forge-env.sh deploy",
     "app:deploy:prod": "cd app && ../scripts/forge-env.sh deploy -e production",
-    "app:install:demo": "cd app && ../scripts/forge-env.sh install --demo-site",
+    "app:install:demo": "cd app && ../scripts/forge-env.sh install --demo-site -p jira -e development",
     "app:install": "cd app && ../scripts/forge-env.sh install",
     "app:tunnel": "cd app && ../scripts/forge-env.sh tunnel",
-    "app:eligibility": "cd app && ../scripts/forge-env.sh eligibility"
+    "app:eligibility": "cd app && ../scripts/forge-env.sh eligibility -e development",
+    "app:eligibility:prod": "cd app && ../scripts/forge-env.sh eligibility -e production"
   }
 }
