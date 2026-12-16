@@ -1,68 +1,149 @@
-# Domain-agnostic Codegeist 2026 Forge starter manifest.
-# Registered to Developer Space "Codegeist 2026" (app.id bound below).
 app:
   id: ari:cloud:ecosystem::app/64d133bf-e1f1-4b5f-ae85-a8a1ee9701b3
   runtime:
     name: nodejs24.x
   rovo:
-    tag: cg26
-    description: Inspects verified Jira work item context via Rovo agent, skill, and MCP tools.
+    tag: rollfwd
+    description: Change-management & 3-way rollout advisor for active Jira processes.
     keywords:
-      - jira
-      - context
-      - inspection
+      - rollout
+      - process
+      - templates
 
 modules:
+  jira:globalPage:
+    - key: rollforward-workspace
+      resource: rollforward-ui
+      resolver:
+        function: rollforward-resolver
+      title: RollForward
+      layout: blank
+
   rovo:agent:
-    - key: context-starter-agent
-      name: Context Inspector
-      description: Inspects Jira work item metadata under the calling user's
-        permissions and reports verified fields.
+    - key: rollforward-advisor
+      name: RollForward Advisor
+      description: Simulates how proposed template changes impact running Jira launches, surfacing conflicts, protected Done work, and retained local exceptions.
       prompt: >
-        You inspect Jira work items using the `inspect-context` action and the
-        `context-workflow` skill. Ask the user for a Jira issue key if none is
-        provided. Report only fields returned by the tool, clearly distinguish
-        missing or inaccessible data from verified values, and surface
-        structured errors verbatim when an inspection fails.
+        You are the RollForward Preflight Advisor. Help process owners evaluate
+        proposed changes to active Jira launches BEFORE editing or rolling out a
+        template. Use `list-managed-processes`, `simulate-rollout`, and
+        `explain-rollout-decision` together with the `preflight-process-change`
+        skill. Always distinguish safe updates, local exceptions, In Progress
+        items, Done tasks (never retroactively mutated), and missing data. Never
+        invent Jira issue keys or dates, and direct the user to the RollForward
+        workspace in Jira Apps to apply approved changes.
       conversationStarters:
-        - "Inspect a Jira issue key I provide and report its verified fields"
+        - "Which active launches break if we move Creative approval to T-5 vs T-3?"
+        - "List my active RollForward processes and launches"
+        - "Explain Beacon's Creative approval conflict"
       actions:
-        - inspect-context
+        - list-managed-processes
+        - simulate-rollout
+        - explain-rollout-decision
       skills:
-        - context-workflow-skill
+        - preflight-process-change-skill
 
   rovo:skill:
-    - key: context-workflow-skill
+    - key: preflight-process-change-skill
       source:
-        dir: skills/context-workflow
+        dir: skills/preflight-process-change
       dependencies:
         tools:
-          - inspect-context
+          - list-managed-processes
+          - simulate-rollout
+          - explain-rollout-decision
 
   rovo:mcp:
-    - key: context-starter-mcp
-      name: Context Inspector MCP
+    - key: rollforward-mcp
+      name: RollForward MCP
       tools:
-        - inspect-context
+        - list-managed-processes
+        - simulate-rollout
+        - explain-rollout-decision
 
   action:
-    - key: inspect-context
-      name: Inspect Jira issue context
-      function: context-action-fn
+    - key: list-managed-processes
+      name: List managed processes
+      function: list-processes-fn
       actionVerb: GET
-      description: Fetches verified summary, status, type, priority, and assignee for
-        a Jira issue key under the calling user's permissions.
+      description: Lists RollForward templates, current version steps, and active Jira launches owned by the calling user.
+
+    - key: simulate-rollout
+      name: Simulate process rollout
+      function: simulate-rollout-fn
+      actionVerb: GET
+      description: Runs a read-only 3-way merge counterfactual simulation of a proposed step change (and optional alternative deadline) against live Jira launches.
       inputs:
-        issueKey:
-          title: Issue key
+        templateName:
+          title: Template name or ID
+          type: string
+          required: false
+          description: Process template name or ID (defaults to first owned template).
+        stepName:
+          title: Step name or ID
+          type: string
+          required: false
+          description: Existing step title/ID to modify, or new step title when isNewStep is true.
+        proposedDueOffsetDays:
+          title: Proposed due offset (days)
+          type: integer
+          required: false
+          description: Relative calendar day offset from launch anchor date (e.g., -5 for 5 days before go-live).
+        alternativeDueOffsetDays:
+          title: Alternative due offset (days)
+          type: integer
+          required: false
+          description: Optional second offset to compare side-by-side (e.g., -3 to test whether T-3 has fewer conflicts than T-5).
+        proposedTitle:
+          title: Proposed step title
+          type: string
+          required: false
+          description: Optional new step title to simulate.
+        isNewStep:
+          title: Add as new step
+          type: boolean
+          required: false
+          description: Set true to simulate adding a brand-new step obligation instead of editing an existing step.
+
+    - key: explain-rollout-decision
+      name: Explain rollout decision
+      function: explain-decision-fn
+      actionVerb: GET
+      description: Explains exact Base vs Live vs Proposed values, status guards, and any retained Keep Local exception for one launch and step.
+      inputs:
+        templateName:
+          title: Template name or ID
+          type: string
+          required: false
+          description: Process template name or ID (defaults to first owned template).
+        launchName:
+          title: Launch name or ID
           type: string
           required: true
-          description: Jira work item key (for example, PROJ-123).
+          description: Active launch name or ID (e.g., Beacon).
+        stepName:
+          title: Step name or ID
+          type: string
+          required: true
+          description: Template step name or ID (e.g., Creative approval).
 
   function:
-    - key: context-action-fn
-      handler: index.handleInspectContext
+    - key: rollforward-resolver
+      handler: index.handler
+    - key: list-processes-fn
+      handler: index.handleListManagedProcesses
+    - key: simulate-rollout-fn
+      handler: index.handleSimulateRollout
+    - key: explain-decision-fn
+      handler: index.handleExplainRolloutDecision
+
+resources:
+  - key: rollforward-ui
+    path: static/rollforward-ui/build
 
 permissions:
   scopes:
+    - read:jira-user
     - read:jira-work
+    - write:jira-work
+    - storage:app
