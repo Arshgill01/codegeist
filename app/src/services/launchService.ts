@@ -6,6 +6,7 @@ import {
   type CompatibleProjectDestination,
   createBoundIssue,
   deleteExampleIssueIfSafe,
+  discoverCompatibleProjectById,
   discoverCompatibleProjects,
   getCurrentCaller,
   patchJiraIssue,
@@ -221,16 +222,11 @@ export interface SeedExampleResult {
  */
 export async function seedAgencyExampleWorkspace(projectId?: string): Promise<SeedExampleResult> {
   const caller = await getCurrentCaller();
-  const destinations = await discoverCompatibleProjects();
-  if (destinations.length === 0) {
-    throw new Error(
-      'No compatible Jira project found (need a non-JSM project where you have Browse, Create, and Edit permissions with a standard work item type).',
-    );
-  }
 
   let destination: CompatibleProjectDestination;
   if (projectId && projectId.trim()) {
-    const matched = destinations.find((d) => d.projectId === projectId.trim());
+    // Fast single-project compatibility check (~0.7s instead of scanning 10 projects)
+    const matched = await discoverCompatibleProjectById(projectId.trim());
     if (!matched) {
       throw new Error(
         `Selected Jira project "${projectId}" is not compatible or accessible. Refresh projects and select a valid destination.`,
@@ -238,6 +234,12 @@ export async function seedAgencyExampleWorkspace(projectId?: string): Promise<Se
     }
     destination = matched;
   } else {
+    const destinations = await discoverCompatibleProjects();
+    if (destinations.length === 0) {
+      throw new Error(
+        'No compatible Jira project found (need a non-JSM project where you have Browse, Create, and Edit permissions with a standard work item type).',
+      );
+    }
     // discoverCompatibleProjects already prioritizes due-date-capable projects first
     destination = destinations[0];
   }
@@ -446,13 +448,17 @@ export async function publishExampleLegalV2(templateId: string): Promise<{
 }
 
 /**
- * Controlled cleanup strictly restricted to `isExample: true` templates/launches.
+ * Bounded, resumable cleanup strictly restricted to `isExample: true` templates/launches.
+ * - Processes up to `maxIssuesPerBatch` (default 6) bindings per call in parallel waves of 3
+ *   so cleanup finishes well within Forge's 25-second UI resolver timeout even for large workspaces.
  * - Refuses to delete Jira issues that acquired subtasks or links.
  * - Retains binding + launch + template records whenever an issue is kept, fails to delete, or non-example launches exist (fixes H11).
  */
-export async function cleanupExampleWorkspaces(): Promise<{
+export async function cleanupExampleWorkspaces(maxIssuesPerBatch = 6): Promise<{
   deletedTemplates: number;
   deletedIssues: number;
+  remainingIssues: number;
+  done: boolean;
   keptWarnings: string[];
 }> {
   const caller = await getCurrentCaller();
@@ -461,6 +467,9 @@ export async function cleanupExampleWorkspaces(): Promise<{
     (t) => t.isExample && t.ownerAccountId === caller.accountId,
   );
 
+  const budget = Math.max(1, Math.min(maxIssuesPerBatch, 9));
+  let processedBindings = 0;
+  let remainingIssues = 0;
   let deletedTemplates = 0;
   let deletedIssues = 0;
   const keptWarnings: string[] = [];
@@ -484,28 +493,51 @@ export async function cleanupExampleWorkspaces(): Promise<{
         continue;
       }
 
-      let launchHasRetainedBindings = false;
+      const activeEntries: Array<{ stepId: string; binding: StepBinding }> = [];
+      const emptyStepIds: string[] = [];
       for (const stepId of allStepIds) {
-        const binding = bindings.get(`${launch.id}::${stepId}`);
-        if (!binding) {
-          await deleteBindingRecord(launch.id, stepId);
-          continue;
-        }
-        const del = await deleteExampleIssueIfSafe(binding.issueId, caller.siteBaseUrl);
-        if (del.deleted) {
-          deletedIssues += 1;
-          await deleteBindingRecord(launch.id, stepId);
-        } else {
-          launchHasRetainedBindings = true;
-          keptWarnings.push(
-            del.skippedReason ?? del.error ?? `Kept ${binding.issueKey}; deletion did not complete.`,
-          );
+        const b = bindings.get(`${launch.id}::${stepId}`);
+        if (b) activeEntries.push({ stepId, binding: b });
+        else emptyStepIds.push(stepId);
+      }
+
+      const remainingBudget = budget - processedBindings;
+      const toProcessNow = remainingBudget > 0 ? activeEntries.slice(0, remainingBudget) : [];
+      const deferredCount = activeEntries.length - toProcessNow.length;
+      remainingIssues += deferredCount;
+
+      let launchHasRetainedBindings = deferredCount > 0;
+
+      // Process this launch's batch slice in parallel waves of 3 (~1.5s per wave)
+      for (let i = 0; i < toProcessNow.length; i += 3) {
+        const wave = toProcessNow.slice(i, i + 3);
+        const results = await Promise.all(
+          wave.map(async ({ stepId, binding }) => {
+            const del = await deleteExampleIssueIfSafe(binding.issueId, caller.siteBaseUrl);
+            if (del.deleted) {
+              await deleteBindingRecord(launch.id, stepId);
+            }
+            return { binding, del };
+          }),
+        );
+        processedBindings += wave.length;
+
+        for (const { binding, del } of results) {
+          if (del.deleted) {
+            deletedIssues += 1;
+          } else {
+            launchHasRetainedBindings = true;
+            keptWarnings.push(
+              del.skippedReason ?? del.error ?? `Kept ${binding.issueKey}; deletion did not complete.`,
+            );
+          }
         }
       }
 
       if (launchHasRetainedBindings) {
         templateHasRetainedLaunches = true;
       } else {
+        await Promise.all(emptyStepIds.map((stepId) => deleteBindingRecord(launch.id, stepId)));
         await deleteLaunchRecord(launch);
       }
     }
@@ -516,5 +548,11 @@ export async function cleanupExampleWorkspaces(): Promise<{
     }
   }
 
-  return { deletedTemplates, deletedIssues, keptWarnings };
+  return {
+    deletedTemplates,
+    deletedIssues,
+    remainingIssues,
+    done: remainingIssues === 0,
+    keptWarnings,
+  };
 }

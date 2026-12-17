@@ -41,6 +41,7 @@ export interface LiveIssueFetchResult {
 export interface JiraClient {
   getCurrentCaller(): Promise<JiraCallerInfo>;
   discoverCompatibleProjects(): Promise<CompatibleProjectDestination[]>;
+  discoverCompatibleProjectById(projectId: string): Promise<CompatibleProjectDestination | null>;
   createBoundIssue(params: {
     projectId: string;
     issueTypeId: string;
@@ -219,6 +220,106 @@ const BULK_FIELDS = [
   'issuelinks',
 ];
 
+async function inspectProjectCompatibility(project: {
+  id: string;
+  key: string;
+  name?: string;
+  projectTypeKey?: string;
+  archived?: boolean;
+}): Promise<CompatibleProjectDestination | null> {
+  if (project.archived || project.projectTypeKey === 'service_desk') {
+    return null;
+  }
+  const projectId = project.id;
+  const projectKey = project.key;
+  const projectName = project.name ?? projectKey;
+  const projectTypeKey = project.projectTypeKey ?? 'unknown';
+
+  const permRes = await api
+    .asUser()
+    .requestJira(
+      route`/rest/api/3/mypermissions?projectId=${projectId}&permissions=BROWSE_PROJECTS,CREATE_ISSUES,EDIT_ISSUES,SCHEDULE_ISSUES,TRANSITION_ISSUES`,
+      { headers: { Accept: 'application/json' } },
+    );
+
+  if (!permRes.ok) return null;
+  const permData = (await permRes.json()) as {
+    permissions?: Record<string, { havePermission?: boolean }>;
+  };
+  const perms = permData.permissions ?? {};
+  if (
+    !perms.BROWSE_PROJECTS?.havePermission ||
+    !perms.CREATE_ISSUES?.havePermission ||
+    !perms.EDIT_ISSUES?.havePermission
+  ) {
+    return null;
+  }
+
+  const canSchedule = Boolean(perms.SCHEDULE_ISSUES?.havePermission);
+  const canTransition = Boolean(perms.TRANSITION_ISSUES?.havePermission);
+
+  const typesRes = await api
+    .asUser()
+    .requestJira(route`/rest/api/3/issue/createmeta/${projectId}/issuetypes?maxResults=50`, {
+      headers: { Accept: 'application/json' },
+    });
+  if (!typesRes.ok) return null;
+
+  const typesData = (await typesRes.json()) as {
+    issueTypes?: Array<{ id?: string; name?: string; subtask?: boolean; hierarchyLevel?: number }>;
+    values?: Array<{ id?: string; name?: string; subtask?: boolean; hierarchyLevel?: number }>;
+  };
+
+  const rawTypes = typesData.issueTypes ?? typesData.values ?? [];
+  const baseTypes = rawTypes.filter(
+    (t) => t.id && !t.subtask && (t.hierarchyLevel === 0 || t.hierarchyLevel === undefined),
+  );
+  baseTypes.sort((a, b) => {
+    const aTask = (a.name ?? '').toLowerCase() === 'task' ? 0 : 1;
+    const bTask = (b.name ?? '').toLowerCase() === 'task' ? 0 : 1;
+    return aTask - bTask;
+  });
+
+  for (const issueType of baseTypes.slice(0, 6)) {
+    const fields = await fetchAllCreatemetaFields(projectId, issueType.id!);
+    if (!fields) continue;
+
+    const unsupportedRequired = fields.filter((f) => {
+      const fid = f.fieldId ?? f.key ?? '';
+      return Boolean(f.required) && !f.hasDefaultValue && !STANDARD_REQUIRED_FIELDS.has(fid);
+    });
+    if (unsupportedRequired.length > 0) continue;
+
+    const hasDueDateField = fields.some((f) => (f.fieldId ?? f.key) === 'duedate');
+    const supportsDueDate = canSchedule && hasDueDateField;
+    const warnings: string[] = [];
+    if (!canSchedule) {
+      warnings.push('User lacks SCHEDULE_ISSUES permission in this project; due dates disabled.');
+    } else if (!hasDueDateField) {
+      warnings.push(
+        `Issue type "${issueType.name}" did not advertise duedate in create metadata; due dates conservatively disabled.`,
+      );
+    }
+    if (!canTransition) {
+      warnings.push('User lacks TRANSITION_ISSUES permission; Done example step requires manual transition.');
+    }
+
+    return {
+      projectId,
+      projectKey,
+      projectName,
+      projectTypeKey,
+      issueTypeId: issueType.id!,
+      issueTypeName: issueType.name ?? 'Work Item',
+      supportsDueDate,
+      canTransition,
+      warnings,
+    };
+  }
+
+  return null;
+}
+
 const realJiraClient: JiraClient = {
   async getCurrentCaller(): Promise<JiraCallerInfo> {
     const res = await api
@@ -242,6 +343,32 @@ const realJiraClient: JiraClient = {
       displayName: data.displayName ?? 'Jira User',
       siteBaseUrl: extractSiteBaseUrl(data.self),
     };
+  },
+
+  async discoverCompatibleProjectById(
+    projectId: string,
+  ): Promise<CompatibleProjectDestination | null> {
+    const res = await api
+      .asUser()
+      .requestJira(route`/rest/api/3/project/${projectId}`, {
+        headers: { Accept: 'application/json' },
+      });
+    if (!res.ok) return null;
+    const proj = (await res.json()) as {
+      id?: string;
+      key?: string;
+      name?: string;
+      projectTypeKey?: string;
+      archived?: boolean;
+    };
+    if (!proj.id || !proj.key) return null;
+    return inspectProjectCompatibility({
+      id: proj.id,
+      key: proj.key,
+      name: proj.name,
+      projectTypeKey: proj.projectTypeKey,
+      archived: proj.archived,
+    });
   },
 
   async discoverCompatibleProjects(): Promise<CompatibleProjectDestination[]> {
@@ -276,94 +403,23 @@ const realJiraClient: JiraClient = {
     });
 
     const destinations: CompatibleProjectDestination[] = [];
-
-    for (const project of candidates.slice(0, 10)) {
-      const projectId = project.id!;
-      const projectKey = project.key!;
-      const projectName = project.name ?? projectKey;
-      const projectTypeKey = project.projectTypeKey ?? 'unknown';
-
-      const permRes = await api
-        .asUser()
-        .requestJira(
-          route`/rest/api/3/mypermissions?projectId=${projectId}&permissions=BROWSE_PROJECTS,CREATE_ISSUES,EDIT_ISSUES,SCHEDULE_ISSUES,TRANSITION_ISSUES`,
-          { headers: { Accept: 'application/json' } },
-        );
-
-      if (!permRes.ok) continue;
-      const permData = (await permRes.json()) as {
-        permissions?: Record<string, { havePermission?: boolean }>;
-      };
-      const perms = permData.permissions ?? {};
-      if (
-        !perms.BROWSE_PROJECTS?.havePermission ||
-        !perms.CREATE_ISSUES?.havePermission ||
-        !perms.EDIT_ISSUES?.havePermission
-      ) {
-        continue;
-      }
-
-      const canSchedule = Boolean(perms.SCHEDULE_ISSUES?.havePermission);
-      const canTransition = Boolean(perms.TRANSITION_ISSUES?.havePermission);
-
-      const typesRes = await api
-        .asUser()
-        .requestJira(route`/rest/api/3/issue/createmeta/${projectId}/issuetypes?maxResults=50`, {
-          headers: { Accept: 'application/json' },
-        });
-      if (!typesRes.ok) continue;
-
-      const typesData = (await typesRes.json()) as {
-        issueTypes?: Array<{ id?: string; name?: string; subtask?: boolean; hierarchyLevel?: number }>;
-        values?: Array<{ id?: string; name?: string; subtask?: boolean; hierarchyLevel?: number }>;
-      };
-
-      const rawTypes = typesData.issueTypes ?? typesData.values ?? [];
-      const baseTypes = rawTypes.filter(
-        (t) => t.id && !t.subtask && (t.hierarchyLevel === 0 || t.hierarchyLevel === undefined),
+    const slice = candidates.slice(0, 10);
+    // Inspect projects in parallel waves of 4 for snappy onboarding
+    for (let i = 0; i < slice.length; i += 4) {
+      const wave = slice.slice(i, i + 4);
+      const checked = await Promise.all(
+        wave.map((p) =>
+          inspectProjectCompatibility({
+            id: p.id!,
+            key: p.key!,
+            name: p.name,
+            projectTypeKey: p.projectTypeKey,
+            archived: p.archived,
+          }),
+        ),
       );
-      baseTypes.sort((a, b) => {
-        const aTask = (a.name ?? '').toLowerCase() === 'task' ? 0 : 1;
-        const bTask = (b.name ?? '').toLowerCase() === 'task' ? 0 : 1;
-        return aTask - bTask;
-      });
-
-      for (const issueType of baseTypes.slice(0, 6)) {
-        const fields = await fetchAllCreatemetaFields(projectId, issueType.id!);
-        if (!fields) continue;
-
-        const unsupportedRequired = fields.filter((f) => {
-          const fid = f.fieldId ?? f.key ?? '';
-          return Boolean(f.required) && !f.hasDefaultValue && !STANDARD_REQUIRED_FIELDS.has(fid);
-        });
-        if (unsupportedRequired.length > 0) continue;
-
-        const hasDueDateField = fields.some((f) => (f.fieldId ?? f.key) === 'duedate');
-        const supportsDueDate = canSchedule && hasDueDateField;
-        const warnings: string[] = [];
-        if (!canSchedule) {
-          warnings.push('User lacks SCHEDULE_ISSUES permission in this project; due dates disabled.');
-        } else if (!hasDueDateField) {
-          warnings.push(
-            `Issue type "${issueType.name}" did not advertise duedate in create metadata; due dates conservatively disabled.`,
-          );
-        }
-        if (!canTransition) {
-          warnings.push('User lacks TRANSITION_ISSUES permission; Done example step requires manual transition.');
-        }
-
-        destinations.push({
-          projectId,
-          projectKey,
-          projectName,
-          projectTypeKey,
-          issueTypeId: issueType.id!,
-          issueTypeName: issueType.name ?? 'Work Item',
-          supportsDueDate,
-          canTransition,
-          warnings,
-        });
-        break;
+      for (const d of checked) {
+        if (d) destinations.push(d);
       }
     }
 
@@ -567,58 +623,85 @@ const realJiraClient: JiraClient = {
   },
 
   async transitionIssueToDoneIfPossible(issueId: string) {
-    const res = await api
-      .asUser()
-      .requestJira(route`/rest/api/3/issue/${issueId}/transitions?expand=transitions.fields`, {
-        headers: { Accept: 'application/json' },
+    // Walks up to 6 zero-required-fields transitions so multi-stage Business workflows
+    // (e.g. To Do -> Planning -> Ready for review -> In Review -> Accepted -> Complete) reach Done automatically.
+    const visitedStatusIds = new Set<string>();
+
+    for (let hop = 0; hop < 6; hop += 1) {
+      const res = await api
+        .asUser()
+        .requestJira(route`/rest/api/3/issue/${issueId}/transitions?expand=transitions.fields`, {
+          headers: { Accept: 'application/json' },
+        });
+
+      if (!res.ok) {
+        return { transitioned: false, note: `Could not read transitions (HTTP ${res.status}).` };
+      }
+
+      const data = (await res.json()) as {
+        transitions?: Array<{
+          id?: string;
+          name?: string;
+          to?: { id?: string; name?: string; statusCategory?: { key?: string } };
+          fields?: Record<string, { required?: boolean; hasDefaultValue?: boolean }>;
+        }>;
+      };
+
+      const safeTransitions = (data.transitions ?? []).filter((t) => {
+        if (!t.id) return false;
+        const reqFields = Object.values(t.fields ?? {}).filter(
+          (f) => f.required && !f.hasDefaultValue,
+        );
+        return reqFields.length === 0;
       });
 
-    if (!res.ok) {
-      return { transitioned: false, note: `Could not read transitions (HTTP ${res.status}).` };
+      const directDone = safeTransitions.find((t) => t.to?.statusCategory?.key === 'done');
+      const nextStep =
+        directDone ??
+        safeTransitions.find(
+          (t) =>
+            t.to?.statusCategory?.key === 'indeterminate' &&
+            t.to?.id &&
+            !visitedStatusIds.has(t.to.id),
+        );
+
+      if (!nextStep?.id) {
+        return {
+          transitioned: false,
+          note: 'Workflow has no zero-required-field path to Done; move Cedar approval to Done manually to test Done protection.',
+        };
+      }
+
+      if (nextStep.to?.id) {
+        visitedStatusIds.add(nextStep.to.id);
+      }
+
+      const execRes = await api.asUser().requestJira(route`/rest/api/3/issue/${issueId}/transitions`, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ transition: { id: nextStep.id } }),
+      });
+
+      if (!execRes.ok) {
+        const detail = await readErrorBody(execRes);
+        return {
+          transitioned: false,
+          note: `Transition "${nextStep.name ?? nextStep.id}" rejected (HTTP ${execRes.status}): ${detail}`,
+        };
+      }
+
+      if (nextStep.to?.statusCategory?.key === 'done') {
+        return { transitioned: true, statusName: nextStep.to?.name ?? nextStep.name ?? 'Done' };
+      }
     }
 
-    const data = (await res.json()) as {
-      transitions?: Array<{
-        id?: string;
-        name?: string;
-        to?: { name?: string; statusCategory?: { key?: string } };
-        fields?: Record<string, { required?: boolean; hasDefaultValue?: boolean }>;
-      }>;
+    return {
+      transitioned: false,
+      note: 'Workflow required more than 6 steps to reach Done; move Cedar approval to Done manually to test Done protection.',
     };
-
-    const candidate = (data.transitions ?? []).find((t) => {
-      if (!t.id || t.to?.statusCategory?.key !== 'done') return false;
-      const reqFields = Object.values(t.fields ?? {}).filter(
-        (f) => f.required && !f.hasDefaultValue,
-      );
-      return reqFields.length === 0;
-    });
-
-    if (!candidate?.id) {
-      return {
-        transitioned: false,
-        note: 'Workflow has no direct Done transition without required fields; move Cedar approval to Done manually to test Done protection.',
-      };
-    }
-
-    const execRes = await api.asUser().requestJira(route`/rest/api/3/issue/${issueId}/transitions`, {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ transition: { id: candidate.id } }),
-    });
-
-    if (!execRes.ok) {
-      const detail = await readErrorBody(execRes);
-      return {
-        transitioned: false,
-        note: `Done transition rejected (HTTP ${execRes.status}): ${detail}`,
-      };
-    }
-
-    return { transitioned: true, statusName: candidate.to?.name ?? candidate.name ?? 'Done' };
   },
 
   async deleteExampleIssueIfSafe(issueId: string, siteBaseUrl: string | null) {
@@ -665,6 +748,9 @@ export const getCurrentCaller: JiraClient['getCurrentCaller'] = (...args) =>
   activeJiraClient.getCurrentCaller(...args);
 export const discoverCompatibleProjects: JiraClient['discoverCompatibleProjects'] = (...args) =>
   activeJiraClient.discoverCompatibleProjects(...args);
+export const discoverCompatibleProjectById: JiraClient['discoverCompatibleProjectById'] = (
+  ...args
+) => activeJiraClient.discoverCompatibleProjectById(...args);
 export const createBoundIssue: JiraClient['createBoundIssue'] = (...args) =>
   activeJiraClient.createBoundIssue(...args);
 export const bulkFetchLiveIssues: JiraClient['bulkFetchLiveIssues'] = (...args) =>

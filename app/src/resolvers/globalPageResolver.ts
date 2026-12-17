@@ -2,6 +2,7 @@ import Resolver from '@forge/resolver';
 import type { AuditReceipt, ConflictResolutionChoice, Launch } from '../domain/types';
 import {
   type CompatibleProjectDestination,
+  discoverCompatibleProjectById,
   discoverCompatibleProjects,
   getCurrentCaller,
 } from '../jira/jiraAdapter';
@@ -99,8 +100,10 @@ resolver.define('stageExampleLegalV2', async ({ payload }) => {
   return { published, plan };
 });
 
-resolver.define('cleanupExampleWorkspaces', async () => {
-  return cleanupExampleWorkspaces();
+resolver.define('cleanupExampleWorkspaces', async ({ payload }) => {
+  const maxIssuesPerBatch =
+    typeof payload?.maxIssuesPerBatch === 'number' ? payload.maxIssuesPerBatch : 6;
+  return cleanupExampleWorkspaces(maxIssuesPerBatch);
 });
 
 resolver.define('createTemplate', async ({ payload }) => {
@@ -129,20 +132,15 @@ resolver.define('publishTemplateVersion', async ({ payload }) => {
 
 resolver.define('createLaunch', async ({ payload }) => {
   const caller = await getCurrentCaller();
-  const destinations = await discoverCompatibleProjects();
-  if (destinations.length === 0) {
-    throw new Error('No compatible Jira project found for launch creation.');
-  }
-
   const requestedProjectId =
     typeof payload?.projectId === 'string' && payload.projectId.trim()
       ? payload.projectId.trim()
       : undefined;
 
-  // Fix H5: never silently fall back to destinations[0] when user explicitly chose a project
+  // Fix H5 + fast single-project inspection: never silently fall back when user explicitly chose a project
   let destination: CompatibleProjectDestination;
   if (requestedProjectId) {
-    const matched = destinations.find((d) => d.projectId === requestedProjectId);
+    const matched = await discoverCompatibleProjectById(requestedProjectId);
     if (!matched) {
       throw new Error(
         `Selected Jira project "${requestedProjectId}" is not compatible or accessible. Refresh projects and choose a valid destination.`,
@@ -150,6 +148,10 @@ resolver.define('createLaunch', async ({ payload }) => {
     }
     destination = matched;
   } else {
+    const destinations = await discoverCompatibleProjects();
+    if (destinations.length === 0) {
+      throw new Error('No compatible Jira project found for launch creation.');
+    }
     destination = destinations[0];
   }
 

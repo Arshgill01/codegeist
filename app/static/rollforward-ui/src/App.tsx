@@ -543,25 +543,52 @@ export function App() {
   };
 
   const handleCleanup = async () => {
-    setBusyMsg('Cleaning up RollForward example tasks and template records...');
+    setBusyMsg('Cleaning up RollForward example tasks in bounded batches...');
     setError(null);
     setNotice(null);
     setLastAppliedReceipt(null);
+    let totalTemplates = 0;
+    let totalIssues = 0;
+    const allWarnings: string[] = [];
+
     try {
-      const res = await callResolver<{
-        deletedTemplates: number;
-        deletedIssues: number;
-        keptWarnings: string[];
-      }>('cleanupExampleWorkspaces');
+      let done = false;
+      let safetyLoop = 0;
+      while (!done && safetyLoop < 20) {
+        safetyLoop += 1;
+        const res = await callResolver<{
+          deletedTemplates: number;
+          deletedIssues: number;
+          remainingIssues: number;
+          done: boolean;
+          keptWarnings: string[];
+        }>('cleanupExampleWorkspaces', { maxIssuesPerBatch: 6 });
+
+        totalTemplates += res.deletedTemplates;
+        totalIssues += res.deletedIssues;
+        allWarnings.push(...res.keptWarnings);
+        done = res.done;
+        if (!done) {
+          setBusyMsg(
+            `Cleaning up RollForward example tasks (${totalIssues} removed, ${res.remainingIssues} remaining)...`,
+          );
+        }
+        if (res.deletedIssues === 0 && res.deletedTemplates === 0 && res.remainingIssues > 0) {
+          break;
+        }
+      }
       setConfirmCleanup(false);
-      const extra = res.keptWarnings.length > 0 ? ` (${res.keptWarnings.join('; ')})` : '';
+      const uniqueWarnings = Array.from(new Set(allWarnings));
+      const extra = uniqueWarnings.length > 0 ? ` (${uniqueWarnings.join('; ')})` : '';
       setNotice(
-        `Cleaned up ${res.deletedTemplates} example template(s) and ${res.deletedIssues} example Jira task(s).${extra}`,
+        `Cleaned up ${totalTemplates} example template(s) and ${totalIssues} example Jira task(s).${extra}`,
       );
-      await loadWorkspace(undefined, true);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      setConfirmCleanup(false);
+      // Always refresh workspace state even after a partial failure so stale Apply controls are never left behind
+      await loadWorkspace(undefined, true);
       setBusyMsg(null);
     }
   };
@@ -898,6 +925,10 @@ export function App() {
         <div className="rf-banner rf-banner-warn" role="alert">
           <div>
             <strong>Guardrail Alert ({uniqueAlertOps.length}):</strong>
+            <div className="rf-muted" style={{ marginTop: 2 }}>
+              The Rollout Matrix below has already been refreshed with the latest live Jira state.
+              Inspect the updated cell diff before re-applying.
+            </div>
             <ul className="rf-warn-list">
               {uniqueAlertOps.map((op) => (
                 <li key={op.operationId}>
@@ -911,16 +942,18 @@ export function App() {
             </ul>
           </div>
           <div className="rf-actions">
-            <button
-              type="button"
-              className="rf-btn rf-btn-small"
-              onClick={() => {
-                setLastAppliedReceipt(null);
-                void handleRefreshPreview();
-              }}
-            >
-              Re-scan Jira
-            </button>
+            {uniqueAlertOps[0]?.cellId && (
+              <button
+                type="button"
+                className="rf-btn rf-btn-small"
+                onClick={() => {
+                  setActiveTab('matrix');
+                  setSelectedCellId(uniqueAlertOps[0].cellId);
+                }}
+              >
+                Inspect Affected Cell
+              </button>
+            )}
             <button
               type="button"
               className="rf-btn rf-btn-small"
@@ -1247,11 +1280,17 @@ export function App() {
                                       )}
                                     </div>
                                     <div className="rf-cell-desc">
-                                      {cell.dueDateDiff && cell.dueDateDiff.outcome === 'AUTO_UPGRADE'
-                                        ? `Due ${cell.dueDateDiff.live ?? 'none'} → ${cell.dueDateDiff.head ?? 'none'}`
-                                        : cell.dueDateDiff && cell.dueDateDiff.outcome === 'CONFLICT'
-                                          ? `Live ${cell.dueDateDiff.live ?? 'none'} vs New ${cell.dueDateDiff.head ?? 'none'}`
-                                          : meta.short}
+                                      {cell.decision === 'DONE_PROTECTED' ||
+                                      cell.decision === 'STRUCTURAL_FREEZE' ||
+                                      cell.decision === 'MISSING_OR_INACCESSIBLE'
+                                        ? meta.short
+                                        : cell.dueDateDiff &&
+                                            cell.dueDateDiff.outcome === 'AUTO_UPGRADE'
+                                          ? `Due ${cell.dueDateDiff.live ?? 'none'} → ${cell.dueDateDiff.head ?? 'none'}`
+                                          : cell.dueDateDiff &&
+                                              cell.dueDateDiff.outcome === 'CONFLICT'
+                                            ? `Live ${cell.dueDateDiff.live ?? 'none'} vs New ${cell.dueDateDiff.head ?? 'none'}`
+                                            : meta.short}
                                     </div>
                                     {cell.resolution && (
                                       <div className="rf-cell-choice">
@@ -1308,7 +1347,11 @@ export function App() {
                           <div className="rf-diff-block">
                             <div className="rf-cell-top">
                               <strong>Title</strong>
-                              <span className="rf-pill">{selectedCell.summaryDiff.outcome}</span>
+                              <span className="rf-pill">
+                                {selectedCell.decision === 'DONE_PROTECTED'
+                                  ? 'PROTECTED'
+                                  : selectedCell.summaryDiff.outcome}
+                              </span>
                             </div>
                             <div className="rf-diff-row">
                               <span className="rf-diff-label">Baseline (ack)</span>
@@ -1335,7 +1378,11 @@ export function App() {
                           <div className="rf-diff-block">
                             <div className="rf-cell-top">
                               <strong>Due Date</strong>
-                              <span className="rf-pill">{selectedCell.dueDateDiff.outcome}</span>
+                              <span className="rf-pill">
+                                {selectedCell.decision === 'DONE_PROTECTED'
+                                  ? 'PROTECTED'
+                                  : selectedCell.dueDateDiff.outcome}
+                              </span>
                             </div>
                             <div className="rf-diff-row">
                               <span className="rf-diff-label">Baseline (ack)</span>

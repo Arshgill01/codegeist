@@ -108,6 +108,8 @@ class FakeJiraHarness {
         return this.caller;
       },
       discoverCompatibleProjects: async () => this.destinations,
+      discoverCompatibleProjectById: async (projectId: string) =>
+        this.destinations.find((d) => d.projectId === projectId) ?? null,
       createBoundIssue: async (params) => {
         this.createCalls.push({ summary: params.summary, dueDate: params.dueDate });
         if (this.createOverride) {
@@ -535,7 +537,7 @@ describe('RollForward hardened service-level regression tests (Astra 6.3 review)
     assert.equal(rejected.length, 1);
   });
 
-  it('H11: Cleanup retains bindings on 429 error and preserves example template when non-example launch attached', async () => {
+  it('H11 & live QA timeout fix: Batched cleanup drains in bounded batches, retains bindings on 429, and preserves template with non-example launch', async () => {
     const seeded = await seedAgencyExampleWorkspace();
     // Attach a non-example launch to the example template
     await createManagedLaunch({
@@ -557,11 +559,41 @@ describe('RollForward hardened service-level regression tests (Astra 6.3 review)
       return { deleted: true };
     };
 
-    const cleanup = await cleanupExampleWorkspaces();
-    assert.equal(cleanup.deletedTemplates, 0); // Retained because of Real Client Delta + failed 429 issue!
-    assert.ok(cleanup.keptWarnings.some((w) => w.includes('Real Client Delta')));
-    assert.ok(cleanup.keptWarnings.some((w) => w.includes('429')));
+    const batch1 = await cleanupExampleWorkspaces(5);
+    assert.equal(batch1.done, false);
+    assert.equal(batch1.remainingIssues, 4);
+    const batch2 = await cleanupExampleWorkspaces(5);
+    assert.equal(batch2.done, true);
+    assert.equal(batch2.deletedTemplates, 0); // Retained because of Real Client Delta + failed 429 issue!
+    const allWarnings = [...batch1.keptWarnings, ...batch2.keptWarnings];
+    assert.ok(allWarnings.some((w) => w.includes('Real Client Delta')));
+    assert.ok(allWarnings.some((w) => w.includes('429')));
     assert.ok(await getTemplate(seeded.template.id));
+  });
+
+  it('Live QA: Batched cleanup deletes 9 example tasks across bounded batches and removes template on final batch', async () => {
+    const seeded = await seedAgencyExampleWorkspace();
+    assert.equal(jira.issues.size, 9);
+
+    const b1 = await cleanupExampleWorkspaces(4);
+    assert.equal(b1.deletedIssues, 4);
+    assert.equal(b1.remainingIssues, 5);
+    assert.equal(b1.done, false);
+    assert.equal(b1.deletedTemplates, 0);
+
+    const b2 = await cleanupExampleWorkspaces(4);
+    assert.equal(b2.deletedIssues, 4);
+    assert.equal(b2.remainingIssues, 1);
+    assert.equal(b2.done, false);
+    assert.equal(b2.deletedTemplates, 0);
+
+    const b3 = await cleanupExampleWorkspaces(4);
+    assert.equal(b3.deletedIssues, 1);
+    assert.equal(b3.remainingIssues, 0);
+    assert.equal(b3.done, true);
+    assert.equal(b3.deletedTemplates, 1);
+    assert.equal(jira.issues.size, 0);
+    assert.equal(await getTemplate(seeded.template.id), null);
   });
 
   it('M1, M2, M3, M5: Auth error detection, unmatched step error, reactivating retired step, and null dueDate afterSnapshot', async () => {

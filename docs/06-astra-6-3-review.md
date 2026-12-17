@@ -89,3 +89,29 @@
 - `npm run app:verify`: ✅ PASS (`ui:build` 560ms, **18/18** domain + service regression tests in `mergeEngine.test.ts` & `rolloutService.test.ts`, `tsc --noEmit`, offline manifest validation, Webpack bundle `index.cjs: 335,702 bytes`).
 - `npm run app:lint`: ✅ PASS (`No issues found.`).
 - `forge deploy -e development` & `forge eligibility -e development`: ✅ PASS — deployed **`v3.1.0`** to `development` (live on `https://one-atlas-xgjj.atlassian.net`) and confirmed **Runs on Atlassian** eligible.
+
+---
+
+## 4. Live Firefox End-to-End QA (Codex GPT-6.3 Astra) & Post-QA Fixes (Dec 17, 2026)
+
+- **Model / Provider:** GPT-6.3 Astra (`gpt-6.3-astra`, `reasoningEffort: high`) via Codex (`codex`) executing live against `https://one-atlas-xgjj.atlassian.net` in Firefox (`MC` — Marketing Content).
+- **Verified Live on Real Jira & Rovo Cloud:**
+  - Clean iframe onboarding (8 due-date-capable projects, 2 summary-only); 9 `[RollForward Example]` tasks (`MC-62`..`MC-70`) seeded.
+  - **Rovo Chat (`RollForward Advisor`)**: `rovo.open()` launched side-by-side inside Jira with zero OAuth consent loop, invoked `list-managed-processes` (2.04s) + `simulate-rollout` (2.39s), cited real issue keys (`MC-63`, `MC-65`, `MC-68`), and compared `T-5` (1 conflict) vs `T-3` (0 conflicts).
+  - **Legal v2 + Live Stale-Write Refusal**: Edited `MC-63` live in Jira (`[Live Edit]`) between Preview and Apply without rescanning → RollForward refused the stale edit (`STALE`, Guardrail Alert persisted), recorded Beacon's `Keep Local` exception (`MC-65`), and created 3 new usage-rights tasks (`MC-71`, `MC-72`, `MC-73`, including Cedar while protecting `MC-68` Complete). Audit receipt `rcpt-6b789f3d`: `verified=3, acknowledgedLocal=1, stale=1`.
+  - **Unrelated `v3` Zero Re-Nag**: Renaming *Final launch sign-off* kept Beacon `Local Kept` (0 conflicts) with remembered v2 exception (`rejected 2027-01-11, kept 2027-01-13`).
+
+### Live QA Findings & Applied Fixes (`v3.2.0`)
+
+| Severity | Live Finding | Fix Applied |
+| --- | --- | --- |
+| **HIGH** | Monolithic sequential cleanup of 12 Jira tasks hit Forge's 25.00s UI resolver timeout (`5caf5210-18e0-4012-af2c-3680037304b1`), leaving `MC-73` and stale `Apply` UI until retry. | Refactored `cleanupExampleWorkspaces(maxIssuesPerBatch = 6)` into bounded parallel batches (waves of 3) returning `{ remainingIssues, done }`, looped cleanly in `App.tsx`, and always refresh workspace in `finally` ([`launchService.ts`](../app/src/services/launchService.ts), [`App.tsx`](../app/static/rollforward-ui/src/App.tsx)). |
+| **MEDIUM** | Multi-stage Business workflow (`MC`: `To Do → Planning → Ready for review → In Review → Accepted → Complete`) required 5 manual transitions for Cedar. | Upgraded `transitionIssueToDoneIfPossible` to walk up to 6 zero-required-fields forward transitions with cycle detection ([`jiraAdapter.ts`](../app/src/jira/jiraAdapter.ts)). |
+| **MEDIUM** | Seed latency (~16s) re-scanned up to 10 projects even when `projectId` was already chosen. | Added single-project `discoverCompatibleProjectById(projectId)` (~0.7s) and parallelized full discovery in waves of 4 ([`jiraAdapter.ts`](../app/src/jira/jiraAdapter.ts), [`launchService.ts`](../app/src/services/launchService.ts), [`globalPageResolver.ts`](../app/src/resolvers/globalPageResolver.ts)). |
+| **MEDIUM** | Post-Apply Guardrail Alert told users "Re-scan and confirm" even though the matrix below had already auto-refreshed live Jira state. | Updated banner copy to clarify matrix auto-refresh and replaced button with **Inspect Affected Cell** ([`App.tsx`](../app/static/rollforward-ui/src/App.tsx)). |
+| **COSMETIC** | `Done · Protected` cell showed proposed due-date arrow and `AUTO_UPGRADE` badge in inspector; custom template inputs lacked `width: 100%`; pills wrapped across 2 lines. | Show `Never mutated` + `PROTECTED` badge on `DONE_PROTECTED` cells, added `width: 100%` on form fields and `white-space: nowrap` on `.rf-pill` ([`App.tsx`](../app/static/rollforward-ui/src/App.tsx), [`styles.css`](../app/static/rollforward-ui/src/styles.css)). |
+
+### Post-Live-QA Verification
+
+- `npm run app:verify`: ✅ PASS (`ui:build` 634ms, **19/19** unit + service tests including batched cleanup tests, `tsc --noEmit`, manifest validation, Webpack bundle `339,571 bytes`).
+- `forge deploy -e development` & `forge eligibility -e development`: ✅ PASS (`No issues found`, deployed **`v3.2.0`** live on `https://one-atlas-xgjj.atlassian.net`, **Runs on Atlassian** eligible).

@@ -266,6 +266,7 @@ a:hover {
   border-radius: 999px;
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
   background: var(--rf-surface-subtle);
   color: var(--rf-text-subtle);
 }
@@ -530,6 +531,11 @@ a:hover {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.rf-form-grid .rf-input,
+.rf-form-grid .rf-select {
+  width: 100%;
 }
 
 .rf-step-row {
