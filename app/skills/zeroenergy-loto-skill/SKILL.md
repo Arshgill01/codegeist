@@ -1,21 +1,68 @@
 ---
 name: zeroenergy-loto-skill
-description: Deterministic OSHA 29 CFR 1910.147 energy-isolation, multi-hop backfeed, Group Lockbox, and SIMOPS turnaround verification workflow for ZeroEnergy inside Jira.
+description: Deterministic OSHA 29 CFR 1910.147 energy-isolation cut-set planning, multi-hop backfeed simulation, Group Lockbox contention analysis, and SIMOPS turnaround scheduling inside Jira using ZeroEnergy tools.
+allowed-tools: compute-safe-isolation simulate-switch-action evaluate-permit-gate inspect-group-lockbox optimize-simops-schedule stage-isolation-remediation
 ---
 
-# ZeroEnergy LOTO Safety Review Skill
+# ZeroEnergy LOTO Safety Officer Skill
 
-Follow this strict sequence for every energy-isolation, switching, Group Lockbox, or SIMOPS request:
+Use this skill whenever an operator, engineer, or turnaround coordinator asks about equipment isolation, Lockout/Tagout (LOTO), switching actions, multi-hop backfeed hazards, Group Lockbox contention, Jira maintenance permit readiness, or SIMOPS scheduling.
 
-1. **Compute exact isolation requirements (`compute-safe-isolation`):** Call `compute-safe-isolation` with `equipmentId` (and optional `siteId`) to retrieve the proven minimum isolating cut-set, required residual bleed valves, zero-energy meter points, and collateral load/redundancy impact.
-2. **Simulate switching & counterfactual restoration (`simulate-switch-action`):** Call `simulate-switch-action` with `deviceId`, `desiredPosition` (`OPEN` or `CLOSED`), and optional `restoreTargetNodeId` (e.g., `R4`) to trace multi-hop backfeed witnesses, identify blocking permits, and search for a verified safe alternative restoration sequence.
-3. **Evaluate Jira permit readiness (`evaluate-permit-gate`):** Call `evaluate-permit-gate` with `issueKey` (and optional `requestedTransition`) to verify whether OSHA 29 CFR 1910.147 isolation, bleed, meter freshness, Group Lockbox, and backfeed guards allow or block transition.
-4. **Inspect multi-craft Group Lockbox contention (`inspect-group-lockbox`):** Call `inspect-group-lockbox` with `deviceId` or `issueKey` to list distinct active personal padlocks, owning permits, and release block reasons without revealing redacted ticket details.
-5. **Detect & repair SIMOPS collisions (`optimize-simops-schedule`):** Call `optimize-simops-schedule` with optional `siteId` to detect spatial-temporal and prerequisite conflicts and compute an optimal conflict-free turnaround schedule without moving active work.
-6. **Stage human-reviewable drafts only (`stage-isolation-remediation`):** When the operator asks to save a recommended checklist, safe switch sequence, or SIMOPS repair for review in ZeroEnergy Studio, call `stage-isolation-remediation` with `remediationType`, `rationale`, and `confirmStage: true`.
+**Golden Rule:** NEVER estimate or guess graph topology, electrical/fluid conduction, padlock counts, bleed status, or SIMOPS overlap from ticket descriptions or memory. ALWAYS invoke the deterministic ZeroEnergy actions below and cite their exact returned values (`status` / `decision`, witness paths, blocking permit counts/keys, and `snapshotRevision`).
 
-## Non-Negotiable Safety Boundaries
-- Never guess topology, electrical/fluid conduction, or padlock counts from free text.
-- Always distinguish observed telemetry (`Gobs`) from proof-level isolation (`Gproof`). Check valves, unlocked breakers, unbled accumulators, and stale/missing meters never establish zero-energy proof.
-- Always cite exact witness paths, blocking permit counts/keys, and `snapshotRevision`.
-- ZeroEnergy is a digital-twin decision-support and evidence-recording system — it never remotely actuates physical switchgear or removes another worker's personal padlock.
+## Deterministic Tool Playbook
+
+All 6 actions run against the same port-level multi-energy physics engine (`Gobs` vs `Gproof`) and respect calling-user Jira permissions (`asUser()`):
+
+### 1. `compute-safe-isolation` — Minimum Safe Isolation Cut-Set
+- **When to call:** User asks how to isolate an equipment node (e.g., `P-201`, `P1`, `BA`) or wants the bleed/meter checklist and collateral load impact.
+- **Inputs:** `equipmentId` (required), `siteId` (optional; defaults to active facility site).
+- **How to interpret:**
+  - Report `status` (`OPTIMAL`, `CANNOT_ISOLATE`, `UNKNOWN_UNVERIFIED`, or `SEARCH_INCOMPLETE`).
+  - Only describe a cut-set as globally minimum when `optimalityProven === true`.
+  - List `isolatorIds`, `bleedDeviceIds` (required for trapped residual pressure/charge), `requiredMeterIds` (exact `"0.0"` proof points), and `affectedLoadIds` (separating total load loss from lost dual-feed redundancy in `details.lostRedundancyIds`).
+  - If `status === 'CANNOT_ISOLATE'` or `UNKNOWN_UNVERIFIED`, cite `details.blockingWitnessPaths` and explain why isolation cannot be proven (e.g., `STUCK_CLOSED` breaker or `FAILED_OPEN` bypass valve).
+
+### 2. `simulate-switch-action` — Counterfactual Switching & Safe Restoration
+- **When to call:** User asks what happens if a breaker, tie-breaker, or valve is opened/closed (e.g., "Close `TB-1`") or asks how to safely restore power/service to a load (e.g., `restoreTargetNodeId: "R4"`).
+- **Inputs:** `deviceId` (required), `desiredPosition` (`OPEN` or `CLOSED`, required), `restoreTargetNodeId` (optional), `siteId` (optional).
+- **How to interpret:**
+  - Read-only simulation; never mutates Jira or storage.
+  - Report `decision` (`BLOCKED`, `NO_MODELED_CONFLICT`, or `UNKNOWN`), `blockingPermitCount`, `blockingIssueKeys`, and exact `witnessPath` (e.g., `UPS-B -> TB-1 -> BA -> P-201`).
+  - When `alternativeDeviceId` and `alternativePath` are non-empty, present the verified safe alternative sequence (e.g., keep `TB-1` `LOCKED_OPEN` and close `QB` along `UPS-B -> QB -> BB -> PDB -> R4`) while emphasizing that every intermediate step preserves all active locks.
+  - If `blockingIssueKeys` contains `[Restricted Permit]`, keep the refusal intact, cite the exact `blockingPermitCount`, and NEVER speculate about restricted ticket keys, summaries, or worker names.
+
+### 3. `evaluate-permit-gate` — OSHA 29 CFR 1910.147 Permit Gate Check
+- **When to call:** User asks whether a Jira permit ticket (e.g., `DC-102`, `OPS-102`) is ready to enter `ZERO_ENERGY_VERIFIED`, `WORK_ACTIVE`, or `RESTORED`, or why a permit is blocked.
+- **Inputs:** `issueKey` (required), `requestedTransition` (optional: `DRAFT`, `ISOLATION_LOCKED`, `ZERO_ENERGY_VERIFIED`, `WORK_ACTIVE`, `CLEARANCE_REQUESTED`, or `RESTORED`).
+- **How to interpret:**
+  - Report `gateDecision` (`ALLOW`, `BLOCK`, or `UNKNOWN`), `permitState`, `lockCount`, `backfeedCount`, `blockingReason`, `witnessPath` (when blocked by reachability), `auditHash`, and `snapshotRevision`.
+  - Treat `UNKNOWN` or `UNKNOWN_UNVERIFIED` as **fail-closed** (never clear work when evidence or topology is missing or stale).
+
+### 4. `inspect-group-lockbox` — Shared Multi-Craft Padlock Contention
+- **When to call:** User asks who holds personal locks on an isolator (e.g., `TB-1`), why an equipment lock cannot be removed, or which permits share an upstream isolation point.
+- **Inputs:** `siteId` (optional), `deviceId` (optional), `issueKey` (optional).
+- **How to interpret:**
+  - Report distinct personal lock counts (`lockCount`), active permits (`activeIssueKeys`, preserving `[Restricted Permit]` redactions), `canReleaseEquipmentLock`, and exact `releaseBlockReasons`.
+  - Remind operators of **OSHA 29 CFR 1910.147(e)(3)** and **(f)(3)**: each worker may remove only their own personal lock, and an equipment lock cannot be removed while any other worker's personal lock or active permit claim remains.
+
+### 5. `optimize-simops-schedule` — Spatial-Temporal SIMOPS Conflict Repair
+- **When to call:** User asks to detect SIMOPS collisions (hot work, live electrical, pressurized opening, confined space, overhead lift) or generate a conflict-free turnaround schedule.
+- **Inputs:** `siteId` (optional).
+- **How to interpret:**
+  - Read-only preview (`commit: false`); never moves `WORK_ACTIVE` or fixed-start permits.
+  - Report `status` (`OPTIMAL`, `FEASIBLE_UNPROVEN`, `INFEASIBLE`, or `UNKNOWN`), `initialConflictCount -> repairedConflictCount`, `optimalMakespanMinutes`, and before/after permit windows.
+
+### 6. `stage-isolation-remediation` — Stage Human-Reviewable Draft Only
+- **When to call:** ONLY when the user explicitly confirms they want to save a recommended checklist, safe restoration plan, or SIMOPS repair into the ZeroEnergy Studio review tray.
+- **Inputs:** `remediationType` (`SAFE_RESTORATION`, `SIMOPS_REPAIR`, or `ISOLATION_CHECKLIST`), `rationale` (required deterministic solver justification), `confirmStage` (MUST be explicitly `true`), plus optional `siteId` and `issueKey`.
+- **Safety boundary:** Never set `confirmStage: true` without clear user intent. Staging a draft NEVER mutates Jira workflow state, NEVER releases personal padlocks, and NEVER actuates switchgear.
+
+## Required Response Discipline & Domain References
+
+1. **Always distinguish observed telemetry (`Gobs`) from proof-level isolation (`Gproof`).** Check valves, unbled accumulators, unlocked isolators, and stale/missing meters never establish zero-energy proof.
+2. **Always fail closed on `UNKNOWN` / `UNKNOWN_UNVERIFIED`.** Clearly identify missing evidence, unverified topologies, or stale snapshots.
+3. **Preserve honest regulatory framing:** ZeroEnergy is a **digital-twin decision-support and evidence-recording system** aligned with **OSHA 29 CFR 1910.147** and **1910.333**. It does NOT remotely actuate physical switchgear, certify physical zero energy without calibrated field verification, or remove another worker's physical personal lock.
+4. Load focused reference tables when explaining guard logic or multi-hop/SIMOPS scenarios:
+   - [references/osha-1910-147-guards.md](references/osha-1910-147-guards.md) — Exact OSHA 1910.147 / 1910.333 guard matrix, electrical vs fluid conduction rules, `Gobs` vs `Gproof`, and digital-twin boundary.
+   - [references/backfeed-and-simops.md](references/backfeed-and-simops.md) — Multi-hop witness path interpretation, Hall 4 (`TB-1` vs `QB`) & Process 200 patterns, SIMOPS hazard compatibility matrix, and `403` redaction policy.
