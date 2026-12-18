@@ -1,0 +1,432 @@
+import type { FullContext } from '@forge/bridge';
+import type {
+  ResolverErrorPayload,
+  ResolverMethodMap,
+  ResolverMethodName,
+  ResolverResponse,
+} from '../../../src/handlers/resolverContract';
+import type { Id } from '../../../src/domain/zeroenergy/types';
+import { mockInvoke } from './mockData';
+
+export type ResolvedSurfaceKind =
+  | 'global'
+  | 'project'
+  | 'issuePanel'
+  | 'issueContext'
+  | 'gadgetView'
+  | 'gadgetEdit'
+  | 'cmdBackfeed'
+  | 'cmdSimops'
+  | 'automationConfig';
+
+export interface ResolvedSurfaceContext {
+  surface: ResolvedSurfaceKind;
+  inForgeIframe: boolean;
+  moduleKey: string;
+  projectKey?: string;
+  issueKey?: string;
+  issueId?: string;
+  siteId?: Id;
+  unboundPreview?: boolean;
+  gadgetConfig?: Record<string, unknown>;
+  automationConfig?: Record<string, unknown>;
+  rawContext?: FullContext;
+}
+
+export interface BridgeAlert {
+  id: string;
+  code: ResolverErrorPayload['code'] | 'INFO' | 'ROVO_FALLBACK';
+  message: string;
+  retryAfterSeconds?: number;
+  rovoPrompt?: string;
+}
+
+type BridgeModule = typeof import('@forge/bridge');
+
+export const inForgeIframe: boolean =
+  typeof globalThis !== 'undefined' &&
+  Boolean((globalThis as { __bridge?: { callBridge?: unknown } }).__bridge?.callBridge);
+
+let cachedBridgePromise: Promise<BridgeModule> | null = null;
+
+async function loadForgeBridge(): Promise<BridgeModule> {
+  if (!inForgeIframe) {
+    throw new Error('Forge Custom UI bridge is not present in standalone mode.');
+  }
+  if (!cachedBridgePromise) {
+    cachedBridgePromise = import('@forge/bridge');
+  }
+  return cachedBridgePromise;
+}
+
+type AlertListener = (alert: BridgeAlert) => void;
+const alertListeners = new Set<AlertListener>();
+
+export function onBridgeAlert(listener: AlertListener): () => void {
+  alertListeners.add(listener);
+  return () => {
+    alertListeners.delete(listener);
+  };
+}
+
+export function emitBridgeAlert(alert: Omit<BridgeAlert, 'id'>): void {
+  const full: BridgeAlert = {
+    ...alert,
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+  };
+  for (const fn of alertListeners) {
+    fn(full);
+  }
+}
+
+export function makeCommandId(prefix = 'cmd'): string {
+  const rand =
+    typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID().slice(0, 12)
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+  return `${prefix}-${rand}`;
+}
+
+export async function enableForgeThemeWithFallback(timeoutMs = 150): Promise<void> {
+  if (inForgeIframe) {
+    try {
+      const bridge = await loadForgeBridge();
+      await Promise.race([
+        bridge.view.theme.enable(),
+        new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+      ]);
+    } catch {
+      // Fallback safely if bridge times out
+    }
+    return;
+  }
+
+  // Standalone Vite / Playwright theme query support ONLY when !inForgeIframe
+  if (typeof window !== 'undefined') {
+    const params = new URLSearchParams(window.location.search);
+    const themeParam = params.get('theme');
+    const chosen =
+      themeParam === 'light' || themeParam === 'dark'
+        ? themeParam
+        : document.documentElement.getAttribute('data-color-mode') || 'dark';
+    document.documentElement.setAttribute('data-color-mode', chosen);
+  }
+}
+
+const VALID_STANDALONE_SURFACES: ReadonlySet<string> = new Set<ResolvedSurfaceKind>([
+  'global',
+  'project',
+  'issuePanel',
+  'issueContext',
+  'gadgetView',
+  'gadgetEdit',
+  'cmdBackfeed',
+  'cmdSimops',
+  'automationConfig',
+]);
+
+export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
+  if (!inForgeIframe) {
+    const params =
+      typeof window !== 'undefined'
+        ? new URLSearchParams(window.location.search)
+        : new URLSearchParams();
+    const rawSurface = params.get('surface') ?? 'global';
+    const surface: ResolvedSurfaceKind = VALID_STANDALONE_SURFACES.has(rawSurface)
+      ? (rawSurface as ResolvedSurfaceKind)
+      : 'global';
+    const unboundPreview = params.get('unbound') === '1';
+    const defaultIssue =
+      surface === 'issuePanel' || surface === 'issueContext'
+        ? unboundPreview
+          ? 'DC-199'
+          : params.get('issueKey') || 'DC-102'
+        : params.get('issueKey') || undefined;
+
+    const moduleKeyMap: Record<ResolvedSurfaceKind, string> = {
+      global: 'zeroenergy-studio',
+      project: 'zeroenergy-project-studio',
+      issuePanel: 'zeroenergy-issue-panel',
+      issueContext: 'zeroenergy-issue-context',
+      gadgetView: 'zeroenergy-readiness-gadget',
+      gadgetEdit: 'zeroenergy-readiness-gadget',
+      cmdBackfeed: 'ze-cmd-backfeed',
+      cmdSimops: 'ze-cmd-simops',
+      automationConfig: params.get('actionKey') || 'evaluate-permit-gate',
+    };
+
+    return {
+      surface,
+      inForgeIframe: false,
+      moduleKey: moduleKeyMap[surface],
+      projectKey: surface === 'project' ? params.get('projectKey') || 'DC' : params.get('projectKey') || undefined,
+      issueKey: defaultIssue,
+      siteId: params.get('siteId') || undefined,
+      unboundPreview,
+      gadgetConfig: { siteId: params.get('siteId') || 'all' },
+      automationConfig: {
+        actionKey: params.get('actionKey') || 'evaluate-permit-gate',
+        siteId: 'hall-4',
+        equipmentId: 'P-201',
+        deviceId: 'TB-1',
+        desiredPosition: 'CLOSED',
+        restoreTargetNodeId: 'R4',
+        issueKey: '{{issue.key}}',
+        requestedTransition: 'WORK_ACTIVE',
+      },
+    };
+  }
+
+  const bridge = await loadForgeBridge();
+  const ctx = await bridge.view.getContext();
+  const ext = (ctx.extension ?? {}) as Record<string, unknown>;
+  const extType = String(ext.type ?? '');
+  const entryPoint = String(ext.entryPoint ?? '');
+  const moduleKey = String(ctx.moduleKey ?? '');
+
+  const projectObj = (ext.project ?? {}) as Record<string, unknown>;
+  const issueObj = (ext.issue ?? {}) as Record<string, unknown>;
+  const projectKey = typeof projectObj.key === 'string' ? projectObj.key : undefined;
+  const issueKey = typeof issueObj.key === 'string' ? issueObj.key : undefined;
+  const issueId = typeof issueObj.id === 'string' ? issueObj.id : undefined;
+
+  let surface: ResolvedSurfaceKind = 'global';
+  if (extType === 'jira:projectPage' || moduleKey === 'zeroenergy-project-studio') {
+    surface = 'project';
+  } else if (extType === 'jira:issuePanel' || moduleKey === 'zeroenergy-issue-panel') {
+    surface = 'issuePanel';
+  } else if (extType === 'jira:issueContext' || moduleKey === 'zeroenergy-issue-context') {
+    surface = 'issueContext';
+  } else if (extType === 'jira:dashboardGadget' || moduleKey === 'zeroenergy-readiness-gadget') {
+    surface = entryPoint === 'edit' ? 'gadgetEdit' : 'gadgetView';
+  } else if (extType === 'jira:command' || moduleKey.startsWith('ze-cmd-')) {
+    surface = moduleKey === 'ze-cmd-simops' ? 'cmdSimops' : 'cmdBackfeed';
+  } else if (
+    extType.includes('automation') ||
+    extType.includes('action') ||
+    moduleKey === 'evaluate-permit-gate' ||
+    moduleKey === 'compute-safe-isolation' ||
+    moduleKey === 'simulate-switch-action' ||
+    moduleKey === 'optimize-simops-schedule'
+  ) {
+    surface = 'automationConfig';
+  }
+
+  return {
+    surface,
+    inForgeIframe: true,
+    moduleKey,
+    projectKey,
+    issueKey,
+    issueId,
+    gadgetConfig: (ext.gadgetConfiguration as Record<string, unknown> | undefined) ?? undefined,
+    automationConfig:
+      (ext.config as Record<string, unknown> | undefined) ??
+      (ext.data as Record<string, unknown> | undefined) ??
+      undefined,
+    rawContext: ctx,
+  };
+}
+
+export async function callResolver<M extends ResolverMethodName>(
+  method: M,
+  req: ResolverMethodMap[M]['req'],
+): Promise<ResolverResponse<ResolverMethodMap[M]['res']>> {
+  if (!inForgeIframe) {
+    const res = await mockInvoke(method, req);
+    if (!res.ok) {
+      emitBridgeAlert({
+        code: res.code,
+        message: res.message,
+        retryAfterSeconds: res.retryAfterSeconds,
+      });
+    }
+    return res;
+  }
+
+  try {
+    const bridge = await loadForgeBridge();
+    const raw = await bridge.invoke<ResolverResponse<ResolverMethodMap[M]['res']>>(
+      method,
+      req as Record<string, unknown>,
+    );
+
+    const unwrapped: unknown =
+      raw && typeof raw === 'object' && 'body' in raw && !('ok' in raw)
+        ? (raw as { body: unknown }).body
+        : raw;
+
+    const response: ResolverResponse<ResolverMethodMap[M]['res']> =
+      unwrapped && typeof unwrapped === 'object' && 'ok' in unwrapped
+        ? (unwrapped as ResolverResponse<ResolverMethodMap[M]['res']>)
+        : { ok: true, data: unwrapped as ResolverMethodMap[M]['res'] };
+
+    if (!response.ok) {
+      emitBridgeAlert({
+        code: response.code,
+        message: response.message,
+        retryAfterSeconds: response.retryAfterSeconds,
+      });
+    }
+    return response;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const upper = msg.toUpperCase();
+    const code: ResolverErrorPayload['code'] =
+      upper.includes('NEEDS_AUTHENTICATION') || upper.includes('AUTH')
+        ? 'NEEDS_AUTHENTICATION'
+        : upper.includes('429') || upper.includes('RATE')
+          ? 'RATE_LIMITED'
+          : 'INTERNAL_ERROR';
+    const payload: ResolverErrorPayload = {
+      ok: false,
+      code,
+      message:
+        code === 'NEEDS_AUTHENTICATION'
+          ? 'Jira user authorization is required. Complete Atlassian consent and click Retry.'
+          : msg,
+      retryAfterSeconds: code === 'RATE_LIMITED' ? 10 : undefined,
+    };
+    emitBridgeAlert({
+      code: payload.code,
+      message: payload.message,
+      retryAfterSeconds: payload.retryAfterSeconds,
+    });
+    return payload;
+  }
+}
+
+export async function openJiraIssue(issueKey: string): Promise<void> {
+  if (!inForgeIframe) {
+    emitBridgeAlert({
+      code: 'INFO',
+      message: `Forge router.open({ target: "issue", issueKey: "${issueKey}" }) invoked in standalone preview.`,
+    });
+    return;
+  }
+  const bridge = await loadForgeBridge();
+  await bridge.router.open({ target: bridge.NavigationTarget.Issue, issueKey });
+}
+
+export async function openJiraJql(jql: string): Promise<void> {
+  const url = `/issues/?jql=${encodeURIComponent(jql)}`;
+  if (!inForgeIframe) {
+    emitBridgeAlert({
+      code: 'INFO',
+      message: `Forge router.open("${url}") invoked for native JQL: ${jql}`,
+    });
+    return;
+  }
+  const bridge = await loadForgeBridge();
+  await bridge.router.open(url);
+}
+
+export async function navigateToStudio(projectKey?: string): Promise<void> {
+  if (!inForgeIframe) {
+    if (typeof window !== 'undefined') {
+      const next = new URL(window.location.href);
+      next.searchParams.set('surface', projectKey ? 'project' : 'global');
+      if (projectKey) next.searchParams.set('projectKey', projectKey);
+      window.location.assign(next.toString());
+    }
+    return;
+  }
+  const bridge = await loadForgeBridge();
+  try {
+    if (projectKey) {
+      await bridge.router.navigate({
+        target: bridge.NavigationTarget.Module,
+        moduleKey: 'zeroenergy-project-studio',
+        projectKey,
+      });
+      return;
+    }
+    await bridge.router.navigate({
+      target: bridge.NavigationTarget.Module,
+      moduleKey: 'zeroenergy-studio',
+    });
+  } catch {
+    await bridge.router.open({
+      target: bridge.NavigationTarget.Module,
+      moduleKey: 'zeroenergy-studio',
+    });
+  }
+}
+
+export async function openRovoSafetyOfficer(prompt: string): Promise<{ opened: boolean }> {
+  if (!inForgeIframe) {
+    emitBridgeAlert({
+      code: 'ROVO_FALLBACK',
+      message: 'Rovo Safety Officer deterministic brief ready (standalone mode outside Jira host).',
+      rovoPrompt: prompt,
+    });
+    return { opened: false };
+  }
+
+  try {
+    const bridge = await loadForgeBridge();
+    const enabled = await bridge.rovo.isEnabled();
+    if (!enabled) {
+      emitBridgeAlert({
+        code: 'ROVO_FALLBACK',
+        message: 'Atlassian Rovo Chat is not enabled on this Jira tenant — showing deterministic Safety Officer prompt & action brief inline.',
+        rovoPrompt: prompt,
+      });
+      return { opened: false };
+    }
+    await bridge.rovo.open({
+      type: 'forge',
+      agentName: 'ZeroEnergy Safety Officer',
+      agentKey: 'zeroenergy-safety-officer',
+      prompt,
+    });
+    return { opened: true };
+  } catch {
+    emitBridgeAlert({
+      code: 'ROVO_FALLBACK',
+      message: 'Rovo Chat panel unavailable in this surface — showing deterministic Safety Officer prompt inline.',
+      rovoPrompt: prompt,
+    });
+    return { opened: false };
+  }
+}
+
+export async function subscribeForgeEvent(
+  eventName: string,
+  callback: (payload?: unknown) => void,
+): Promise<() => void> {
+  if (!inForgeIframe) {
+    return () => {};
+  }
+  try {
+    const bridge = await loadForgeBridge();
+    const sub = await bridge.events.on(eventName, callback);
+    return () => sub.unsubscribe();
+  } catch {
+    return () => {};
+  }
+}
+
+export async function submitForgeView(payload: Record<string, unknown>): Promise<void> {
+  if (!inForgeIframe) {
+    emitBridgeAlert({
+      code: 'INFO',
+      message: `Saved configuration via view.submit(${JSON.stringify(payload)}).`,
+    });
+    return;
+  }
+  const bridge = await loadForgeBridge();
+  await bridge.view.submit(payload);
+}
+
+export async function closeForgeView(payload?: unknown): Promise<void> {
+  if (!inForgeIframe) {
+    emitBridgeAlert({
+      code: 'INFO',
+      message: 'Modal close requested via view.close().',
+    });
+    return;
+  }
+  const bridge = await loadForgeBridge();
+  await bridge.view.close(payload);
+}

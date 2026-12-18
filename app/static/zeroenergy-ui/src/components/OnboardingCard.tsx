@@ -1,0 +1,302 @@
+import React, { useState } from 'react';
+import type {
+  CompatibleProjectInfo,
+  SiteViewPayload,
+} from '../../../../src/handlers/resolverContract';
+import { callResolver, makeCommandId } from '../bridge';
+
+export interface OnboardingCardProps {
+  compatibleProjects: CompatibleProjectInfo[];
+  filteredProjectNotes: string[];
+  defaultProjectKey?: string;
+  onSiteReady: (site: SiteViewPayload, openMode?: 1 | 2) => void;
+  onCancel?: () => void;
+}
+
+type BlueprintChoice = 'hall-4' | 'process-200' | 'custom-blank';
+
+export function OnboardingCard({
+  compatibleProjects,
+  filteredProjectNotes,
+  defaultProjectKey,
+  onSiteReady,
+  onCancel,
+}: OnboardingCardProps): React.ReactElement {
+  const [selectedProjectKey, setSelectedProjectKey] = useState<string>(
+    defaultProjectKey || compatibleProjects[0]?.key || 'DC',
+  );
+  const [blueprint, setBlueprint] = useState<BlueprintChoice>('hall-4');
+  const [seeding, setSeeding] = useState<boolean>(false);
+  const [progressStep, setProgressStep] = useState<number>(0);
+  const [statusNote, setStatusNote] = useState<string | null>(null);
+
+  const selectedProject = compatibleProjects.find((p) => p.key === selectedProjectKey);
+
+  const handleLaunch = async () => {
+    setSeeding(true);
+    setProgressStep(25);
+    setStatusNote('Validating project issue schema & initializing atomic CAS facility head…');
+
+    try {
+      if (blueprint === 'custom-blank') {
+        setProgressStep(65);
+        const blankTopology = {
+          schemaVersion: 1 as const,
+          id: `custom-${selectedProjectKey.toLowerCase()}`,
+          name: `${selectedProjectKey} — Custom Facility Netlist`,
+          revision: 1,
+          verified: false,
+          nodes: [
+            {
+              id: 'FEED-1',
+              label: 'Main Utility Feed 1',
+              ratedLabel: '480V 3~',
+              kind: 'UTILITY_FEED' as const,
+              zoneIds: ['Z-MAIN'],
+              ports: [{ id: 'out', carrier: 'ELECTRICAL_480V' as const }],
+              transfers: [],
+              sourcePorts: ['out'],
+              criticality: 0,
+              layout: { x: 160, y: 180 },
+            },
+            {
+              id: 'BKR-1',
+              label: 'Main Isolator BKR-1',
+              ratedLabel: '480V BKR',
+              kind: 'BREAKER' as const,
+              zoneIds: ['Z-MAIN'],
+              ports: [
+                { id: 'in', carrier: 'ELECTRICAL_480V' as const },
+                { id: 'out', carrier: 'ELECTRICAL_480V' as const },
+              ],
+              transfers: [
+                { id: 'tr-1', from: 'in', to: 'out', direction: 'FORWARD' as const, kind: 'SWITCH' as const },
+              ],
+              device: {
+                lockable: true,
+                isolationPosition: 'OPEN' as const,
+                approvedIsolationDevice: true,
+                procedureId: 'PROC-BKR-1',
+              },
+              sourcePorts: [],
+              criticality: 0,
+              layout: { x: 340, y: 180 },
+            },
+          ],
+          edges: [
+            {
+              id: 'e-feed-bkr',
+              from: { nodeId: 'FEED-1', portId: 'out' },
+              to: { nodeId: 'BKR-1', portId: 'in' },
+              type: 'ELECTRICAL_480V' as const,
+              carrier: 'ELECTRICAL_480V' as const,
+              direction: 'FORWARD' as const,
+            },
+          ],
+          zones: [
+            {
+              id: 'Z-MAIN',
+              label: 'Z-MAIN · Primary Equipment Bay',
+              adjacentZoneIds: [],
+              bounds: { x: 60, y: 80, width: 420, height: 220 },
+            },
+          ],
+          residuals: [],
+          meters: [],
+        };
+
+        const res = await callResolver('updateTopology', {
+          siteId: blankTopology.id,
+          projectKey: selectedProjectKey,
+          topology: blankTopology,
+          markVerified: false,
+          commandId: makeCommandId('blank-canvas'),
+        });
+        setProgressStep(100);
+        if (res.ok) {
+          onSiteReady(res.data, 2);
+        } else {
+          setStatusNote(res.message);
+        }
+        return;
+      }
+
+      setProgressStep(55);
+      setStatusNote(
+        blueprint === 'hall-4'
+          ? 'Creating 4 real Jira permits in parallel with inline com.zeroenergy.permit entity properties (<6s budget)…'
+          : 'Creating Process Unit 200 Jira permits in parallel with inline com.zeroenergy.permit entity properties…',
+      );
+      const res = await callResolver('seedPresetSite', {
+        presetId: blueprint,
+        projectKey: selectedProjectKey,
+        issueTypeId: selectedProject?.issueTypeId,
+      });
+      setProgressStep(100);
+      if (res.ok) {
+        setStatusNote(
+          `Seeded ${res.data.createdIssueKeys.join(', ')} in ${(res.data.durationMs / 1000).toFixed(2)}s.`,
+        );
+        onSiteReady(res.data.site, 1);
+      } else {
+        setStatusNote(res.message);
+      }
+    } finally {
+      setSeeding(false);
+    }
+  };
+
+  return (
+    <div className="ze-page-section">
+      <section className="ze-card">
+        <div className="ze-row">
+          <div>
+            <h2 className="ze-brand-title">Initialize ZeroEnergy Facility Digital Twin</h2>
+            <p className="ze-help-text">
+              Select a compatible Jira project (supports both company-managed and team-managed schemas) and launch a verified IEEE/ISA blueprint or custom netlist.
+            </p>
+          </div>
+          {onCancel && (
+            <button type="button" className="ze-btn ze-btn-sm" onClick={onCancel}>
+              Back to Studio
+            </button>
+          )}
+        </div>
+
+        {/* Step 1: Compatible Jira Project Selector */}
+        <div className="ze-form-field">
+          <label className="ze-field-label" htmlFor="ze-onboard-project">
+            1. Target Jira Project for Maintenance Permits
+          </label>
+          <div className="ze-row-wrap">
+            {compatibleProjects.length > 0 ? (
+              <select
+                id="ze-onboard-project"
+                className="ze-select"
+                value={selectedProjectKey}
+                onChange={(e) => setSelectedProjectKey(e.target.value)}
+              >
+                {compatibleProjects.map((proj) => (
+                  <option key={proj.key} value={proj.key}>
+                    {proj.key} — {proj.name} ({proj.style} · {proj.issueTypeName})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                id="ze-onboard-project"
+                type="text"
+                className="ze-input ze-mono"
+                value={selectedProjectKey}
+                onChange={(e) => setSelectedProjectKey(e.target.value.toUpperCase())}
+                placeholder="PROJECT KEY"
+              />
+            )}
+            {selectedProject && (
+              <span className="ze-pill" data-tone="verified">
+                {selectedProject.style.toUpperCase()} · {selectedProject.issueTypeName}
+              </span>
+            )}
+          </div>
+          {filteredProjectNotes.map((note) => (
+            <p key={note} className="ze-help-text">
+              {note}
+            </p>
+          ))}
+        </div>
+
+        {/* Step 2: 3 Facility Blueprint Cards */}
+        <div className="ze-field-label">2. Choose Facility Blueprint</div>
+        <div className="ze-grid-3">
+          <button
+            type="button"
+            className="ze-blueprint-card"
+            data-selected={blueprint === 'hall-4' ? 'true' : 'false'}
+            onClick={() => setBlueprint('hall-4')}
+          >
+            <div className="ze-col">
+              <div className="ze-row">
+                <span className="ze-pill" data-tone="verified">RECOMMENDED DEFAULT</span>
+                <span className="ze-mono">24N / 4 PERMITS</span>
+              </div>
+              <strong>Hall 4 — AI Data Center Dual-Bus 480V &amp; Liquid Cooling</strong>
+              <span className="ze-help-text">
+                Dual UPS/Bus A+B with tie-breaker TB-1, reserve QB, GPU Rack R4, glycol pump P-201, 185 PSI accumulator A4, BV4 bleed, and live SIMOPS hot-work conflict.
+              </span>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            className="ze-blueprint-card"
+            data-selected={blueprint === 'process-200' ? 'true' : 'false'}
+            onClick={() => setBlueprint('process-200')}
+          >
+            <div className="ze-col">
+              <div className="ze-row">
+                <span className="ze-pill" data-tone="warning">REFINERY / PROCESS</span>
+                <span className="ze-mono">20N / BY FAULT</span>
+              </div>
+              <strong>Process Unit 200 — Steam-Jacketed Hydrocarbon Pump Loop</strong>
+              <span className="ze-help-text">
+                Multi-carrier 480V + Steam + Hydrocarbon loop featuring FAILED_OPEN bypass valve BY and reverse-leakage check valve CV proof divergence.
+              </span>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            className="ze-blueprint-card"
+            data-selected={blueprint === 'custom-blank' ? 'true' : 'false'}
+            onClick={() => setBlueprint('custom-blank')}
+          >
+            <div className="ze-col">
+              <div className="ze-row">
+                <span className="ze-pill">0 EXAMPLE ISSUES</span>
+                <span className="ze-mono">CSV / JSON</span>
+              </div>
+              <strong>Custom Netlist / Blank Canvas</strong>
+              <span className="ze-help-text">
+                Creates zero example tickets. Opens Mode 2 Topology Editor directly so you can build visually or import your own RFC 4180 CSV / JSON v1 netlist.
+              </span>
+            </div>
+          </button>
+        </div>
+
+        {/* Step 3: Progress & Launch CTA */}
+        {seeding && (
+          <div className="ze-col">
+            <progress className="ze-progress" value={progressStep} max={100} />
+            <span className="ze-mono">{statusNote}</span>
+          </div>
+        )}
+        {!seeding && statusNote && (
+          <div className="ze-card" data-tone="warning">
+            <span className="ze-mono">{statusNote}</span>
+          </div>
+        )}
+
+        <div className="ze-row-wrap">
+          <button
+            type="button"
+            className="ze-btn"
+            data-variant="primary"
+            disabled={seeding || !selectedProjectKey.trim()}
+            onClick={() => void handleLaunch()}
+          >
+            {seeding
+              ? 'Provisioning Facility…'
+              : blueprint === 'hall-4'
+                ? `Seed Hall 4 in ${selectedProjectKey} (4 Live Jira Permits)`
+                : blueprint === 'process-200'
+                  ? `Seed Process Unit 200 in ${selectedProjectKey}`
+                  : 'Open Custom Netlist Canvas'}
+          </button>
+          <span className="ze-help-text">
+            1-click cleanup deletes only unmodified <code>[ZeroEnergy Example]</code> issues; user-owned tickets are never deleted.
+          </span>
+        </div>
+      </section>
+    </div>
+  );
+}

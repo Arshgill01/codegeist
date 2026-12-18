@@ -1,23 +1,19 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import { view } from '@forge/bridge';
+import './styles.css';
+import { enableForgeThemeWithFallback, resolveSurfaceContext } from './bridge';
+import { App } from './App';
 
-async function bootstrap() {
-  try {
-    await Promise.race([
-      view.theme.enable(),
-      new Promise((resolve) => setTimeout(resolve, 150)),
-    ]);
-  } catch {
-    // Standalone Vite preview fallback
-  }
+async function bootstrap(): Promise<void> {
+  await enableForgeThemeWithFallback(150);
+  const surfaceContext = await resolveSurfaceContext();
 
   const root = document.getElementById('root');
   if (root) {
     createRoot(root).render(
-      <div style={{ padding: 16, fontFamily: 'sans-serif' }}>
-        ZeroEnergy Wave 0 Scaffold
-      </div>,
+      <React.StrictMode>
+        <App surfaceContext={surfaceContext} />
+      </React.StrictMode>,
     );
   }
 }
