@@ -278,7 +278,7 @@ export interface ResolverMethodMap {
   toggleBleedValve: { req: ToggleBleedValveRequest; res: SiteViewPayload };
   recordMeterEvidence: { req: RecordMeterEvidenceRequest; res: SiteViewPayload };
   transitionPermitPhase: { req: TransitionPermitRequest; res: SiteViewPayload };
-  optimizeSimops: { req: OptimizeSimopsRequest; res: { plan: SimopsPlan; site?: SiteViewPayload } };
+  optimizeSimops: { req: OptimizeSimopsRequest; res: { plan: SimopsPlan; site?: SiteViewPayload; syncWarnings?: string[] } };
   updateTopology: { req: UpdateTopologyRequest; res: SiteViewPayload };
   exportTopology: { req: ExportTopologyRequest; res: ExportTopologyResponse };
   getAuditLedger: { req: { siteId: Id }; res: AuditLedgerResponse };
