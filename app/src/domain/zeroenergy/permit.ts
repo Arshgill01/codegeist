@@ -1,34 +1,122 @@
+import { activeClaims, getDistinctActiveLockCountForPermit, protectedPermit } from './lockbox';
+import { energySources, flood, freshZero, paths } from './reachability';
+import { expandGraph, portKey, secured } from './topology';
 import type {
-  Id,
-  JiraPermitEntityProperty,
-  PermitEvaluation,
-  SiteSnapshot,
+  Id, IsolationRequirement, JiraPermitEntityProperty, NormalPhase, PermitEvaluation, SiteSnapshot,
 } from './types';
 
 export interface PermitEvalOptions {
   nowIso?: string;
 }
 
+const phases: NormalPhase[] = [
+  'DRAFT', 'ISOLATION_LOCKED', 'ZERO_ENERGY_VERIFIED', 'WORK_ACTIVE', 'CLEARANCE_REQUESTED', 'RESTORED',
+];
+
 export function evaluatePermit(
-  _snapshot: SiteSnapshot,
-  _permitId: Id,
-  _options?: PermitEvalOptions,
+  snapshot: SiteSnapshot,
+  permitId: Id,
+  options: PermitEvalOptions = {},
 ): PermitEvaluation {
-  throw new Error('Not implemented: Wave 1A');
+  const p = snapshot.permits[permitId];
+  if (!p) throw new Error('Unknown permit ' + permitId);
+  const now = Date.parse(options.nowIso ?? new Date().toISOString());
+  const t = snapshot.topology;
+  const g = expandGraph(snapshot, 'PROOF');
+  const { residuals } = energySources(snapshot, g, now);
+  const targets = p.scope.protectedPorts.map(portKey);
+  const { witnesses } = paths(snapshot, g, g.primary, targets);
+  const requirements: IsolationRequirement[] = [...p.isolationRequirements];
+  for (const deviceId of p.scope.mandatoryDeviceIds) {
+    if (!requirements.some(r => r.deviceId === deviceId)) {
+      const device = t.nodes.find(n => n.id === deviceId)?.device;
+      requirements.push({ deviceId, purpose: 'ISOLATE', requiredPosition: device?.isolationPosition ?? 'OPEN' });
+    }
+  }
+  const missingIsolators = requirements.filter(r => {
+    const n = t.nodes.find(n => n.id === r.deviceId);
+    const o = snapshot.observations[r.deviceId];
+    if (r.purpose === 'DISSIPATE') return n?.kind !== 'BLEED_VALVE' || o?.fault !== 'NONE' ||
+      (o.position !== 'OPEN' && o.position !== 'LOCKED_OPEN');
+    return !n || n.device?.isolationPosition !== r.requiredPosition || !secured(snapshot, n, permitId);
+  });
+  const residualIds = new Set(p.scope.residualIds);
+  for (const r of t.residuals) {
+    const exposed = flood(g, [portKey(r.reservoir)]);
+    if (targets.some(k => exposed.has(k)) || r.exposedPorts.some(port => targets.includes(portKey(port)))) {
+      residualIds.add(r.id);
+    }
+  }
+  const unresolvedResidualIds = [...residualIds].filter(id => {
+    const r = t.residuals.find(r => r.id === id);
+    return !r || residuals.has(portKey(r.reservoir)) || snapshot.residuals[id]?.dischargeEpoch !== p.isolationEpoch;
+  }).sort();
+  const meterIds = new Set(p.scope.requiredMeterIds);
+  for (const r of t.residuals) if (residualIds.has(r.id)) for (const id of r.meterIds) meterIds.add(id);
+  const missingMeterIds = [...meterIds].filter(id => !freshZero(snapshot, id, p.isolationEpoch, now)).sort();
+  const lockCount = getDistinctActiveLockCountForPermit(snapshot, permitId);
+  const active = protectedPermit(p);
+  const backfeed = p.holds.includes('BACKFEED_BLOCKED') || (active && witnesses.length > 0);
+  const unknown = p.holds.includes('UNKNOWN_UNVERIFIED') || !t.verified || p.topologyHash !== snapshot.topologyHash ||
+    !targets.length || targets.some(k => !g.refs.has(k)) || !t.nodes.some(n => n.id === p.scope.targetNodeId);
+  const isolationReasons: string[] = [];
+  if (unknown) isolationReasons.push('Topology or work scope is unverified');
+  if (witnesses.length || backfeed) isolationReasons.push('Primary energy path or backfeed hold');
+  const missing = missingIsolators.filter(r => r.purpose === 'ISOLATE');
+  if (missing.length) isolationReasons.push('Missing isolation locks on ' + missing.map(r => r.deviceId).join(', '));
+  const blockingReasons = [...isolationReasons];
+  if (missingIsolators.length > missing.length) blockingReasons.push('Discharge route unavailable');
+  if (unresolvedResidualIds.length) blockingReasons.push('Stored energy at ' + unresolvedResidualIds.join(', '));
+  if (targets.some(k => !t.meters.some(m => meterIds.has(m.id) && m.covers.some(ref => portKey(ref) === k)))) {
+    blockingReasons.push('Missing meter coverage for protected ports');
+  }
+  if (missingMeterIds.length) blockingReasons.push('Missing fresh zero readings from ' + missingMeterIds.join(', '));
+  const zeroEnergyVerified = active && !blockingReasons.length;
+  const lostVerification = (p.phase === 'WORK_ACTIVE' || p.phase === 'ZERO_ENERGY_VERIFIED') && !zeroEnergyVerified;
+  const effectiveState = backfeed ? 'BACKFEED_BLOCKED' : unknown || lostVerification ? 'UNKNOWN_UNVERIFIED' : p.phase;
+  const canTransitionTo = {} as PermitEvaluation['canTransitionTo'];
+  for (const phase of phases) {
+    const reasons: string[] = [];
+    if (phases.indexOf(phase) !== phases.indexOf(p.phase) + 1) {
+      reasons.push('Invalid transition from ' + p.phase + ' to ' + phase);
+    } else if (phase === 'ISOLATION_LOCKED') {
+      reasons.push(...isolationReasons);
+    } else if (phase === 'ZERO_ENERGY_VERIFIED' || phase === 'WORK_ACTIVE') {
+      reasons.push(...blockingReasons);
+    } else if (phase === 'RESTORED') {
+      if (activeClaims(snapshot).some(c => c.permitId === permitId)) reasons.push('Release personal claims first');
+      if (p.holds.length || unknown) reasons.push('Resolve verification holds first');
+    }
+    canTransitionTo[phase] = { allowed: reasons.length === 0, reasons };
+  }
+  return {
+    permitId, jiraIssueId: p.jiraIssueId, issueKey: p.issueKey, effectiveState, zeroEnergyVerified,
+    lockCount, backfeedCount: witnesses.length, hasActiveHazard: backfeed || unknown || (active && !zeroEnergyVerified),
+    missingIsolators, unresolvedResidualIds, missingMeterIds, backfeedWitnesses: witnesses, blockingReasons, canTransitionTo,
+  };
 }
 
 export function evaluateAllPermits(
-  _snapshot: SiteSnapshot,
-  _options?: PermitEvalOptions,
+  snapshot: SiteSnapshot,
+  options: PermitEvalOptions = {},
 ): Record<Id, PermitEvaluation> {
-  throw new Error('Not implemented: Wave 1A');
+  const nowIso = options.nowIso ?? new Date().toISOString();
+  return Object.fromEntries(Object.keys(snapshot.permits).sort().map(id => [id, evaluatePermit(snapshot, id, { nowIso })]));
 }
 
 export function buildPermitEntityProperty(
-  _snapshot: SiteSnapshot,
-  _evaluation: PermitEvaluation,
-  _auditHash: string,
-  _nowIso: string,
+  snapshot: SiteSnapshot,
+  evaluation: PermitEvaluation,
+  auditHash: string,
+  nowIso: string,
 ): JiraPermitEntityProperty {
-  throw new Error('Not implemented: Wave 1A');
+  const p = snapshot.permits[evaluation.permitId];
+  return {
+    schemaVersion: 1, siteId: snapshot.siteId, permitId: p.id, equipmentId: p.scope.targetNodeId,
+    zoneId: p.scope.zoneIds[0], permitState: evaluation.effectiveState,
+    zeroEnergyVerified: evaluation.zeroEnergyVerified ? 'true' : 'false',
+    lockCount: evaluation.lockCount, backfeedCount: evaluation.backfeedCount,
+    hasActiveHazard: evaluation.hasActiveHazard ? 'true' : 'false',
+    snapshotRevision: snapshot.revision, auditHash, updatedAt: nowIso,
+  };
 }
