@@ -227,9 +227,11 @@ function buildSiteJqlContributionFromEvaluations(
   const sharingLock: Record<Id, string[]> = {};
   for (const [deviceId, summary] of Object.entries(deviceLocks)) {
     const issueIds = new Set<string>();
-    for (const pid of summary.activePermitIds) {
-      const jiraId = permitIdToIssueId.get(pid);
-      if (jiraId) issueIds.add(jiraId);
+    for (const lock of summary.activePersonalLocks) {
+      for (const pid of lock.permitIds) {
+        const jiraId = permitIdToIssueId.get(pid);
+        if (jiraId) issueIds.add(jiraId);
+      }
     }
     if (issueIds.size > 0) {
       sharingLock[deviceId] = [...issueIds].sort().slice(0, 900);
@@ -1355,12 +1357,16 @@ export class SafetyCommandService {
       );
     }
 
+    const normalizedReading =
+      parsed.isExactZero && meter.precision > 0
+        ? `0.${'0'.repeat(meter.precision)}`
+        : req.reading;
     const ts = this.nowIso();
     const validUntil = new Date(this.now().getTime() + meter.maximumAgeSeconds * 1000).toISOString();
     const evidence: MeterEvidence = {
       id: `MTR-${req.meterId}-${req.commandId}`,
       meterId: req.meterId,
-      reading: req.reading,
+      reading: normalizedReading,
       unit: meter.unit,
       measuredAt: ts,
       verifiedBy: currentUser.accountId,
