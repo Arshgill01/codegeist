@@ -1,10 +1,6 @@
+import { expandGraph, portKey, type Arc, type PortGraph } from './topology';
 import type {
-  EvaluationMode,
-  PortRef,
-  ReachabilityResult,
-  SiteSnapshot,
-  Witness,
-  WitnessMode,
+  EvaluationMode, Id, PortRef, ReachabilityResult, SiteSnapshot, Witness, WitnessMode,
 } from './types';
 
 export interface ReachabilityOptions {
@@ -14,12 +10,162 @@ export interface ReachabilityOptions {
   maxWitnesses?: number;
 }
 
+export function freshZero(snapshot: SiteSnapshot, meterId: Id, epoch: number, now: number, since = -Infinity) {
+  const meter = snapshot.topology.meters.find(m => m.id === meterId);
+  const readings = snapshot.meters[meterId] ?? [];
+  if (!meter || !readings.length) return false;
+  const time = Math.max(...readings.map(e => Date.parse(e.measuredAt)));
+  if (!(time <= now && now - time <= meter.maximumAgeSeconds * 1000 && time >= since)) return false;
+  // A later live reading (or a contradictory simultaneous reading) supersedes a zero.
+  return readings.filter(e => Date.parse(e.measuredAt) === time).every(e =>
+    e.meterId === meterId && e.unit === meter.unit && e.procedureId === meter.procedureId &&
+    e.reading === '0.0' && e.isolationEpoch === epoch && e.topologyHash === snapshot.topologyHash &&
+    now < Date.parse(e.validUntil));
+}
+
+export function flood(g: PortGraph, sources: string[], cut?: Set<Id>) {
+  const reached = new Set(sources);
+  for (const key of reached) {
+    for (const a of g.out.get(key)!) {
+      if (!a.switchId || !cut?.has(a.switchId)) reached.add(a.to);
+    }
+  }
+  return reached;
+}
+
+export function energySources(snapshot: SiteSnapshot, g: PortGraph, now: number, actual?: PortGraph) {
+  const primary = flood(g, g.primary);
+  const residuals = new Map<string, Id>();
+  // Route verification follows actual device positions, even in proof mode.
+  const observed = actual ?? (snapshot.topology.residuals.length ? expandGraph(snapshot, 'OBSERVED') : g);
+  for (const r of snapshot.topology.residuals) {
+    const state = snapshot.residuals[r.id];
+    const key = portKey(r.reservoir);
+    const route = flood(observed, [key]);
+    const since = Math.max(state?.lastBledAt ? Date.parse(state.lastBledAt) : -Infinity,
+      ...r.bleedDeviceIds.map(id => Date.parse(snapshot.observations[id]?.observedAt)));
+    const ready = snapshot.topology.verified && state?.residualId === r.id &&
+      r.bleedDeviceIds.length > 0 && r.bleedDeviceIds.every(id => {
+        const o = snapshot.observations[id];
+        return o?.fault === 'NONE' && (o.position === 'OPEN' || o.position === 'LOCKED_OPEN') &&
+          snapshot.topology.nodes.some(n => n.id === id && n.kind === 'BLEED_VALVE' &&
+            n.transfers.some(t => t.kind === 'SWITCH' && route.has(id + '.' + t.from)));
+      }) && r.meterIds.length > 0 && r.meterIds.every(id =>
+        freshZero(snapshot, id, state.dischargeEpoch, now, since)) &&
+      Object.values(snapshot.permits).every(p => p.phase === 'DRAFT' || p.phase === 'RESTORED' ||
+        !p.scope.residualIds.includes(r.id) || p.isolationEpoch === state.dischargeEpoch);
+    // Primary closure is a fixed point. Adding a reservoir already in it cannot extend it.
+    if (!ready || primary.has(key)) residuals.set(key, r.id);
+  }
+  return { primary, residuals, sources: [...new Set([...g.primary, ...residuals.keys()])].sort() };
+}
+
+// First minimize physical length with 0-1 layers, then BFS on tight arcs only.
+// Parent links always decrease total arc count, even through zero-cost cycles.
+function shortestParents(g: PortGraph, sources: string[]) {
+  const distance = new Map<string, number>();
+  let layer = [...sources];
+  for (let d = 0; layer.length; d++) {
+    const next: string[] = [];
+    while (layer.length) {
+      const key = layer.pop()!;
+      if (distance.has(key)) continue;
+      distance.set(key, d);
+      for (const a of g.out.get(key)!) (a.physical ? next : layer).push(a.to);
+    }
+    layer = next;
+  }
+  const parents = new Map<string, Arc[]>();
+  const depth = new Map(sources.map(s => [s, 0]));
+  const queue = [...sources];
+  for (const key of queue) {
+    const step = depth.get(key)! + 1;
+    for (const a of g.out.get(key)!) {
+      if (distance.get(key)! + Number(a.physical) !== distance.get(a.to)) continue;
+      if (!depth.has(a.to)) {
+        depth.set(a.to, step);
+        parents.set(a.to, []);
+        queue.push(a.to);
+      }
+      if (depth.get(a.to) === step) parents.get(a.to)!.push(a);
+    }
+  }
+  return parents;
+}
+
+export function witness(snapshot: SiteSnapshot, g: PortGraph, source: string, arcs: Arc[], residualId?: Id): Witness {
+  const physical = arcs.filter(a => a.physical);
+  const nodeIds = [g.refs.get(source)!.nodeId, ...physical.map(a => g.refs.get(a.to)!.nodeId)];
+  const target = arcs.at(-1)?.to ?? source;
+  return {
+    source: g.refs.get(source)!, target: g.refs.get(target)!, carrier: g.carriers.get(target)!,
+    physicalEdgeIds: physical.map(a => a.id), transferIds: arcs.filter(a => !a.physical).map(a => a.id),
+    nodeIds, uncertainDeviceIds: [...new Set(nodeIds.filter(id => g.unknown.has(id)))],
+    ...(residualId ? { residualId } : {}), physicalHops: physical.length,
+    topologyHash: snapshot.topologyHash, snapshotRevision: snapshot.revision,
+  };
+}
+
+export function paths(
+  snapshot: SiteSnapshot, graph: PortGraph, sources: string[], targets: string[],
+  mode: WitnessMode = 'SHORTEST', max = Infinity, residuals = new Map<string, Id>(),
+) {
+  const parents = mode === 'ALL_SIMPLE' ? new Map<string, Arc[]>() : shortestParents(graph, sources);
+  if (mode === 'ALL_SIMPLE') {
+    for (const key of [...flood(graph, sources)].sort()) {
+      for (const a of graph.out.get(key)!) {
+        if (!parents.has(a.to)) parents.set(a.to, []);
+        parents.get(a.to)!.push(a);
+      }
+    }
+  }
+  const roots = new Set(sources);
+  const witnesses: Witness[] = [];
+  for (const target of [...new Set(targets)].sort()) {
+    const visited = new Set([target]);
+    const reversed: Arc[] = [];
+    const stack = [{ key: target, index: 0 }];
+    while (stack.length) {
+      const frame = stack.at(-1)!;
+      if (frame.index === 0 && roots.has(frame.key)) {
+        if (witnesses.length >= max) return { witnesses, witnessEnumerationComplete: false };
+        witnesses.push(witness(snapshot, graph, frame.key, [...reversed].reverse(), residuals.get(frame.key)));
+        if (mode === 'SHORTEST') break;
+      }
+      const arc = parents.get(frame.key)?.[frame.index++];
+      if (!arc) {
+        stack.pop();
+        visited.delete(frame.key);
+        reversed.pop();
+      } else if (!visited.has(arc.from)) {
+        visited.add(arc.from);
+        reversed.push(arc);
+        stack.push({ key: arc.from, index: 0 });
+      }
+    }
+  }
+  return { witnesses, witnessEnumerationComplete: true };
+}
+
 export function evaluateReachability(
-  _snapshot: SiteSnapshot,
-  _mode: EvaluationMode,
-  _options?: ReachabilityOptions,
+  snapshot: SiteSnapshot,
+  mode: EvaluationMode,
+  options: ReachabilityOptions = {},
 ): ReachabilityResult {
-  throw new Error('Not implemented: Wave 1A');
+  const g = expandGraph(snapshot, mode);
+  const now = Date.parse(options.nowIso ?? new Date().toISOString());
+  const { sources, residuals } = energySources(snapshot, g, now, mode === 'OBSERVED' ? g : undefined);
+  const keys = [...flood(g, sources)].sort();
+  const energizedPorts = keys.map(k => g.refs.get(k)!);
+  const targets = options.targetPorts?.map(portKey) ?? keys;
+  const edges = keys.flatMap(k => g.out.get(k)!.filter(a => a.physical).map(a => a.id));
+  return {
+    mode, status: snapshot.topology.verified && targets.every(t => g.refs.has(t)) ? 'COMPLETE' : 'INCOMPLETE',
+    energizedPorts, energizedNodeIds: [...new Set(energizedPorts.map(p => p.nodeId))].sort(),
+    energizedEdgeIds: [...new Set(edges)].sort(), unknownDeviceIds: [...g.unknown].sort(),
+    unresolvedResidualIds: [...residuals.values()].sort(),
+    ...paths(snapshot, g, sources, targets, options.witnessMode, options.maxWitnesses, residuals),
+  };
 }
 
 export function formatWitnessPath(witness: Witness): string {
