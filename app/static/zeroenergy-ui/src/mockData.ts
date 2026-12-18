@@ -1228,7 +1228,8 @@ function computeMockReachability(snapshot: SiteSnapshot, mode: 'OBSERVED' | 'PRO
     });
     const metersZero = res.meterIds.every((mid) => {
       const evs = snapshot.meters[mid] ?? [];
-      return evs.some((ev) => isExactZeroReading(ev.reading));
+      const latest = evs[evs.length - 1];
+      return Boolean(latest && isExactZeroReading(latest.reading));
     });
     if (!st || st.energizedLatch || !bleedsOpen || !metersZero) {
       unresolvedResidualIds.push(res.id);
@@ -1437,7 +1438,8 @@ function buildPermitEvaluations(
     const unresolvedResidualIds = permit.scope.residualIds.filter((rid) => proofReach.unresolvedResidualIds.includes(rid));
     const missingMeterIds = permit.scope.requiredMeterIds.filter((mid) => {
       const evs = snapshot.meters[mid] ?? [];
-      return !evs.some((ev) => isExactZeroReading(ev.reading));
+      const latest = evs[evs.length - 1];
+      return !latest || !isExactZeroReading(latest.reading);
     });
     const missingIsolators = permit.isolationRequirements.filter((req) => {
       if (req.purpose === 'DISSIPATE') return false;
@@ -1469,7 +1471,11 @@ function buildPermitEvaluations(
       missingMeterIds.length === 0 &&
       lockIdsForPermit.size > 0;
 
-    const effectiveState = !snapshot.topology.verified
+    const lostVerification =
+      (permit.phase === 'WORK_ACTIVE' || permit.phase === 'ZERO_ENERGY_VERIFIED') &&
+      !zeroEnergyVerified;
+
+    const effectiveState = !snapshot.topology.verified || lostVerification
       ? 'UNKNOWN_UNVERIFIED'
       : hasFaultBackfeed
         ? 'BACKFEED_BLOCKED'
@@ -1539,7 +1545,7 @@ function buildSiteViewPayload(rec: MockSiteRecord): SiteViewPayload {
   const simopsPlan = buildSimopsPlan(rec, false);
   const liveJiraIssues: Record<string, JiraIssueLiveStatus> = {};
   for (const p of Object.values(rec.snapshot.permits)) {
-    liveJiraIssues[p.issueKey] = {
+    liveJiraIssues[p.jiraIssueId] = {
       issueId: p.jiraIssueId,
       issueKey: p.issueKey,
       summary: p.summary,
@@ -1786,12 +1792,97 @@ export async function mockInvoke<M extends ResolverMethodName>(
       if (!rec) return { ok: false, code: 'NOT_FOUND', message: 'Site not found.' };
 
       const first = r.actions[0];
+      const firstObs = first ? rec.snapshot.observations[first.deviceId] : undefined;
+      if (
+        !rec.snapshot.topology.verified ||
+        !first ||
+        !firstObs ||
+        firstObs.position === 'UNKNOWN' ||
+        firstObs.fault !== 'NONE' ||
+        firstObs.position === 'FAILED_OPEN'
+      ) {
+        const unknownSim: SimulationResult = {
+          decision: 'UNKNOWN',
+          requestedActions: r.actions,
+          newlyEnergized: [],
+          newlyDeenergized: [],
+          newlyAddedSourcePorts: [],
+          newlyExposedPermits: [],
+          allBlockingPermits: [],
+          residualsRecharged: [],
+          conflictingLockIds: [],
+          safeAlternative: r.serviceGoal
+            ? {
+                status: 'INFEASIBLE',
+                actions: [],
+                energizedPathNodeIds: [],
+                energizedEdgeIds: [],
+                summary: 'No verified safe sequence while topology or device state is unverified/faulted.',
+              }
+            : undefined,
+          snapshotRevision: rec.snapshot.revision,
+        };
+        return { ok: true, data: unknownSim as ResolverMethodMap[M]['res'] };
+      }
+
       const deviceLocks = buildDeviceLocks(rec.snapshot);
       const closingTb1 = first && first.deviceId === 'TB-1' && first.desiredPosition === 'CLOSED';
       const closingQa = first && first.deviceId === 'QA' && first.desiredPosition === 'CLOSED';
       const openingFluid = first && (first.deviceId === 'VS' || first.deviceId === 'VR') && first.desiredPosition === 'OPEN';
 
       if (closingTb1 || closingQa || openingFluid) {
+        const witnessBa: Witness = closingTb1
+          ? {
+              source: { nodeId: 'UPS-B', portId: 'tie' },
+              target: { nodeId: 'BA', portId: 'tie' },
+              carrier: 'ELECTRICAL_480V',
+              physicalEdgeIds: ['e-upsb-tb1', 'e-tb1-ba'],
+              transferIds: ['t-tb1'],
+              nodeIds: ['UPS-B', 'TB-1', 'BA'],
+              uncertainDeviceIds: [],
+              physicalHops: 2,
+              topologyHash: rec.snapshot.topologyHash,
+              snapshotRevision: rec.snapshot.revision,
+            }
+          : {
+              source: { nodeId: 'UPS-A', portId: 'out' },
+              target: { nodeId: 'BA', portId: 'in' },
+              carrier: 'ELECTRICAL_480V',
+              physicalEdgeIds: ['e-upsa-qa', 'e-qa-ba'],
+              transferIds: ['t-qa'],
+              nodeIds: ['UPS-A', 'QA', 'BA'],
+              uncertainDeviceIds: [],
+              physicalHops: 2,
+              topologyHash: rec.snapshot.topologyHash,
+              snapshotRevision: rec.snapshot.revision,
+            };
+
+        const witnessPda: Witness = closingTb1
+          ? {
+              source: { nodeId: 'UPS-B', portId: 'tie' },
+              target: { nodeId: 'PDA', portId: 'in' },
+              carrier: 'ELECTRICAL_480V',
+              physicalEdgeIds: ['e-upsb-tb1', 'e-tb1-ba', 'e-ba-pda'],
+              transferIds: ['t-tb1'],
+              nodeIds: ['UPS-B', 'TB-1', 'BA', 'PDA'],
+              uncertainDeviceIds: [],
+              physicalHops: 3,
+              topologyHash: rec.snapshot.topologyHash,
+              snapshotRevision: rec.snapshot.revision,
+            }
+          : {
+              source: { nodeId: 'UPS-A', portId: 'out' },
+              target: { nodeId: 'PDA', portId: 'in' },
+              carrier: 'ELECTRICAL_480V',
+              physicalEdgeIds: ['e-upsa-qa', 'e-qa-ba', 'e-ba-pda'],
+              transferIds: ['t-qa'],
+              nodeIds: ['UPS-A', 'QA', 'BA', 'PDA'],
+              uncertainDeviceIds: [],
+              physicalHops: 3,
+              topologyHash: rec.snapshot.topologyHash,
+              snapshotRevision: rec.snapshot.revision,
+            };
+
         const witnessP201: Witness = closingTb1
           ? {
               source: { nodeId: 'UPS-B', portId: 'tie' },
@@ -1832,16 +1923,23 @@ export async function mockInvoke<M extends ResolverMethodName>(
               };
 
         const lockSummary = deviceLocks[first.deviceId];
-        const blockingPermitIds =
+        const blockingPermitIds = (
           lockSummary && lockSummary.activePermitIds.length > 0
             ? lockSummary.activePermitIds
             : Object.keys(rec.snapshot.permits).filter((pid) =>
                 rec.snapshot.permits[pid].scope.mandatoryDeviceIds.includes(first.deviceId),
-              );
+              )
+        ).sort();
 
         const blockingPermits = blockingPermitIds.map((pid) => {
           const permit = rec.snapshot.permits[pid];
           const pLocks = (lockSummary?.activePersonalLocks ?? []).filter((pl) => pl.permitIds.includes(pid));
+          const permitWitness =
+            !openingFluid && permit.scope.targetNodeId === 'BA'
+              ? witnessBa
+              : !openingFluid && permit.scope.targetNodeId === 'PDA'
+                ? witnessPda
+                : witnessP201;
           return {
             permitId: pid,
             jiraIssueId: permit.jiraIssueId,
@@ -1849,9 +1947,9 @@ export async function mockInvoke<M extends ResolverMethodName>(
             lockIds: pLocks.map((l) => l.lockId),
             holderAccountIds: pLocks.map((l) => l.holderAccountId),
             holderDisplayNames: pLocks.map((l) => l.holderDisplayName),
-            witnesses: [witnessP201],
+            witnesses: [permitWitness],
             reasons: [
-              `3-hop backfeed energizes protected scope via ${witnessP201.nodeIds.join(' -> ')}.`,
+              `${permitWitness.physicalHops}-hop backfeed energizes protected scope via ${permitWitness.nodeIds.join(' -> ')}.`,
               pLocks.length > 0
                 ? `Group Lockbox lock held by ${pLocks.map((l) => l.holderDisplayName).join(', ')}.`
                 : 'Active permit isolation requirement blocks actuation.',
@@ -1883,6 +1981,59 @@ export async function mockInvoke<M extends ResolverMethodName>(
                   summary: 'Keep TB-1 LOCKED_OPEN -> Close QB to energize R4.b via Bus B (UPS-B -> QB -> BB -> PDB -> R4.b) with 0 A-side permit exposure.',
                 }
               : undefined,
+          snapshotRevision: rec.snapshot.revision,
+        };
+        return { ok: true, data: sim as ResolverMethodMap[M]['res'] };
+      }
+
+      // Process 200 or other device locks check when not Hall 4 TB-1/QA/VS/VR
+      const targetLockSummary = deviceLocks[first.deviceId];
+      if (targetLockSummary && targetLockSummary.activePermitIds.length > 0) {
+        const blockingPermits = targetLockSummary.activePermitIds.map((pid) => {
+          const permit = rec.snapshot.permits[pid];
+          const pLocks = targetLockSummary.activePersonalLocks.filter((pl) => pl.permitIds.includes(pid));
+          const w: Witness = {
+            source: { nodeId: first.deviceId, portId: 'in' },
+            target: { nodeId: permit.scope.targetNodeId, portId: permit.scope.protectedPorts[0]?.portId ?? 'e' },
+            carrier: 'ELECTRICAL_480V',
+            physicalEdgeIds: [],
+            transferIds: [],
+            nodeIds: [first.deviceId, permit.scope.targetNodeId],
+            uncertainDeviceIds: [],
+            physicalHops: 1,
+            topologyHash: rec.snapshot.topologyHash,
+            snapshotRevision: rec.snapshot.revision,
+          };
+          return {
+            permitId: pid,
+            jiraIssueId: permit.jiraIssueId,
+            issueKey: permit.issueKey,
+            lockIds: pLocks.map((l) => l.lockId),
+            holderAccountIds: pLocks.map((l) => l.holderAccountId),
+            holderDisplayNames: pLocks.map((l) => l.holderDisplayName),
+            witnesses: [w],
+            reasons: [`Group Lockbox lock held on ${first.deviceId}.`],
+          };
+        });
+        const sim: SimulationResult = {
+          decision: 'BLOCKED',
+          requestedActions: r.actions,
+          newlyEnergized: [],
+          newlyDeenergized: [],
+          newlyAddedSourcePorts: [],
+          newlyExposedPermits: blockingPermits,
+          allBlockingPermits: blockingPermits,
+          residualsRecharged: [],
+          conflictingLockIds: targetLockSummary.activePersonalLocks.map((l) => l.lockId),
+          safeAlternative: r.serviceGoal
+            ? {
+                status: 'INFEASIBLE',
+                actions: [],
+                energizedPathNodeIds: [],
+                energizedEdgeIds: [],
+                summary: `No verified conflict-free alternative restoration path found while ${first.deviceId} remains locked.`,
+              }
+            : undefined,
           snapshotRevision: rec.snapshot.revision,
         };
         return { ok: true, data: sim as ResolverMethodMap[M]['res'] };
@@ -2079,6 +2230,35 @@ export async function mockInvoke<M extends ResolverMethodName>(
       }
 
       if (!isExactZeroReading(r.reading)) {
+        rec.snapshot.meters[meter.id] = [
+          ...(rec.snapshot.meters[meter.id] ?? []),
+          {
+            id: `ev-${meter.id}-live-${Date.now()}`,
+            meterId: meter.id,
+            reading: r.reading,
+            unit: meter.unit,
+            measuredAt: new Date().toISOString(),
+            verifiedBy: CURRENT_USER.accountId,
+            verifiedByName: CURRENT_USER.displayName,
+            instrumentId: r.instrumentId || 'FLUKE-87V-CAL',
+            procedureId: meter.procedureId,
+            isolationEpoch: permit.isolationEpoch,
+            topologyHash: rec.snapshot.topologyHash,
+            validUntil: '2026-12-19T12:00:00.000Z',
+          },
+        ];
+        for (const res of rec.snapshot.topology.residuals) {
+          if (res.meterIds.includes(meter.id)) {
+            rec.snapshot.residuals[res.id] = {
+              ...(rec.snapshot.residuals[res.id] ?? {
+                residualId: res.id,
+                energizedLatch: true,
+                dischargeEpoch: permit.isolationEpoch,
+              }),
+              energizedLatch: true,
+            };
+          }
+        }
         rec.snapshot.revision += 1;
         rec.snapshot.stamp = `stamp-${rec.snapshot.siteId}-r${rec.snapshot.revision}`;
         await appendAuditEvent(rec, {
@@ -2094,6 +2274,12 @@ export async function mockInvoke<M extends ResolverMethodName>(
           ok: false,
           code: 'GUARD_BLOCKED',
           message: `METER_LIVE_DETECTED: ${r.reading} ${meter.unit} on ${meter.id} is non-zero! Zero-energy verification refused and logged to SHA-256 ledger.`,
+          details: {
+            eventType: 'METER_LIVE_DETECTED',
+            meterId: meter.id,
+            reading: r.reading,
+            unit: meter.unit,
+          },
         };
       }
 
@@ -2137,9 +2323,11 @@ export async function mockInvoke<M extends ResolverMethodName>(
       ];
 
       // Auto-advance permit phase if all required meters + bleeds are satisfied
-      const allMetersZero = permit.scope.requiredMeterIds.every((mid) =>
-        (rec.snapshot.meters[mid] ?? []).some((ev) => isExactZeroReading(ev.reading)),
-      );
+      const allMetersZero = permit.scope.requiredMeterIds.every((mid) => {
+        const evs = rec.snapshot.meters[mid] ?? [];
+        const latest = evs[evs.length - 1];
+        return Boolean(latest && isExactZeroReading(latest.reading));
+      });
       if (allMetersZero && permit.phase === 'ISOLATION_LOCKED') {
         permit.phase = 'ZERO_ENERGY_VERIFIED';
       }
@@ -2223,9 +2411,67 @@ export async function mockInvoke<M extends ResolverMethodName>(
       const r = req as ResolverMethodMap['updateTopology']['req'];
       const siteId = r.siteId || mockStore.activeSiteId || 'hall-4';
       let rec = mockStore.sites[siteId];
+      const isNewCustomSite = !rec;
       if (!rec) {
-        rec = await createHall4Record();
+        const baseTopology: Topology = r.topology ?? {
+          schemaVersion: 1,
+          id: siteId,
+          name: `${r.projectKey || 'CUSTOM'} — Custom Facility Netlist`,
+          revision: 1,
+          verified: Boolean(r.markVerified),
+          nodes: [],
+          edges: [],
+          zones: [],
+          residuals: [],
+          meters: [],
+        };
+        const initialObs: SiteSnapshot['observations'] = {};
+        for (const node of baseTopology.nodes) {
+          if (node.device) {
+            initialObs[node.id] = {
+              deviceId: node.id,
+              position: node.device.isolationPosition === 'OPEN' ? 'CLOSED' : 'OPEN',
+              fault: 'NONE',
+              observedAt: new Date().toISOString(),
+              observedBy: CURRENT_USER.accountId,
+              revision: 1,
+            };
+          }
+        }
+        const initialRes: SiteSnapshot['residuals'] = {};
+        for (const res of baseTopology.residuals) {
+          initialRes[res.id] = {
+            residualId: res.id,
+            energizedLatch: true,
+            dischargeEpoch: 1,
+          };
+        }
+        const topologyHash = await sha256HexBrowser(canonicalJsonBrowser(baseTopology));
+        rec = {
+          snapshot: {
+            siteId,
+            projectKey: r.projectKey?.trim() || 'CUSTOM',
+            isExample: false,
+            revision: 0,
+            stamp: `stamp-${siteId}-r0`,
+            topologyHash,
+            topology: baseTopology,
+            observations: initialObs,
+            residuals: initialRes,
+            meters: {},
+            permits: {},
+            lockboxes: {},
+            equipmentLocks: {},
+            personalLocks: {},
+            claims: {},
+            turnaroundAnchorIso: '2026-12-18T00:00:00.000Z',
+          },
+          stagedDrafts: [],
+          events: [],
+          simopsCommitted: false,
+        };
         mockStore.sites[siteId] = rec;
+        mockStore.activeSiteId = siteId;
       }
 
       if (r.faultInjection) {
@@ -2244,7 +2490,7 @@ export async function mockInvoke<M extends ResolverMethodName>(
       if (r.topology) {
         rec.snapshot.topology = {
           ...r.topology,
-          revision: rec.snapshot.topology.revision + 1,
+          revision: isNewCustomSite ? r.topology.revision : rec.snapshot.topology.revision + 1,
           verified: r.markVerified ?? r.topology.verified,
         };
       } else if (r.jsonText) {

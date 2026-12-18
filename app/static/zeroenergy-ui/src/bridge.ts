@@ -30,6 +30,7 @@ export interface ResolvedSurfaceContext {
   unboundPreview?: boolean;
   gadgetConfig?: Record<string, unknown>;
   automationConfig?: Record<string, unknown>;
+  automationInvalidInputs?: Record<string, string>;
   rawContext?: FullContext;
 }
 
@@ -39,6 +40,7 @@ export interface BridgeAlert {
   message: string;
   retryAfterSeconds?: number;
   rovoPrompt?: string;
+  details?: Record<string, unknown>;
 }
 
 type BridgeModule = typeof import('@forge/bridge');
@@ -125,6 +127,104 @@ const VALID_STANDALONE_SURFACES: ReadonlySet<string> = new Set<ResolvedSurfaceKi
   'automationConfig',
 ]);
 
+export function normalizeAutomationInvalidInputs(rawInvalid: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!rawInvalid) return out;
+
+  if (Array.isArray(rawInvalid)) {
+    for (const item of rawInvalid) {
+      if (typeof item === 'string' && item.trim()) {
+        out[item.trim()] = `Invalid value for ${item.trim()}.`;
+      } else if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        const field =
+          typeof rec.field === 'string'
+            ? rec.field
+            : typeof rec.key === 'string'
+              ? rec.key
+              : typeof rec.name === 'string'
+                ? rec.name
+                : '';
+        const message =
+          typeof rec.message === 'string'
+            ? rec.message
+            : typeof rec.error === 'string'
+              ? rec.error
+              : field
+                ? `Invalid value for ${field}.`
+                : '';
+        if (field && message) {
+          out[field] = message;
+        }
+      }
+    }
+    return out;
+  }
+
+  if (typeof rawInvalid === 'object') {
+    for (const [field, val] of Object.entries(rawInvalid as Record<string, unknown>)) {
+      if (Array.isArray(val)) {
+        const joined = val.map((v) => String(v ?? '').trim()).filter(Boolean).join('; ');
+        if (joined) out[field] = joined;
+      } else if (typeof val === 'string' && val.trim()) {
+        out[field] = val.trim();
+      } else if (val && typeof val === 'object') {
+        const msg = (val as { message?: unknown }).message;
+        if (typeof msg === 'string' && msg.trim()) {
+          out[field] = msg.trim();
+        } else {
+          out[field] = `Invalid value for ${field}.`;
+        }
+      } else if (val === true) {
+        out[field] = `Invalid value for ${field}.`;
+      }
+    }
+  }
+  return out;
+}
+
+export function extractAutomationExtensionData(ext: Record<string, unknown>): {
+  inputs?: Record<string, unknown>;
+  invalidInputs: Record<string, string>;
+  actionKey?: string;
+} {
+  const dataObj =
+    ext.data && typeof ext.data === 'object' && !Array.isArray(ext.data)
+      ? (ext.data as Record<string, unknown>)
+      : undefined;
+  const nestedInputs =
+    dataObj?.inputs && typeof dataObj.inputs === 'object' && !Array.isArray(dataObj.inputs)
+      ? (dataObj.inputs as Record<string, unknown>)
+      : undefined;
+  const configObj =
+    ext.config && typeof ext.config === 'object' && !Array.isArray(ext.config)
+      ? (ext.config as Record<string, unknown>)
+      : undefined;
+
+  const errorsObj =
+    ext.errors && typeof ext.errors === 'object' && !Array.isArray(ext.errors)
+      ? (ext.errors as Record<string, unknown>)
+      : undefined;
+  const invalidInputs = normalizeAutomationInvalidInputs(errorsObj?.invalidInputs);
+
+  const actionObj =
+    ext.action && typeof ext.action === 'object' && !Array.isArray(ext.action)
+      ? (ext.action as Record<string, unknown>)
+      : undefined;
+  const actionKey =
+    typeof actionObj?.key === 'string'
+      ? actionObj.key
+      : typeof ext.actionKey === 'string'
+        ? ext.actionKey
+        : undefined;
+
+  return {
+    inputs: nestedInputs ?? dataObj ?? configObj,
+    invalidInputs,
+    actionKey,
+  };
+}
+
 export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
   if (!inForgeIframe) {
     const params =
@@ -165,7 +265,6 @@ export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
       unboundPreview,
       gadgetConfig: { siteId: params.get('siteId') || 'all' },
       automationConfig: {
-        actionKey: params.get('actionKey') || 'evaluate-permit-gate',
         siteId: 'hall-4',
         equipmentId: 'P-201',
         deviceId: 'TB-1',
@@ -174,6 +273,7 @@ export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
         issueKey: '{{issue.key}}',
         requestedTransition: 'WORK_ACTIVE',
       },
+      automationInvalidInputs: {},
     };
   }
 
@@ -182,7 +282,9 @@ export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
   const ext = (ctx.extension ?? {}) as Record<string, unknown>;
   const extType = String(ext.type ?? '');
   const entryPoint = String(ext.entryPoint ?? '');
-  const moduleKey = String(ctx.moduleKey ?? '');
+  const rawModuleKey = String(ctx.moduleKey ?? '');
+  const autoExt = extractAutomationExtensionData(ext);
+  const moduleKey = autoExt.actionKey || rawModuleKey;
 
   const projectObj = (ext.project ?? {}) as Record<string, unknown>;
   const issueObj = (ext.issue ?? {}) as Record<string, unknown>;
@@ -220,10 +322,8 @@ export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
     issueKey,
     issueId,
     gadgetConfig: (ext.gadgetConfiguration as Record<string, unknown> | undefined) ?? undefined,
-    automationConfig:
-      (ext.config as Record<string, unknown> | undefined) ??
-      (ext.data as Record<string, unknown> | undefined) ??
-      undefined,
+    automationConfig: autoExt.inputs,
+    automationInvalidInputs: autoExt.invalidInputs,
     rawContext: ctx,
   };
 }
@@ -231,14 +331,16 @@ export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
 export async function callResolver<M extends ResolverMethodName>(
   method: M,
   req: ResolverMethodMap[M]['req'],
+  options?: { silent?: boolean },
 ): Promise<ResolverResponse<ResolverMethodMap[M]['res']>> {
   if (!inForgeIframe) {
     const res = await mockInvoke(method, req);
-    if (!res.ok) {
+    if (!res.ok && !options?.silent) {
       emitBridgeAlert({
         code: res.code,
         message: res.message,
         retryAfterSeconds: res.retryAfterSeconds,
+        details: res.details,
       });
     }
     return res;
@@ -261,11 +363,12 @@ export async function callResolver<M extends ResolverMethodName>(
         ? (unwrapped as ResolverResponse<ResolverMethodMap[M]['res']>)
         : { ok: true, data: unwrapped as ResolverMethodMap[M]['res'] };
 
-    if (!response.ok) {
+    if (!response.ok && !options?.silent) {
       emitBridgeAlert({
         code: response.code,
         message: response.message,
         retryAfterSeconds: response.retryAfterSeconds,
+        details: response.details,
       });
     }
     return response;
@@ -287,11 +390,13 @@ export async function callResolver<M extends ResolverMethodName>(
           : msg,
       retryAfterSeconds: code === 'RATE_LIMITED' ? 10 : undefined,
     };
-    emitBridgeAlert({
-      code: payload.code,
-      message: payload.message,
-      retryAfterSeconds: payload.retryAfterSeconds,
-    });
+    if (!options?.silent) {
+      emitBridgeAlert({
+        code: payload.code,
+        message: payload.message,
+        retryAfterSeconds: payload.retryAfterSeconds,
+      });
+    }
     return payload;
   }
 }
@@ -391,12 +496,44 @@ export async function openRovoSafetyOfficer(prompt: string): Promise<{ opened: b
   }
 }
 
+type MockEventCallback = (payload?: unknown) => void;
+const mockForgeEventListeners = new Map<string, Set<MockEventCallback>>();
+const mockForgeSubmitListeners = new Set<(payload: Record<string, unknown>) => void>();
+let lastSubmittedForgePayload: Record<string, unknown> | null = null;
+
+export function emitMockForgeEvent(eventName: string, payload?: unknown): void {
+  const listeners = mockForgeEventListeners.get(eventName);
+  if (!listeners) return;
+  for (const fn of listeners) {
+    fn(payload);
+  }
+}
+
+export function onMockForgeSubmit(listener: (payload: Record<string, unknown>) => void): () => void {
+  mockForgeSubmitListeners.add(listener);
+  return () => {
+    mockForgeSubmitListeners.delete(listener);
+  };
+}
+
+export function getLastSubmittedForgePayload(): Record<string, unknown> | null {
+  return lastSubmittedForgePayload;
+}
+
 export async function subscribeForgeEvent(
   eventName: string,
   callback: (payload?: unknown) => void,
 ): Promise<() => void> {
   if (!inForgeIframe) {
-    return () => {};
+    let set = mockForgeEventListeners.get(eventName);
+    if (!set) {
+      set = new Set();
+      mockForgeEventListeners.set(eventName, set);
+    }
+    set.add(callback);
+    return () => {
+      set?.delete(callback);
+    };
   }
   try {
     const bridge = await loadForgeBridge();
@@ -407,12 +544,21 @@ export async function subscribeForgeEvent(
   }
 }
 
-export async function submitForgeView(payload: Record<string, unknown>): Promise<void> {
+export async function submitForgeView(
+  payload: Record<string, unknown>,
+  options?: { silentStandaloneAlert?: boolean },
+): Promise<void> {
+  lastSubmittedForgePayload = payload;
+  for (const listener of mockForgeSubmitListeners) {
+    listener(payload);
+  }
   if (!inForgeIframe) {
-    emitBridgeAlert({
-      code: 'INFO',
-      message: `Saved configuration via view.submit(${JSON.stringify(payload)}).`,
-    });
+    if (!options?.silentStandaloneAlert) {
+      emitBridgeAlert({
+        code: 'INFO',
+        message: `Saved configuration via view.submit(${JSON.stringify(payload)}).`,
+      });
+    }
     return;
   }
   const bridge = await loadForgeBridge();

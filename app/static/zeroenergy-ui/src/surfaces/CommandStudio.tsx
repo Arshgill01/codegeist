@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   Id,
   IsolationPlan,
@@ -38,7 +38,11 @@ export function CommandStudio({
   const [site, setSite] = useState<SiteViewPayload | undefined>(bootstrap.activeSite);
   const [sites, setSites] = useState<SiteSummary[]>(bootstrap.sites);
   const [mode, setMode] = useState<StudioMode>(1);
-  const [selectedNodeId, setSelectedNodeId] = useState<Id>('P-201');
+  const [selectedNodeId, setSelectedNodeId] = useState<Id>(() => {
+    const nodes = bootstrap.activeSite?.snapshot.topology.nodes ?? [];
+    const preferred = nodes.find((n) => n.id === 'P-201' || n.id === 'P1') ?? nodes[0];
+    return preferred?.id ?? 'P-201';
+  });
   const [isolationPlan, setIsolationPlan] = useState<IsolationPlan | null>(null);
   const [simulation, setSimulation] = useState<SimulationResult | null>(null);
   const [whatIfBannerOpen, setWhatIfBannerOpen] = useState<boolean>(false);
@@ -54,17 +58,57 @@ export function CommandStudio({
     return document.documentElement.getAttribute('data-color-mode') === 'light' ? 'light' : 'dark';
   });
 
+  const bootSiteId = bootstrap.activeSite?.snapshot.siteId;
+  const bootSiteStamp = bootstrap.activeSite?.snapshot.stamp;
+  const prevBootKeyRef = useRef<string>(
+    bootSiteId && bootSiteStamp ? `${bootSiteId}::${bootSiteStamp}` : '',
+  );
+
   useEffect(() => {
-    setSite(bootstrap.activeSite);
     setSites(bootstrap.sites);
+  }, [bootstrap.sites]);
+
+  // Synchronize site ONLY when bootstrap.activeSite siteId or stamp genuinely changes — NEVER on selectedNodeId!
+  useEffect(() => {
+    const nextKey = bootSiteId && bootSiteStamp ? `${bootSiteId}::${bootSiteStamp}` : '';
+    if (nextKey === prevBootKeyRef.current) {
+      return;
+    }
+    prevBootKeyRef.current = nextKey;
+    setSite(bootstrap.activeSite);
     if (bootstrap.activeSite) {
       const nodes = bootstrap.activeSite.snapshot.topology.nodes;
-      if (!nodes.some((n) => n.id === selectedNodeId)) {
+      setSelectedNodeId((prevSelected) => {
+        if (nodes.some((n) => n.id === prevSelected)) return prevSelected;
         const preferred = nodes.find((n) => n.id === 'P-201' || n.id === 'P1') ?? nodes[0];
-        if (preferred) setSelectedNodeId(preferred.id);
-      }
+        return preferred ? preferred.id : prevSelected;
+      });
     }
-  }, [bootstrap, selectedNodeId]);
+  }, [bootSiteId, bootSiteStamp, bootstrap.activeSite]);
+
+  const applyLocalSiteUpdate = useCallback((nextSite: SiteViewPayload) => {
+    setSite(nextSite);
+    setSites((prev) => {
+      const evals = Object.values(nextSite.permitEvaluations);
+      const updatedSummary: SiteSummary = {
+        siteId: nextSite.snapshot.siteId,
+        name: nextSite.snapshot.topology.name,
+        projectKey: nextSite.snapshot.projectKey,
+        isExample: nextSite.snapshot.isExample,
+        revision: nextSite.snapshot.revision,
+        permitCount: Object.keys(nextSite.snapshot.permits).length,
+        verifiedCount: evals.filter((e) => e.zeroEnergyVerified).length,
+        activeLockCount: Object.values(nextSite.snapshot.personalLocks).filter((l) => !l.removedAt).length,
+        hazardCount: evals.filter((e) => e.hasActiveHazard).length,
+        simopsConflictCount: nextSite.simopsPlan.initialConflicts.length,
+        headEventHash: nextSite.headEventHash,
+      };
+      const exists = prev.some((s) => s.siteId === updatedSummary.siteId);
+      return exists
+        ? prev.map((s) => (s.siteId === updatedSummary.siteId ? updatedSummary : s))
+        : [...prev, updatedSummary];
+    });
+  }, []);
 
   const toggleReducedMotion = () => {
     const next = !reducedMotion;
@@ -163,7 +207,7 @@ export function CommandStudio({
   }, [handleQuickSimulateTb1, handleQuickMinCut, handleHeaderAskRovo]);
 
   const handleCleanupSite = async () => {
-    if (!site) return;
+    if (!site || !site.snapshot.isExample) return;
     setCleaningUp(true);
     setCleanupNotice(null);
     try {
@@ -191,16 +235,28 @@ export function CommandStudio({
         totalPermits: 0,
         activeLocks: 0,
         trappedResiduals: 0,
+        trappedResidualMeta: 'All Reservoirs 0.0',
         simopsConflicts: 0,
       };
     }
     const evals = Object.values(site.permitEvaluations);
     const activeLocks = Object.values(site.snapshot.personalLocks).filter((l) => !l.removedAt).length;
+    const unresolvedIds = site.proofReachability.unresolvedResidualIds;
+    const trappedResidualMeta =
+      unresolvedIds.length > 0
+        ? unresolvedIds
+            .map((rid) => {
+              const spec = site.snapshot.topology.residuals.find((r) => r.id === rid);
+              return spec ? `${rid} (${spec.nominalReading} ${spec.unit})` : rid;
+            })
+            .join(', ')
+        : 'All Reservoirs 0.0';
     return {
       verifiedPermits: evals.filter((e) => e.zeroEnergyVerified).length,
       totalPermits: evals.length,
       activeLocks,
-      trappedResiduals: site.observedReachability.unresolvedResidualIds.length,
+      trappedResiduals: unresolvedIds.length,
+      trappedResidualMeta,
       simopsConflicts: site.simopsPlan.initialConflicts.length,
     };
   }, [site]);
@@ -292,17 +348,26 @@ export function CommandStudio({
             + Seed / Blueprints
           </button>
 
-          {site && (
-            <button
-              type="button"
-              className="ze-btn ze-btn-sm"
-              data-variant="danger"
-              disabled={cleaningUp}
-              onClick={() => void handleCleanupSite()}
-            >
-              {cleaningUp ? 'Cleaning…' : 'Cleanup Practice Data'}
-            </button>
-          )}
+          {site &&
+            (site.snapshot.isExample ? (
+              <button
+                type="button"
+                className="ze-btn ze-btn-sm"
+                data-variant="danger"
+                data-testid="cleanup-example-site-btn"
+                disabled={cleaningUp}
+                onClick={() => void handleCleanupSite()}
+              >
+                {cleaningUp ? 'Cleaning…' : 'Clean Up Example Site'}
+              </button>
+            ) : (
+              <span
+                className="ze-help-text"
+                data-testid="cleanup-disabled-note"
+              >
+                Cleanup is only enabled for practice example facilities
+              </span>
+            ))}
 
           <button
             type="button"
@@ -365,7 +430,10 @@ export function CommandStudio({
           defaultProjectKey={scopedProjectKey}
           onCancel={site ? () => setShowSeedModal(false) : undefined}
           onSiteReady={(seededSite, openMode = 1) => {
-            setSite(seededSite);
+            applyLocalSiteUpdate(seededSite);
+            const nodes = seededSite.snapshot.topology.nodes;
+            const preferred = nodes.find((n) => n.id === 'P-201' || n.id === 'P1') ?? nodes[0];
+            if (preferred) setSelectedNodeId(preferred.id);
             setShowSeedModal(false);
             setIsolationPlan(null);
             setSimulation(null);
@@ -403,7 +471,7 @@ export function CommandStudio({
                 {kpi.trappedResiduals > 0 ? `${kpi.trappedResiduals} ACTIVE` : '0 BLED ✓'}
               </span>
               <span className="ze-kpi-meta">
-                {kpi.trappedResiduals > 0 ? '185.0 PSI Accumulator Latch' : 'All Reservoirs 0.0'}
+                {kpi.trappedResidualMeta}
               </span>
             </div>
 
@@ -503,7 +571,7 @@ export function CommandStudio({
                   setSimulation(sim);
                   setWhatIfBannerOpen(Boolean(sim));
                 }}
-                onSiteUpdated={(next) => setSite(next)}
+                onSiteUpdated={applyLocalSiteUpdate}
               />
             </main>
           )}
@@ -512,7 +580,7 @@ export function CommandStudio({
             <TopologyEditor
               site={site}
               onSiteUpdated={(next) => {
-                setSite(next);
+                applyLocalSiteUpdate(next);
                 setIsolationPlan(null);
                 setSimulation(null);
               }}
@@ -522,14 +590,14 @@ export function CommandStudio({
           {mode === 3 && (
             <SimopsTimeline
               site={site}
-              onSiteUpdated={(next) => setSite(next)}
+              onSiteUpdated={applyLocalSiteUpdate}
             />
           )}
 
           {mode === 4 && (
             <PermitsTab
               site={site}
-              onSiteUpdated={(next) => setSite(next)}
+              onSiteUpdated={applyLocalSiteUpdate}
             />
           )}
 

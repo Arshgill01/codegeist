@@ -17,7 +17,10 @@ import {
   openRovoSafetyOfficer,
 } from '../bridge';
 import { verifyAuditChainWithWebCrypto } from '../components/AuditLedgerTab';
-import { SchematicCanvas } from '../components/SchematicCanvas';
+import {
+  SchematicCanvas,
+  selectPrimarySimulationWitness,
+} from '../components/SchematicCanvas';
 
 export interface CommandModalViewProps {
   bootstrap: BootstrapResponse;
@@ -43,7 +46,10 @@ export function CommandModalView({
   const [restoreR4, setRestoreR4] = useState<boolean>(true);
   const [simulation, setSimulation] = useState<SimulationResult | null>(null);
   const [ledgerVerification, setLedgerVerification] = useState<LedgerVerificationResult | null>(null);
-  const [simopsNotice, setSimopsNotice] = useState<string | null>(null);
+  const [simopsNotice, setSimopsNotice] = useState<{
+    tone: 'success' | 'warning' | 'danger';
+    text: string;
+  } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
   const runBackfeedCheck = async (dev = deviceId, pos = desiredPos) => {
@@ -84,7 +90,10 @@ export function CommandModalView({
     try {
       const res = await callResolver('getAuditLedger', { siteId: site.snapshot.siteId });
       if (res.ok) {
-        const verified = await verifyAuditChainWithWebCrypto(res.data.events);
+        const verified = await verifyAuditChainWithWebCrypto(res.data.events, {
+          expectedHeadHash: site.headEventHash,
+          backendVerification: res.data.verification,
+        });
         setLedgerVerification(verified.result);
       }
     } finally {
@@ -104,14 +113,30 @@ export function CommandModalView({
       });
       if (res.ok) {
         if (res.data.site) onSiteUpdated(res.data.site);
-        setSimopsNotice(
-          `Optimized & committed turnaround windows: Collisions ${res.data.plan.initialConflicts.length} → 0 ✓`,
-        );
+        const warnings = res.data.syncWarnings ?? [];
+        if (warnings.length > 0) {
+          setSimopsNotice({
+            tone: 'warning',
+            text: `Schedule committed to ZeroEnergy ledger, with Jira sync warnings: ${warnings.join('; ')}`,
+          });
+        } else {
+          setSimopsNotice({
+            tone: 'success',
+            text: `Optimized & committed turnaround windows: Collisions ${res.data.plan.initialConflicts.length} → 0 ✓`,
+          });
+        }
+      } else {
+        setSimopsNotice({
+          tone: 'danger',
+          text: res.message,
+        });
       }
     } finally {
       setBusyKey(null);
     }
   };
+
+  const primarySimWitness = selectPrimarySimulationWitness(simulation, deviceId);
 
   if (!site) {
     return (
@@ -260,43 +285,87 @@ export function CommandModalView({
           {simulation && (
             <section
               className="ze-card"
-              data-tone={simulation.decision === 'BLOCKED' ? 'danger' : 'success'}
+              data-testid="modal-simulation-verdict"
+              data-tone={
+                simulation.decision === 'BLOCKED'
+                  ? 'danger'
+                  : simulation.decision === 'UNKNOWN'
+                    ? 'warning'
+                    : 'success'
+              }
             >
               <div className="ze-row-wrap">
                 <strong className="ze-mono">
                   {simulation.decision === 'BLOCKED'
-                    ? `REFUSED: ${simulation.allBlockingPermits.length} BLOCKING PERMITS EXPOSED`
-                    : 'VERIFIED: NO MODELED CONFLICT'}
+                    ? `REFUSED / BLOCKED: ${simulation.allBlockingPermits.length} BLOCKING PERMITS EXPOSED`
+                    : simulation.decision === 'UNKNOWN'
+                      ? 'UNKNOWN / UNVERIFIED — Cannot Confirm Safe'
+                      : 'No Modeled Conflict'}
                 </strong>
-                {simulation.allBlockingPermits[0]?.witnesses[0] && (
+                {simulation.decision === 'BLOCKED' && primarySimWitness && (
                   <span className="ze-mono">
-                    Witness: {simulation.allBlockingPermits[0].witnesses[0].nodeIds.join(' → ')}
+                    Witness: {primarySimWitness.nodeIds.join(' → ')}
                   </span>
                 )}
               </div>
 
-              <div className="ze-row-wrap">
-                {simulation.allBlockingPermits.map((bp) => (
-                  <button
-                    key={bp.permitId}
-                    type="button"
-                    className="ze-btn ze-btn-sm"
-                    data-variant="danger"
-                    onClick={() => void openJiraIssue(bp.issueKey)}
-                  >
-                    {bp.issueKey} ({bp.holderDisplayNames.join(', ') || 'Locked'}) ↗
-                  </button>
-                ))}
-              </div>
+              {simulation.decision === 'NO_MODELED_CONFLICT' && (
+                <p className="ze-help-text">
+                  No modeled backfeed or lockbox conflict in digital-twin snapshot rev {simulation.snapshotRevision}; physical field LOTO verification is still required before actuation.
+                </p>
+              )}
 
-              {simulation.safeAlternative && (
-                <div className="ze-card" data-tone="success">
-                  <strong className="ze-mono">
-                    SAFE ALTERNATIVE: {simulation.safeAlternative.actions.map((a) => `${a.deviceId}→${a.desiredPosition}`).join(', ')} ({simulation.safeAlternative.energizedPathNodeIds.join(' → ')})
-                  </strong>
-                  <span className="ze-help-text">{simulation.safeAlternative.summary}</span>
+              {simulation.decision === 'UNKNOWN' && (
+                <p className="ze-help-text">
+                  Unverified topology or unknown/faulted device telemetry prevents safety confirmation. Treat equipment as energized until verified.
+                </p>
+              )}
+
+              {simulation.decision === 'BLOCKED' && (
+                <div className="ze-row-wrap">
+                  {simulation.allBlockingPermits.map((bp) => (
+                    <button
+                      key={bp.permitId}
+                      type="button"
+                      className="ze-btn ze-btn-sm"
+                      data-variant="danger"
+                      disabled={Boolean(bp.redacted)}
+                      onClick={() => void openJiraIssue(bp.issueKey)}
+                    >
+                      {bp.redacted
+                        ? '[Restricted Permit]'
+                        : `${bp.issueKey} (${bp.holderDisplayNames.join(', ') || 'Locked'}) ↗`}
+                    </button>
+                  ))}
                 </div>
               )}
+
+              {simulation.safeAlternative &&
+                ((simulation.safeAlternative.status === 'OPTIMAL' ||
+                  simulation.safeAlternative.status === 'FEASIBLE_UNPROVEN') &&
+                simulation.safeAlternative.actions.length > 0 ? (
+                  <div className="ze-card" data-tone="success" data-testid="safe-alternative-card">
+                    <strong className="ze-mono">
+                      Verified Safe Alternative ✓:{' '}
+                      {simulation.safeAlternative.actions
+                        .map((a) => `${a.deviceId}→${a.desiredPosition}`)
+                        .join(', ')}{' '}
+                      ({simulation.safeAlternative.energizedPathNodeIds.join(' → ')})
+                    </strong>
+                    <span className="ze-help-text">{simulation.safeAlternative.summary}</span>
+                  </div>
+                ) : (
+                  <div
+                    className="ze-card"
+                    data-tone={simulation.safeAlternative.status === 'INFEASIBLE' ? 'danger' : 'warning'}
+                    data-testid="safe-alternative-warning"
+                  >
+                    <strong className="ze-mono">
+                      No Safe Alternative Restoration Sequence Found ({simulation.safeAlternative.status})
+                    </strong>
+                    <span className="ze-help-text">{simulation.safeAlternative.summary}</span>
+                  </div>
+                ))}
             </section>
           )}
         </div>
@@ -337,8 +406,8 @@ export function CommandModalView({
               </div>
             )}
             {simopsNotice && (
-              <div className="ze-card" data-tone="success">
-                <span className="ze-mono">{simopsNotice}</span>
+              <div className="ze-card" data-tone={simopsNotice.tone}>
+                <span className="ze-mono">{simopsNotice.text}</span>
               </div>
             )}
           </section>
@@ -371,8 +440,13 @@ export function CommandModalView({
                 <strong className="ze-mono">
                   {ledgerVerification.valid
                     ? `HASH VALID ✓ (${ledgerVerification.checkedCount}/${ledgerVerification.checkedCount} events verified via crypto.subtle)`
-                    : `CHAIN FAILURE (${ledgerVerification.failures.length} blocks tampered)`}
+                    : `CHAIN FAILURE (${ledgerVerification.failures.length} failure(s) detected)`}
                 </strong>
+                {ledgerVerification.failures.map((f) => (
+                  <div key={`${f.sequence}-${f.reason}`} className="ze-mono">
+                    Block #{f.sequence}: {f.reason}
+                  </div>
+                ))}
               </div>
             )}
           </section>

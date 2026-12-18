@@ -16,6 +16,7 @@ import {
   openRovoSafetyOfficer,
 } from '../bridge';
 import { isExactZeroReading } from '../mockData';
+import { selectPrimarySimulationWitness } from './SchematicCanvas';
 
 export interface InspectorDrawerProps {
   site: SiteViewPayload;
@@ -72,29 +73,80 @@ export function InspectorDrawer({
     }
   }, [selectedNode, snapshot.observations, switchableDevices, simDeviceId]);
 
-  // Pick relevant permit for selected node (or primary operator permit DC-102)
-  const relatedPermit: Permit | undefined = useMemo(() => {
-    const allPermits = Object.values(snapshot.permits);
-    if (!selectedNode) return allPermits[0];
-    return (
-      allPermits.find((p) => p.scope.targetNodeId === selectedNode.id) ??
-      allPermits.find((p) => p.scope.mandatoryDeviceIds.includes(selectedNode.id)) ??
-      allPermits.find((p) => p.issueKey === 'DC-102') ??
-      allPermits[0]
-    );
-  }, [snapshot.permits, selectedNode]);
+  // Match permit strictly by targetNodeId, requiredMeterIds covering a selected meter node, or active claims on selectedNode.id
+  const nodeMeter = useMemo(
+    () =>
+      selectedNode
+        ? snapshot.topology.meters.find(
+            (m) => m.nodeId === selectedNode.id || m.id === selectedNode.id,
+          )
+        : undefined,
+    [selectedNode, snapshot.topology.meters],
+  );
 
-  // Sync meter selection with related permit
-  useEffect(() => {
-    const reqMeters = relatedPermit?.scope.requiredMeterIds ?? [];
-    if (selectedNode?.kind === 'METER_POINT') {
-      setSelectedMeterId(selectedNode.id);
-    } else if (reqMeters.length > 0 && !reqMeters.includes(selectedMeterId)) {
-      setSelectedMeterId(reqMeters[0]);
-    } else if (snapshot.topology.meters[0] && !snapshot.topology.meters.some((m) => m.id === selectedMeterId)) {
-      setSelectedMeterId(snapshot.topology.meters[0].id);
+  const activePermit: Permit | undefined = useMemo(() => {
+    if (!selectedNode) return undefined;
+    const allPermits = Object.values(snapshot.permits);
+
+    // 1. Direct target equipment match
+    const targetMatch = allPermits.find((p) => p.scope.targetNodeId === selectedNode.id);
+    if (targetMatch) return targetMatch;
+
+    // 2. Selected node is a required meter point for a permit
+    if (nodeMeter) {
+      const meterMatch = allPermits.find((p) =>
+        p.scope.requiredMeterIds.includes(nodeMeter.id),
+      );
+      if (meterMatch) return meterMatch;
     }
-  }, [selectedNode, relatedPermit, snapshot.topology.meters, selectedMeterId]);
+
+    // 3. Active lock claims on selectedNode.id (prefer current operator's active claim if multiple share device)
+    const activeClaimPermitIds = new Set<Id>(deviceLocks[selectedNode.id]?.activePermitIds ?? []);
+    const operatorClaimPermitIds = new Set<Id>();
+    for (const claim of Object.values(snapshot.claims)) {
+      if (claim.releasedAt) continue;
+      const eqLock = snapshot.equipmentLocks[claim.equipmentLockId];
+      if (eqLock && !eqLock.removedAt && eqLock.deviceId === selectedNode.id) {
+        activeClaimPermitIds.add(claim.permitId);
+        if (claim.workerAccountId === currentUser.accountId) {
+          operatorClaimPermitIds.add(claim.permitId);
+        }
+      }
+    }
+    return (
+      allPermits.find((p) => operatorClaimPermitIds.has(p.id)) ??
+      allPermits.find((p) => activeClaimPermitIds.has(p.id))
+    );
+  }, [
+    selectedNode,
+    nodeMeter,
+    snapshot.permits,
+    snapshot.claims,
+    snapshot.equipmentLocks,
+    deviceLocks,
+    currentUser.accountId,
+  ]);
+
+  const allowedMeterIds = useMemo(
+    () => activePermit?.scope.requiredMeterIds ?? [],
+    [activePermit],
+  );
+
+  const allowedMeters = useMemo(
+    () => snapshot.topology.meters.filter((m) => allowedMeterIds.includes(m.id)),
+    [snapshot.topology.meters, allowedMeterIds],
+  );
+
+  // Sync meter selection strictly within activePermit.scope.requiredMeterIds
+  useEffect(() => {
+    if (nodeMeter && allowedMeterIds.includes(nodeMeter.id)) {
+      setSelectedMeterId(nodeMeter.id);
+    } else if (allowedMeterIds.length > 0 && !allowedMeterIds.includes(selectedMeterId)) {
+      setSelectedMeterId(allowedMeterIds[0]);
+    } else if (allowedMeterIds.length === 0 && selectedMeterId !== '') {
+      setSelectedMeterId('');
+    }
+  }, [nodeMeter, allowedMeterIds, selectedMeterId]);
 
   const handleComputeMinCut = async () => {
     if (!selectedNode) return;
@@ -135,13 +187,13 @@ export function InspectorDrawer({
   };
 
   const handlePersonalLockMutation = async (action: 'affix' | 'release') => {
-    if (!relatedPermit) return;
+    if (!activePermit) return;
     setBusyKey(action);
     try {
       const method = action === 'affix' ? 'affixPersonalLock' : 'releasePersonalLock';
       const res = await callResolver(method, {
         siteId: snapshot.siteId,
-        permitId: relatedPermit.id,
+        permitId: activePermit.id,
         deviceIds: selectedNode?.device ? [selectedNode.id] : undefined,
         expectedStamp: snapshot.stamp,
         commandId: makeCommandId(action),
@@ -187,13 +239,13 @@ export function InspectorDrawer({
 
   const handleRecordMeter = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!relatedPermit || !selectedMeterId) return;
+    if (!activePermit || !selectedMeterId || !allowedMeterIds.includes(selectedMeterId)) return;
     setBusyKey('meter');
     setMeterFeedback(null);
     try {
       const res = await callResolver('recordMeterEvidence', {
         siteId: snapshot.siteId,
-        permitId: relatedPermit.id,
+        permitId: activePermit.id,
         meterId: selectedMeterId,
         reading: meterReadingInput.trim(),
         instrumentId: instrumentInput.trim() || 'FLUKE-87V-CAL',
@@ -207,10 +259,27 @@ export function InspectorDrawer({
           text: `Verified exact ${meterReadingInput.trim()} zero-energy reading on ${selectedMeterId}.`,
         });
       } else {
+        const isLiveEnergy =
+          res.code === 'GUARD_BLOCKED' &&
+          (res.details?.eventType === 'METER_LIVE_DETECTED' ||
+            res.message.includes('METER_LIVE_DETECTED') ||
+            res.message.toUpperCase().includes('LIVE ENERGY'));
         setMeterFeedback({
           tone: 'danger',
-          text: res.message,
+          text: isLiveEnergy
+            ? `Live Energy Detected — ${res.message}`
+            : res.message,
         });
+        if (res.code === 'GUARD_BLOCKED') {
+          const refreshed = await callResolver(
+            'getSiteState',
+            { siteId: snapshot.siteId },
+            { silent: true },
+          );
+          if (refreshed.ok) {
+            onSiteUpdated(refreshed.data);
+          }
+        }
       }
     } finally {
       setBusyKey(null);
@@ -238,30 +307,42 @@ export function InspectorDrawer({
   const handleAskRovo = () => {
     const prompt = simulation && simulation.decision === 'BLOCKED'
       ? `Simulate closing ${simDeviceId} on site ${snapshot.siteId} (revision ${snapshot.revision}) and find a verified conflict-free switching sequence to restore power to Rack R4 without exposing ${simulation.allBlockingPermits.map((b) => b.issueKey).join(', ')}.`
-      : `Inspect OSHA 1910.147 isolation, bleed valves, zero-energy meters, and Group Lockbox contention for equipment ${selectedNode?.id ?? 'P-201'} (permit ${relatedPermit?.issueKey ?? 'DC-102'}) on site ${snapshot.siteId}.`;
+      : `Inspect OSHA 1910.147 isolation, bleed valves, zero-energy meters, and Group Lockbox contention for equipment ${selectedNode?.id ?? 'P-201'}${activePermit ? ` (permit ${activePermit.issueKey})` : ''} on site ${snapshot.siteId}.`;
     void openRovoSafetyOfficer(prompt);
   };
 
-  // Determine lock summary for selected node or related permit's primary shared device
+  // Determine lock summary for selected node or active permit's primary shared device
   const inspectedLockSummary =
     (selectedNode && deviceLocks[selectedNode.id]) ||
-    (relatedPermit?.scope.mandatoryDeviceIds[0]
-      ? deviceLocks[relatedPermit.scope.mandatoryDeviceIds[0]]
+    (activePermit?.scope.mandatoryDeviceIds[0]
+      ? deviceLocks[activePermit.scope.mandatoryDeviceIds[0]]
       : undefined);
 
   const userHoldsPersonalLockOnPermit = useMemo(() => {
-    if (!relatedPermit) return false;
+    if (!activePermit) return false;
     return Object.values(snapshot.claims).some(
       (c) =>
-        c.permitId === relatedPermit.id &&
+        c.permitId === activePermit.id &&
         c.workerAccountId === currentUser.accountId &&
         !c.releasedAt,
     );
-  }, [snapshot.claims, relatedPermit, currentUser.accountId]);
+  }, [snapshot.claims, activePermit, currentUser.accountId]);
 
   const pendingDrafts = stagedDrafts.filter((d) => d.status === 'PENDING');
-  const relatedEval = relatedPermit ? permitEvaluations[relatedPermit.id] : undefined;
+  const relatedEval = activePermit ? permitEvaluations[activePermit.id] : undefined;
   const selectedObs = selectedNode ? snapshot.observations[selectedNode.id] : undefined;
+  const primarySimWitness = useMemo(
+    () => selectPrimarySimulationWitness(simulation, selectedNode?.id),
+    [simulation, selectedNode?.id],
+  );
+  const trappedResidualBadgeText = useMemo(() => {
+    const unresolved = site.proofReachability.unresolvedResidualIds;
+    if (unresolved.length === 0) return 'BLED ✓';
+    const firstSpec = snapshot.topology.residuals.find((r) => r.id === unresolved[0]);
+    return firstSpec
+      ? `${firstSpec.nominalReading} ${firstSpec.unit} TRAPPED`
+      : `${unresolved.length} RESIDUAL TRAPPED`;
+  }, [site.proofReachability.unresolvedResidualIds, snapshot.topology.residuals]);
 
   return (
     <aside className="ze-inspector" aria-label="Equipment and Group Lockbox Inspector">
@@ -430,13 +511,21 @@ export function InspectorDrawer({
           <div
             className="ze-card"
             data-testid="simulation-verdict-card"
-            data-tone={simulation.decision === 'BLOCKED' ? 'danger' : 'success'}
+            data-tone={
+              simulation.decision === 'BLOCKED'
+                ? 'danger'
+                : simulation.decision === 'UNKNOWN'
+                  ? 'warning'
+                  : 'success'
+            }
           >
             <div className="ze-row">
               <strong className="ze-mono">
                 {simulation.decision === 'BLOCKED'
-                  ? `REFUSED: ${simulation.allBlockingPermits.length} BLOCKING PERMITS`
-                  : 'VERIFIED: NO MODELED CONFLICT'}
+                  ? `REFUSED / BLOCKED: ${simulation.allBlockingPermits.length} BLOCKING PERMITS`
+                  : simulation.decision === 'UNKNOWN'
+                    ? 'UNKNOWN / UNVERIFIED — Cannot Confirm Safe'
+                    : 'No Modeled Conflict'}
               </strong>
               <button
                 type="button"
@@ -447,12 +536,24 @@ export function InspectorDrawer({
               </button>
             </div>
 
+            {simulation.decision === 'NO_MODELED_CONFLICT' && (
+              <p className="ze-help-text">
+                No modeled backfeed or lockbox conflict in digital-twin snapshot rev {simulation.snapshotRevision}; physical field LOTO verification is still required before actuation.
+              </p>
+            )}
+
+            {simulation.decision === 'UNKNOWN' && (
+              <p className="ze-help-text">
+                Unverified topology or unknown/faulted device telemetry prevents safety confirmation. Treat equipment as energized until verified.
+              </p>
+            )}
+
             {simulation.decision === 'BLOCKED' && (
               <div className="ze-col">
-                {simulation.allBlockingPermits[0]?.witnesses[0] && (
+                {primarySimWitness && (
                   <div className="ze-mono" data-testid="witness-path-text">
-                    Witness ({simulation.allBlockingPermits[0].witnesses[0].physicalHops} hops):{' '}
-                    {simulation.allBlockingPermits[0].witnesses[0].nodeIds
+                    Witness ({primarySimWitness.physicalHops} hops):{' '}
+                    {primarySimWitness.nodeIds
                       .map((nid, idx) => (idx === 0 ? nid : `${['①', '②', '③', '④'][idx - 1] ?? '→'}→ ${nid}`))
                       .join(' ')}
                   </div>
@@ -464,6 +565,7 @@ export function InspectorDrawer({
                       type="button"
                       className="ze-btn ze-btn-sm"
                       data-variant="danger"
+                      disabled={Boolean(bp.redacted)}
                       onClick={() => void openJiraIssue(bp.issueKey)}
                     >
                       {bp.redacted ? '[Restricted Permit]' : `${bp.issueKey} (${bp.holderDisplayNames.join(', ') || 'Locked'}) ↗`}
@@ -473,21 +575,44 @@ export function InspectorDrawer({
               </div>
             )}
 
-            {/* Verified Safe Alternative Card (Close QB -> R4.b) */}
-            {simulation.safeAlternative && (
-              <div className="ze-card" data-tone="success" data-testid="safe-alternative-card">
-                <div className="ze-row">
-                  <strong className="ze-mono">SAFE ALTERNATIVE VERIFIED ✓</strong>
-                  <span className="ze-pill" data-tone="verified">
-                    {simulation.safeAlternative.actions.map((a) => `${a.deviceId}→${a.desiredPosition}`).join(', ')}
-                  </span>
+            {/* Safe Alternative Card — ONLY emerald when OPTIMAL/FEASIBLE_UNPROVEN with actions */}
+            {simulation.safeAlternative &&
+              ((simulation.safeAlternative.status === 'OPTIMAL' ||
+                simulation.safeAlternative.status === 'FEASIBLE_UNPROVEN') &&
+              simulation.safeAlternative.actions.length > 0 ? (
+                <div className="ze-card" data-tone="success" data-testid="safe-alternative-card">
+                  <div className="ze-row">
+                    <strong className="ze-mono">Verified Safe Alternative ✓</strong>
+                    <span className="ze-pill" data-tone="verified">
+                      {simulation.safeAlternative.actions
+                        .map((a) => `${a.deviceId}→${a.desiredPosition}`)
+                        .join(', ')}
+                    </span>
+                  </div>
+                  {simulation.safeAlternative.energizedPathNodeIds.length > 0 && (
+                    <div className="ze-mono">
+                      Emerald Path: {simulation.safeAlternative.energizedPathNodeIds.join(' → ')}
+                    </div>
+                  )}
+                  <p className="ze-help-text">{simulation.safeAlternative.summary}</p>
                 </div>
-                <div className="ze-mono">
-                  Emerald Path: {simulation.safeAlternative.energizedPathNodeIds.join(' → ')}
+              ) : (
+                <div
+                  className="ze-card"
+                  data-tone={simulation.safeAlternative.status === 'INFEASIBLE' ? 'danger' : 'warning'}
+                  data-testid="safe-alternative-warning"
+                >
+                  <div className="ze-row">
+                    <strong className="ze-mono">
+                      No Safe Alternative Restoration Sequence Found
+                    </strong>
+                    <span className="ze-pill" data-tone="warning">
+                      {simulation.safeAlternative.status}
+                    </span>
+                  </div>
+                  <p className="ze-help-text">{simulation.safeAlternative.summary}</p>
                 </div>
-                <p className="ze-help-text">{simulation.safeAlternative.summary}</p>
-              </div>
-            )}
+              ))}
           </div>
         )}
       </section>
@@ -500,25 +625,29 @@ export function InspectorDrawer({
             🔒 {inspectedLockSummary?.lockCount ?? 0} LOCKS
           </span>
         </div>
-        {relatedPermit && (
+        {activePermit ? (
           <div className="ze-row">
             <span>
               Permit{' '}
               <button
                 type="button"
                 className="ze-btn ze-btn-sm"
-                onClick={() => void openJiraIssue(relatedPermit.issueKey)}
+                onClick={() => void openJiraIssue(activePermit.issueKey)}
               >
-                {relatedPermit.issueKey} ↗
+                {activePermit.issueKey} ↗
               </button>
             </span>
             <span
               className="ze-pill"
               data-tone={relatedEval?.zeroEnergyVerified ? 'verified' : 'warning'}
             >
-              {relatedEval?.effectiveState ?? relatedPermit.phase}
+              {relatedEval?.effectiveState ?? activePermit.phase}
             </span>
           </div>
+        ) : (
+          <p className="ze-help-text">
+            No permit directly covers {selectedNode?.id ?? 'this node'}.
+          </p>
         )}
 
         {inspectedLockSummary && inspectedLockSummary.activePersonalLocks.length > 0 ? (
@@ -541,7 +670,7 @@ export function InspectorDrawer({
           <p className="ze-help-text">No active personal locks on this device.</p>
         )}
 
-        {relatedPermit && (
+        {activePermit && (
           <div className="ze-row-wrap">
             {!userHoldsPersonalLockOnPermit ? (
               <button
@@ -551,7 +680,7 @@ export function InspectorDrawer({
                 disabled={busyKey === 'affix'}
                 onClick={() => void handlePersonalLockMutation('affix')}
               >
-                🔒 Affix My Padlock ({relatedPermit.issueKey})
+                🔒 Affix My Padlock ({activePermit.issueKey})
               </button>
             ) : (
               <button
@@ -577,9 +706,9 @@ export function InspectorDrawer({
           <span>Bleed & Zero-Energy Test (0.0)</span>
           <span
             className="ze-pill"
-            data-tone={site.observedReachability.unresolvedResidualIds.length === 0 ? 'verified' : 'warning'}
+            data-tone={site.proofReachability.unresolvedResidualIds.length === 0 ? 'verified' : 'warning'}
           >
-            {site.observedReachability.unresolvedResidualIds.length === 0 ? 'BLED ✓' : '185.0 PSI TRAPPED'}
+            {trappedResidualBadgeText}
           </span>
         </div>
 
@@ -600,67 +729,82 @@ export function InspectorDrawer({
           </div>
         )}
 
-        <form className="ze-col" onSubmit={(e) => void handleRecordMeter(e)}>
-          <div className="ze-row-wrap">
-            <select
-              className="ze-select"
-              aria-label="Target meter point"
-              value={selectedMeterId}
-              onChange={(e) => setSelectedMeterId(e.target.value)}
-            >
-              {snapshot.topology.meters.map((m) => {
-                const evs = snapshot.meters[m.id] ?? [];
-                const okZero = evs.some((ev) => isExactZeroReading(ev.reading));
-                return (
-                  <option key={m.id} value={m.id}>
-                    {m.id} ({m.unit}) {okZero ? '✓ 0.0' : '· Pending'}
-                  </option>
-                );
-              })}
-            </select>
-            <input
-              type="text"
-              className="ze-input ze-mono"
-              aria-label="Canonical decimal meter reading"
-              value={meterReadingInput}
-              onChange={(e) => setMeterReadingInput(e.target.value)}
-              placeholder="0.0"
-              size={7}
-            />
-            <button
-              type="submit"
-              className="ze-btn ze-btn-sm"
-              data-variant="success"
-              disabled={busyKey === 'meter'}
-            >
-              Verify 0.0
-            </button>
-          </div>
-          <div className="ze-row-wrap">
-            <input
-              type="text"
-              className="ze-input ze-mono"
-              aria-label="Calibrated instrument serial"
-              value={instrumentInput}
-              onChange={(e) => setInstrumentInput(e.target.value)}
-              placeholder="FLUKE-87V-CAL"
-            />
-            <button
-              type="button"
-              className="ze-btn ze-btn-sm"
-              onClick={() => setMeterReadingInput('0.0')}
-            >
-              Set &quot;0.0&quot;
-            </button>
-            <button
-              type="button"
-              className="ze-btn ze-btn-sm"
-              onClick={() => setMeterReadingInput('12.4')}
-            >
-              Test Live &quot;12.4&quot;
-            </button>
-          </div>
-        </form>
+        {activePermit && allowedMeters.length > 0 ? (
+          <form className="ze-col" onSubmit={(e) => void handleRecordMeter(e)}>
+            <div className="ze-row-wrap">
+              <select
+                className="ze-select"
+                aria-label="Target meter point"
+                value={selectedMeterId}
+                onChange={(e) => setSelectedMeterId(e.target.value)}
+              >
+                {allowedMeters.map((m) => {
+                  const evs = snapshot.meters[m.id] ?? [];
+                  const latestEv = evs[evs.length - 1];
+                  const okZero = Boolean(latestEv && isExactZeroReading(latestEv.reading));
+                  const liveDetected = Boolean(latestEv && !isExactZeroReading(latestEv.reading));
+                  return (
+                    <option key={m.id} value={m.id}>
+                      {m.id} ({m.unit}){' '}
+                      {okZero
+                        ? '✓ 0.0'
+                        : liveDetected
+                          ? `! LIVE (${latestEv.reading})`
+                          : '· Pending'}
+                    </option>
+                  );
+                })}
+              </select>
+              <input
+                type="text"
+                className="ze-input ze-mono"
+                aria-label="Canonical decimal meter reading"
+                value={meterReadingInput}
+                onChange={(e) => setMeterReadingInput(e.target.value)}
+                placeholder="0.0"
+                size={7}
+              />
+              <button
+                type="submit"
+                className="ze-btn ze-btn-sm"
+                data-variant="success"
+                disabled={busyKey === 'meter' || !selectedMeterId}
+              >
+                Verify 0.0
+              </button>
+            </div>
+            <div className="ze-row-wrap">
+              <input
+                type="text"
+                className="ze-input ze-mono"
+                aria-label="Calibrated instrument serial"
+                value={instrumentInput}
+                onChange={(e) => setInstrumentInput(e.target.value)}
+                placeholder="FLUKE-87V-CAL"
+              />
+              <button
+                type="button"
+                className="ze-btn ze-btn-sm"
+                onClick={() => setMeterReadingInput('0.0')}
+              >
+                Set &quot;0.0&quot;
+              </button>
+              <button
+                type="button"
+                className="ze-btn ze-btn-sm"
+                onClick={() => setMeterReadingInput('12.4')}
+              >
+                Test Live &quot;12.4&quot;
+              </button>
+            </div>
+          </form>
+        ) : (
+          <p className="ze-help-text" data-testid="no-meter-permit-note">
+            {activePermit
+              ? `Permit ${activePermit.issueKey} requires no zero-energy meter points.`
+              : `Select a permitted equipment node, locked isolator, or required meter point to record zero-energy meter evidence.`}
+          </p>
+        )}
 
         {meterFeedback && (
           <div className="ze-card" data-tone={meterFeedback.tone}>

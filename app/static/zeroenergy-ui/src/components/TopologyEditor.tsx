@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type {
   Carrier,
   Id,
@@ -96,6 +96,26 @@ export function TopologyEditor({
   const [statusMessage, setStatusMessage] = useState<{ tone: 'success' | 'danger' | 'warning'; text: string } | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
 
+  // Sync editor defaults when facility changes
+  useEffect(() => {
+    const firstLockable = topology.nodes.find((n) => Boolean(n.device));
+    if (firstLockable && !topology.nodes.some((n) => n.id === faultDeviceId && Boolean(n.device))) {
+      setFaultDeviceId(firstLockable.id);
+    }
+    if (topology.zones[0] && !topology.zones.some((z) => z.id === newNodeZone)) {
+      setNewNodeZone(topology.zones[0].id);
+    }
+    if (topology.nodes[0] && !topology.nodes.some((n) => n.id === edgeFromNode)) {
+      setEdgeFromNode(topology.nodes[0].id);
+    }
+    if (topology.nodes[1] && !topology.nodes.some((n) => n.id === edgeToNode)) {
+      setEdgeToNode(topology.nodes[1].id);
+    }
+    setNetlistFormat('json');
+    setNetlistText(JSON.stringify(topology, null, 2));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [snapshot.siteId]);
+
   const validationPreview = useMemo(() => {
     const trimmed = netlistText.trim();
     if (!trimmed) return { valid: false, summary: 'Paste or upload a JSON or RFC 4180 CSV netlist to validate.' };
@@ -167,11 +187,19 @@ export function TopologyEditor({
       });
       if (res.ok) {
         onSiteUpdated(res.data);
+        if (netlistFormat === 'json') {
+          setNetlistText(JSON.stringify(res.data.snapshot.topology, null, 2));
+        }
         setStatusMessage({
           tone: verified ? 'success' : 'warning',
           text: verified
             ? 'Topology marked VERIFIED by safety reviewer. Proof-level isolation checks active.'
             : 'Topology marked UNVERIFIED (review hold active).',
+        });
+      } else {
+        setStatusMessage({
+          tone: 'danger',
+          text: res.message,
         });
       }
     } finally {
@@ -335,6 +363,8 @@ export function TopologyEditor({
           tone: 'success',
           text: `Exported ${res.data.filename} (pure topology — zero forged evidence or physical locks).`,
         });
+      } else {
+        setStatusMessage({ tone: 'danger', text: res.message });
       }
     } finally {
       setBusy(false);

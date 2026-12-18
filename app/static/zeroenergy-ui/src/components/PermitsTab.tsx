@@ -220,8 +220,10 @@ export function PermitsTab({
           <tbody>
             {permits.map((permit) => {
               const ev = permitEvaluations[permit.id];
-              const live = liveJiraIssues[permit.issueKey];
-              const unavailable = live && !live.accessible;
+              const live =
+                liveJiraIssues[permit.jiraIssueId] ?? liveJiraIssues[permit.issueKey];
+              const unavailable = !live || !live.accessible;
+              const isRestrictedLabel = permit.issueKey.startsWith('[Restricted');
 
               return (
                 <tr key={permit.id}>
@@ -229,9 +231,10 @@ export function PermitsTab({
                     <button
                       type="button"
                       className="ze-btn ze-btn-sm ze-mono"
+                      disabled={unavailable || isRestrictedLabel}
                       onClick={() => void openJiraIssue(permit.issueKey)}
                     >
-                      {permit.issueKey} ↗
+                      {permit.issueKey} {!unavailable && !isRestrictedLabel ? '↗' : ''}
                     </button>
                   </td>
                   <td>
@@ -239,12 +242,16 @@ export function PermitsTab({
                       <span>{permit.summary}</span>
                       <div className="ze-row-wrap">
                         {unavailable ? (
-                          <span className="ze-pill" data-tone="danger">
-                            ISSUE UNAVAILABLE ({live.errorCode ?? '403/404'})
+                          <span
+                            className="ze-pill"
+                            data-tone="danger"
+                            data-testid={`permit-unavailable-${permit.id}`}
+                          >
+                            UNAVAILABLE ({live?.errorCode ?? '403/404'})
                           </span>
                         ) : (
-                          <span className="ze-pill">
-                            Jira: {live?.statusName ?? 'Synced'}
+                          <span className="ze-pill" data-tone="verified">
+                            Jira: {live.statusName}
                           </span>
                         )}
                         {permit.isExample && <span className="ze-pill">EXAMPLE</span>}

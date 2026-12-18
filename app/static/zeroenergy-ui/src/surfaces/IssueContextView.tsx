@@ -1,6 +1,75 @@
 import React, { useMemo } from 'react';
-import type { BootstrapResponse } from '../../../../src/handlers/resolverContract';
+import type { Id, Permit } from '../../../../src/domain/zeroenergy/types';
+import type {
+  BootstrapResponse,
+  SiteViewPayload,
+} from '../../../../src/handlers/resolverContract';
 import { navigateToStudio, openRovoSafetyOfficer } from '../bridge';
+
+export interface IssueContextLozengeView {
+  label: string;
+  tone: 'removed' | 'new' | 'success' | 'moved' | 'inprogress';
+}
+
+/**
+ * Matches backend SafetyCommandService.resolveIssueContextStatus 1-to-1:
+ * 1. BACKFEED_BLOCKED / backfeedCount > 0 -> Crimson BACKFEED HAZARD ('removed')
+ * 2. UNKNOWN_UNVERIFIED / unverified topology -> Amber UNVERIFIED ('moved')
+ * 3. ZERO_ENERGY_VERIFIED / WORK_ACTIVE with zeroEnergyVerified && shared lockCount >= 2 -> Purple SHARED LOCK (N) ('new')
+ * 4. zeroEnergyVerified -> Emerald ZERO ENERGY ✓ ('success')
+ * 5. ISOLATION_LOCKED / CLEARANCE_REQUESTED -> Blue ISOLATING ('inprogress')
+ * 6. Otherwise (e.g. DRAFT / unverified) -> Amber UNVERIFIED ('moved')
+ */
+export function resolveFrontendIssueContextLozenge(
+  site: SiteViewPayload,
+  permit: Permit,
+): IssueContextLozengeView {
+  const ev = site.permitEvaluations[permit.id];
+
+  if ((ev?.backfeedCount ?? 0) > 0 || ev?.effectiveState === 'BACKFEED_BLOCKED') {
+    return { label: 'BACKFEED HAZARD', tone: 'removed' };
+  }
+
+  if (!ev || !site.snapshot.topology.verified || ev.effectiveState === 'UNKNOWN_UNVERIFIED') {
+    return { label: 'UNVERIFIED', tone: 'moved' };
+  }
+
+  let maxSharedLockCount = 0;
+  const reqDeviceIds = new Set<Id>([
+    ...permit.scope.mandatoryDeviceIds,
+    ...permit.isolationRequirements.map((r) => r.deviceId),
+  ]);
+  for (const devId of reqDeviceIds) {
+    const dl = site.deviceLocks[devId];
+    if (dl && dl.activePermitIds.length >= 2 && dl.lockCount >= 2) {
+      if (dl.lockCount > maxSharedLockCount) {
+        maxSharedLockCount = dl.lockCount;
+      }
+    }
+  }
+  const effectiveLockCount = Math.max(maxSharedLockCount, ev.lockCount);
+
+  if (
+    (ev.effectiveState === 'ZERO_ENERGY_VERIFIED' || ev.effectiveState === 'WORK_ACTIVE') &&
+    ev.zeroEnergyVerified &&
+    effectiveLockCount >= 2
+  ) {
+    return { label: `SHARED LOCK (${effectiveLockCount})`, tone: 'new' };
+  }
+
+  if (ev.zeroEnergyVerified) {
+    return { label: 'ZERO ENERGY ✓', tone: 'success' };
+  }
+
+  if (
+    ev.effectiveState === 'ISOLATION_LOCKED' ||
+    ev.effectiveState === 'CLEARANCE_REQUESTED'
+  ) {
+    return { label: 'ISOLATING', tone: 'inprogress' };
+  }
+
+  return { label: 'UNVERIFIED', tone: 'moved' };
+}
 
 export interface IssueContextViewProps {
   bootstrap: BootstrapResponse;
@@ -16,7 +85,9 @@ export function IssueContextView({
     if (!site) return undefined;
     if (bootstrap.boundPermitForIssue?.permitId) {
       const p = site.snapshot.permits[bootstrap.boundPermitForIssue.permitId];
-      if (p) return p;
+      if (p && (p.issueKey === issueKey || !Object.values(site.snapshot.permits).some((x) => x.issueKey === issueKey))) {
+        return p;
+      }
     }
     return Object.values(site.snapshot.permits).find((p) => p.issueKey === issueKey);
   }, [site, bootstrap.boundPermitForIssue, issueKey]);
@@ -45,23 +116,7 @@ export function IssueContextView({
   const targetNode = site.snapshot.topology.nodes.find(
     (n) => n.id === permit.scope.targetNodeId,
   );
-
-  // Exact 5 dynamic lozenge states from specs/03 §3 Surface 4
-  const lozenge = (() => {
-    if ((ev?.backfeedCount ?? 0) > 0 || ev?.effectiveState === 'BACKFEED_BLOCKED') {
-      return { label: 'BACKFEED HAZARD', tone: 'removed' as const };
-    }
-    if (ev?.zeroEnergyVerified) {
-      return { label: 'ZERO ENERGY ✓', tone: 'success' as const };
-    }
-    if ((ev?.lockCount ?? 0) >= 2) {
-      return { label: `SHARED LOCK (${ev?.lockCount})`, tone: 'new' as const };
-    }
-    if (ev?.effectiveState === 'UNKNOWN_UNVERIFIED' || !site.snapshot.topology.verified) {
-      return { label: 'UNVERIFIED', tone: 'moved' as const };
-    }
-    return { label: 'ISOLATING', tone: 'inprogress' as const };
-  })();
+  const lozenge = resolveFrontendIssueContextLozenge(site, permit);
 
   return (
     <div className="ze-surface-compact">

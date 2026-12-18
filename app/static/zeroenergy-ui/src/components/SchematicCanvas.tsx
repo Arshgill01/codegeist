@@ -22,6 +22,118 @@ function isElectricalCarrier(carrier: Carrier): boolean {
   return carrier === 'ELECTRICAL_480V' || carrier === 'ELECTRICAL_DC';
 }
 
+export function selectPrimarySimulationWitness(
+  simulation: SimulationResult | null | undefined,
+  selectedNodeId?: Id,
+): Witness | undefined {
+  if (!simulation || simulation.decision !== 'BLOCKED') return undefined;
+
+  const allWitnesses: Witness[] = [];
+  for (const bp of simulation.allBlockingPermits) {
+    for (const w of bp.witnesses) {
+      allWitnesses.push(w);
+    }
+  }
+  if (allWitnesses.length === 0) {
+    for (const bp of simulation.newlyExposedPermits) {
+      for (const w of bp.witnesses) {
+        allWitnesses.push(w);
+      }
+    }
+  }
+  if (allWitnesses.length === 0) return undefined;
+
+  if (selectedNodeId) {
+    const matchingTarget = allWitnesses.filter(
+      (w) =>
+        w.target.nodeId === selectedNodeId ||
+        w.nodeIds[w.nodeIds.length - 1] === selectedNodeId,
+    );
+    if (matchingTarget.length > 0) {
+      return matchingTarget.reduce((best, cur) =>
+        cur.physicalHops > best.physicalHops ? cur : best,
+      );
+    }
+  }
+
+  return allWitnesses.reduce((best, cur) => {
+    if (cur.physicalHops !== best.physicalHops) {
+      return cur.physicalHops > best.physicalHops ? cur : best;
+    }
+    if (cur.target.nodeId === 'P-201' && best.target.nodeId !== 'P-201') {
+      return cur;
+    }
+    return best;
+  });
+}
+
+export function computeSchematicFitTransform(
+  nodes: TopologyNode[],
+  zones: SiteViewPayload['snapshot']['topology']['zones'],
+  opts: { viewW: number; viewH: number; isMini: boolean },
+): {
+  zoom: number;
+  pan: { x: number; y: number };
+  bounds: { minX: number; minY: number; maxX: number; maxY: number };
+} {
+  if (nodes.length === 0) {
+    return {
+      zoom: opts.isMini ? 0.5 : 0.88,
+      pan: { x: 18, y: 12 },
+      bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0 },
+    };
+  }
+
+  // Include full 64x64 glyph half-size + nameplate/badge padding (>= ±48px on every side)
+  const glyphPadX = 52;
+  const glyphPadTop = 48;
+  const glyphPadBottom = 56;
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (const n of nodes) {
+    minX = Math.min(minX, n.layout.x - glyphPadX);
+    minY = Math.min(minY, n.layout.y - glyphPadTop);
+    maxX = Math.max(maxX, n.layout.x + glyphPadX);
+    maxY = Math.max(maxY, n.layout.y + glyphPadBottom);
+  }
+  for (const z of zones) {
+    minX = Math.min(minX, z.bounds.x - 16);
+    minY = Math.min(minY, z.bounds.y - 16);
+    maxX = Math.max(maxX, z.bounds.x + z.bounds.width + 16);
+    maxY = Math.max(maxY, z.bounds.y + z.bounds.height + 16);
+  }
+
+  const contentW = Math.max(1, maxX - minX);
+  const contentH = Math.max(1, maxY - minY);
+  const padTop = opts.isMini ? 8 : 48;
+  const padBottom = opts.isMini ? 8 : 42;
+  const padX = opts.isMini ? 12 : 16;
+  const availH = Math.max(40, opts.viewH - padTop - padBottom);
+  const availW = Math.max(80, opts.viewW - padX * 2);
+
+  const minZoom = opts.isMini ? 0.15 : 0.4;
+  const maxZoom = opts.isMini ? 1.15 : 1.35;
+  const rawScale = Math.min(availW / contentW, availH / contentH);
+  const roundedZoom = Math.max(minZoom, Math.min(maxZoom, Number(rawScale.toFixed(3))));
+  const safeZoom =
+    contentW * roundedZoom > availW || contentH * roundedZoom > availH
+      ? Math.max(minZoom, Math.min(maxZoom, Math.floor(rawScale * 1000) / 1000))
+      : roundedZoom;
+
+  const nextX = Math.round(padX + (availW - contentW * safeZoom) / 2 - minX * safeZoom);
+  const nextY = Math.round(padTop + (availH - contentH * safeZoom) / 2 - minY * safeZoom);
+
+  return {
+    zoom: safeZoom,
+    pan: { x: nextX, y: nextY },
+    bounds: { minX, minY, maxX, maxY },
+  };
+}
+
 function buildCadPath(from: TopologyNode, to: TopologyNode): {
   d: string;
   midX: number;
@@ -76,8 +188,6 @@ export function SchematicCanvas({
   miniIncludeNodeIds,
 }: SchematicCanvasProps): React.ReactElement {
   const svgRef = useRef<SVGSVGElement | null>(null);
-  const [zoom, setZoom] = useState<number>(0.88);
-  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 18, y: 12 });
   const dragRef = useRef<{ active: boolean; startX: number; startY: number; origX: number; origY: number }>({
     active: false,
     startX: 0,
@@ -126,6 +236,19 @@ export function SchematicCanvas({
     };
   }, [topology, miniFocusNodeId, miniIncludeNodeIds]);
 
+  const initialFit = useMemo(
+    () =>
+      computeSchematicFitTransform(visibleNodes, visibleZones, {
+        viewW: miniFocusNodeId ? 540 : 880,
+        viewH: miniFocusNodeId ? 185 : 560,
+        isMini: Boolean(miniFocusNodeId),
+      }),
+    [visibleNodes, visibleZones, miniFocusNodeId],
+  );
+
+  const [zoom, setZoom] = useState<number>(initialFit.zoom);
+  const [pan, setPan] = useState<{ x: number; y: number }>(initialFit.pan);
+
   const nodeById = useMemo(() => {
     const map = new Map<Id, TopologyNode>();
     for (const n of topology.nodes) map.set(n.id, n);
@@ -137,46 +260,32 @@ export function SchematicCanvas({
     const svgEl = svgRef.current;
     const viewW = svgEl?.clientWidth || (miniFocusNodeId ? 540 : 880);
     const viewH = svgEl?.clientHeight || (miniFocusNodeId ? 185 : 560);
-
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-
-    for (const n of visibleNodes) {
-      minX = Math.min(minX, n.layout.x - 54);
-      minY = Math.min(minY, n.layout.y - 46);
-      maxX = Math.max(maxX, n.layout.x + 54);
-      maxY = Math.max(maxY, n.layout.y + 62);
-    }
-    for (const z of visibleZones) {
-      minX = Math.min(minX, z.bounds.x - 16);
-      minY = Math.min(minY, z.bounds.y - 16);
-      maxX = Math.max(maxX, z.bounds.x + z.bounds.width + 16);
-      maxY = Math.max(maxY, z.bounds.y + z.bounds.height + 16);
-    }
-
-    const contentW = Math.max(200, maxX - minX);
-    const contentH = Math.max(140, maxY - minY);
-    const padTop = miniFocusNodeId ? 8 : 48;
-    const padBottom = miniFocusNodeId ? 8 : 42;
-    const availH = Math.max(110, viewH - padTop - padBottom);
-    const availW = Math.max(180, viewW - 24);
-
-    const rawScale = Math.min(availW / contentW, availH / contentH);
-    const nextZoom = Math.max(0.4, Math.min(miniFocusNodeId ? 1.15 : 1.35, Number(rawScale.toFixed(3))));
-    const nextX = Math.round((viewW - contentW * nextZoom) / 2 - minX * nextZoom);
-    const nextY = Math.round(padTop + (availH - contentH * nextZoom) / 2 - minY * nextZoom);
-
-    setZoom(nextZoom);
-    setPan({ x: nextX, y: nextY });
+    const fit = computeSchematicFitTransform(visibleNodes, visibleZones, {
+      viewW,
+      viewH,
+      isMini: Boolean(miniFocusNodeId),
+    });
+    setZoom(fit.zoom);
+    setPan(fit.pan);
   }, [visibleNodes, visibleZones, miniFocusNodeId]);
 
   useEffect(() => {
+    fitToBounds();
     const timer = setTimeout(() => {
       fitToBounds();
     }, 20);
-    return () => clearTimeout(timer);
+    const svgEl = svgRef.current;
+    let observer: ResizeObserver | undefined;
+    if (miniFocusNodeId && svgEl && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        fitToBounds();
+      });
+      observer.observe(svgEl);
+    }
+    return () => {
+      clearTimeout(timer);
+      observer?.disconnect();
+    };
   }, [topology.id, miniFocusNodeId, fitToBounds]);
 
   // Keyboard shortcuts (F = Fit, +/- = Zoom, Esc = clear simulation) in full Studio canvas
@@ -212,19 +321,21 @@ export function SchematicCanvas({
 
   // Active witness extraction (from What-If Simulation or Min-Cut CANNOT_ISOLATE)
   const primaryWitness: Witness | undefined = useMemo(() => {
-    if (simulation && simulation.decision === 'BLOCKED') {
-      for (const bp of simulation.allBlockingPermits) {
-        if (bp.witnesses.length > 0) return bp.witnesses[0];
-      }
-      for (const bp of simulation.newlyExposedPermits) {
-        if (bp.witnesses.length > 0) return bp.witnesses[0];
-      }
-    }
+    const simWitness = selectPrimarySimulationWitness(simulation, selectedNodeId);
+    if (simWitness) return simWitness;
     if (isolationPlan && isolationPlan.blockingWitnesses.length > 0) {
-      return isolationPlan.blockingWitnesses[0];
+      if (selectedNodeId) {
+        const targetMatch = isolationPlan.blockingWitnesses.find(
+          (w) => w.target.nodeId === selectedNodeId,
+        );
+        if (targetMatch) return targetMatch;
+      }
+      return isolationPlan.blockingWitnesses.reduce((best, cur) =>
+        cur.physicalHops > best.physicalHops ? cur : best,
+      );
     }
     return undefined;
-  }, [simulation, isolationPlan]);
+  }, [simulation, isolationPlan, selectedNodeId]);
 
   // Map witness edges & numbered hop medallions
   const { witnessEdgeIds, witnessNodeIds, hopMedallions } = useMemo(() => {
@@ -263,12 +374,18 @@ export function SchematicCanvas({
     return { witnessEdgeIds: edgeSet, witnessNodeIds: nodeSet, hopMedallions: medallions };
   }, [primaryWitness, nodeById, topology.edges]);
 
-  // Safe Alternative Emerald Preview Path
+  // Safe Alternative Emerald Preview Path (ONLY for verified/feasible alternatives with actions)
   const { altEdgeIds, altNodeIds } = useMemo(() => {
     const eSet = new Set<Id>();
     const nSet = new Set<Id>();
     const alt = simulation?.safeAlternative;
-    if (!alt) return { altEdgeIds: eSet, altNodeIds: nSet };
+    if (
+      !alt ||
+      (alt.status !== 'OPTIMAL' && alt.status !== 'FEASIBLE_UNPROVEN') ||
+      alt.actions.length === 0
+    ) {
+      return { altEdgeIds: eSet, altNodeIds: nSet };
+    }
 
     for (const eid of alt.energizedEdgeIds) eSet.add(eid);
     for (const nid of alt.energizedPathNodeIds) nSet.add(nid);
