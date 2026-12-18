@@ -163,6 +163,28 @@ export function IssuePanelView({
     ...(bleedNode ? [bleedNode.id] : []),
   ];
 
+  const handlePhaseTransition = async (targetPhase: 'WORK_ACTIVE' | 'CLEARANCE_REQUESTED' | 'RESTORED') => {
+    setBusyKey('phase');
+    setNotice(null);
+    try {
+      const res = await callResolver('transitionPermitPhase', {
+        siteId: site.snapshot.siteId,
+        permitId: permit.id,
+        targetPhase,
+        expectedStamp: site.snapshot.stamp,
+        commandId: makeCommandId('panel-phase'),
+      });
+      if (res.ok) {
+        onSiteUpdated(res.data);
+        setNotice({ tone: 'success', text: `Permit ${permit.issueKey} moved to ${targetPhase}.` });
+      } else {
+        setNotice({ tone: 'danger', text: res.message });
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleToggleLock = async () => {
     const action = userHasLock ? 'releasePersonalLock' : 'affixPersonalLock';
     setBusyKey('lock');
@@ -423,15 +445,51 @@ export function IssuePanelView({
               </span>
             ))}
           </div>
-          <button
-            type="button"
-            className="ze-btn ze-btn-sm"
-            data-variant={userHasLock ? 'danger' : 'primary'}
-            disabled={busyKey === 'lock'}
-            onClick={() => void handleToggleLock()}
-          >
-            {userHasLock ? '🔓 Release My Padlock Only' : '🔒 Affix My Personal Padlock'}
-          </button>
+          <div className="ze-row-wrap">
+            {permit.phase === 'ZERO_ENERGY_VERIFIED' && (
+              <button
+                type="button"
+                className="ze-btn ze-btn-sm"
+                data-variant="success"
+                disabled={busyKey === 'phase'}
+                onClick={() => void handlePhaseTransition('WORK_ACTIVE')}
+              >
+                Start Work
+              </button>
+            )}
+            {permit.phase === 'WORK_ACTIVE' && (
+              <button
+                type="button"
+                className="ze-btn ze-btn-sm"
+                data-variant="warning"
+                disabled={busyKey === 'phase'}
+                onClick={() => void handlePhaseTransition('CLEARANCE_REQUESTED')}
+              >
+                Request Clearance
+              </button>
+            )}
+            {permit.phase === 'CLEARANCE_REQUESTED' && (
+              <button
+                type="button"
+                className="ze-btn ze-btn-sm"
+                data-variant="primary"
+                disabled={busyKey === 'phase' || !evaluation?.canTransitionTo.RESTORED.allowed}
+                title={evaluation?.canTransitionTo.RESTORED.reasons.join('; ') || 'Mark restored'}
+                onClick={() => void handlePhaseTransition('RESTORED')}
+              >
+                Mark Restored
+              </button>
+            )}
+            <button
+              type="button"
+              className="ze-btn ze-btn-sm"
+              data-variant={userHasLock ? 'danger' : 'primary'}
+              disabled={busyKey === 'lock'}
+              onClick={() => void handleToggleLock()}
+            >
+              {userHasLock ? '🔓 Release My Padlock Only' : '🔒 Affix My Personal Padlock'}
+            </button>
+          </div>
         </div>
 
         <div className="ze-card">

@@ -27,13 +27,15 @@ export type StudioMode = 1 | 2 | 3 | 4 | 5;
 export interface CommandStudioProps {
   bootstrap: BootstrapResponse;
   scopedProjectKey?: string;
-  onRefreshBootstrap: (siteId?: Id) => Promise<void>;
+  onRefreshBootstrap: (siteId?: Id | null) => Promise<void>;
+  onSiteUpdated?: (nextSite: SiteViewPayload, options?: { preserveAlert?: boolean }) => void;
 }
 
 export function CommandStudio({
   bootstrap,
   scopedProjectKey,
   onRefreshBootstrap,
+  onSiteUpdated,
 }: CommandStudioProps): React.ReactElement {
   const [site, setSite] = useState<SiteViewPayload | undefined>(bootstrap.activeSite);
   const [sites, setSites] = useState<SiteSummary[]>(bootstrap.sites);
@@ -86,9 +88,11 @@ export function CommandStudio({
     }
   }, [bootSiteId, bootSiteStamp, bootstrap.activeSite]);
 
-  const applyLocalSiteUpdate = useCallback((nextSite: SiteViewPayload) => {
-    setSite(nextSite);
-    setSites((prev) => {
+  const applyLocalSiteUpdate = useCallback(
+    (nextSite: SiteViewPayload) => {
+      setSite(nextSite);
+      onSiteUpdated?.(nextSite);
+      setSites((prev) => {
       const evals = Object.values(nextSite.permitEvaluations);
       const updatedSummary: SiteSummary = {
         siteId: nextSite.snapshot.siteId,
@@ -108,7 +112,7 @@ export function CommandStudio({
         ? prev.map((s) => (s.siteId === updatedSummary.siteId ? updatedSummary : s))
         : [...prev, updatedSummary];
     });
-  }, []);
+  }, [onSiteUpdated]);
 
   const toggleReducedMotion = () => {
     const next = !reducedMotion;
@@ -220,7 +224,8 @@ export function CommandStudio({
         );
         setIsolationPlan(null);
         setSimulation(null);
-        await onRefreshBootstrap();
+        setSite(undefined);
+        await onRefreshBootstrap(null);
       }
     } finally {
       setCleaningUp(false);

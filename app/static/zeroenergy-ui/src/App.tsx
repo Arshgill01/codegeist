@@ -31,16 +31,23 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
   const isAutomationSurface = surfaceContext.surface === 'automationConfig';
 
   const loadBootstrap = useCallback(
-    async (explicitSiteId?: Id) => {
+    async (explicitSiteId?: Id | null) => {
+      if (explicitSiteId === null) {
+        activeSiteIdRef.current = undefined;
+      }
       if (!isAutomationSurface) {
         setLoading(true);
       }
+      const requestedSiteId =
+        explicitSiteId === null
+          ? undefined
+          : (explicitSiteId ?? activeSiteIdRef.current ?? surfaceContext.siteId);
       const res = await callResolver(
         'getBootstrap',
         {
           projectKey: surfaceContext.projectKey,
           issueKey: surfaceContext.issueKey,
-          siteId: explicitSiteId ?? activeSiteIdRef.current ?? surfaceContext.siteId,
+          siteId: requestedSiteId,
         },
         { silent: isAutomationSurface },
       );
@@ -48,9 +55,8 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
         setLoading(false);
       }
       if (res.ok) {
-        if (res.data.activeSite?.snapshot.siteId) {
-          activeSiteIdRef.current = res.data.activeSite.snapshot.siteId;
-        }
+        activeSiteIdRef.current = res.data.activeSite?.snapshot.siteId;
+        setActiveAlert(null);
         setBootstrap(res.data);
       }
     },
@@ -61,16 +67,22 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
     void loadBootstrap();
   }, [loadBootstrap]);
 
-  const handleSiteUpdated = useCallback((nextSite: SiteViewPayload) => {
-    activeSiteIdRef.current = nextSite.snapshot.siteId;
-    setBootstrap((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        activeSite: nextSite,
-      };
-    });
-  }, []);
+  const handleSiteUpdated = useCallback(
+    (nextSite: SiteViewPayload, options?: { preserveAlert?: boolean }) => {
+      activeSiteIdRef.current = nextSite.snapshot.siteId;
+      if (!options?.preserveAlert) {
+        setActiveAlert(null);
+      }
+      setBootstrap((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          activeSite: nextSite,
+        };
+      });
+    },
+    [],
+  );
 
   // Subscribe to global bridge alerts (NEEDS_AUTHENTICATION, STALE_SNAPSHOT, GUARD_BLOCKED live meter, RATE_LIMITED, ROVO_FALLBACK)
   useEffect(() => {
@@ -91,7 +103,7 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
         if (sid) {
           void callResolver('getSiteState', { siteId: sid }, { silent: true }).then((res) => {
             if (res.ok) {
-              handleSiteUpdated(res.data);
+              handleSiteUpdated(res.data, { preserveAlert: true });
             }
           });
         }
@@ -211,6 +223,7 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
           <CommandStudio
             bootstrap={bootstrap}
             onRefreshBootstrap={loadBootstrap}
+            onSiteUpdated={handleSiteUpdated}
           />
         </>
       );
@@ -223,6 +236,7 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
             bootstrap={bootstrap}
             scopedProjectKey={surfaceContext.projectKey || 'DC'}
             onRefreshBootstrap={loadBootstrap}
+            onSiteUpdated={handleSiteUpdated}
           />
         </>
       );

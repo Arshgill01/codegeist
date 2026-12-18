@@ -186,6 +186,26 @@ export function InspectorDrawer({
     }
   };
 
+  const handlePermitPhase = async (targetPhase: 'WORK_ACTIVE' | 'CLEARANCE_REQUESTED' | 'RESTORED') => {
+    if (!activePermit) return;
+    setBusyKey(`phase-${targetPhase}`);
+    setMeterFeedback(null);
+    try {
+      const res = await callResolver('transitionPermitPhase', {
+        siteId: snapshot.siteId,
+        permitId: activePermit.id,
+        targetPhase,
+        expectedStamp: snapshot.stamp,
+        commandId: makeCommandId(`phase-${targetPhase.toLowerCase()}`),
+      });
+      if (res.ok) {
+        onSiteUpdated(res.data);
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handlePersonalLockMutation = async (action: 'affix' | 'release') => {
     if (!activePermit) return;
     setBusyKey(action);
@@ -672,6 +692,42 @@ export function InspectorDrawer({
 
         {activePermit && (
           <div className="ze-row-wrap">
+            {activePermit.phase === 'ZERO_ENERGY_VERIFIED' && (
+              <button
+                type="button"
+                className="ze-btn ze-btn-sm"
+                data-variant="success"
+                disabled={busyKey === 'phase-WORK_ACTIVE'}
+                onClick={() => void handlePermitPhase('WORK_ACTIVE')}
+              >
+                Start Work
+              </button>
+            )}
+            {activePermit.phase === 'WORK_ACTIVE' && (
+              <button
+                type="button"
+                className="ze-btn ze-btn-sm"
+                data-variant="warning"
+                disabled={busyKey === 'phase-CLEARANCE_REQUESTED'}
+                onClick={() => void handlePermitPhase('CLEARANCE_REQUESTED')}
+              >
+                Request Clearance
+              </button>
+            )}
+            {activePermit.phase === 'CLEARANCE_REQUESTED' && (
+              <button
+                type="button"
+                className="ze-btn ze-btn-sm"
+                data-variant="primary"
+                disabled={
+                  busyKey === 'phase-RESTORED' || !relatedEval?.canTransitionTo.RESTORED.allowed
+                }
+                title={relatedEval?.canTransitionTo.RESTORED.reasons.join('; ') || 'Mark restored'}
+                onClick={() => void handlePermitPhase('RESTORED')}
+              >
+                Mark Restored
+              </button>
+            )}
             {!userHoldsPersonalLockOnPermit ? (
               <button
                 type="button"

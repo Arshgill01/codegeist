@@ -547,8 +547,17 @@ export function ZoneBoundaryFrame({
         data-collision={hasSimopsCollision ? 'true' : 'false'}
       >
         {zone.label}
-        {hasSimopsCollision ? '  [SIMOPS COLLISION!]' : ''}
       </text>
+      {hasSimopsCollision && (
+        <text
+          x={x + 12}
+          y={y + 29}
+          className="ze-zone-title"
+          data-collision="true"
+        >
+          [SIMOPS COLLISION]
+        </text>
+      )}
     </g>
   );
 }

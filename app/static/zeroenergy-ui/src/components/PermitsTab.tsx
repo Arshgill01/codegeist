@@ -295,7 +295,7 @@ export function PermitsTab({
                   </td>
                   <td>
                     <div className="ze-row-wrap">
-                      {permit.phase !== 'WORK_ACTIVE' && (
+                      {permit.phase === 'ZERO_ENERGY_VERIFIED' && (
                         <button
                           type="button"
                           className="ze-btn ze-btn-sm"
@@ -304,6 +304,34 @@ export function PermitsTab({
                           onClick={() => void handlePhaseTransition(permit.id, 'WORK_ACTIVE')}
                         >
                           Start Work
+                        </button>
+                      )}
+                      {permit.phase === 'WORK_ACTIVE' && (
+                        <button
+                          type="button"
+                          className="ze-btn ze-btn-sm"
+                          data-variant="warning"
+                          disabled={busyKey === `phase-${permit.id}`}
+                          onClick={() =>
+                            void handlePhaseTransition(permit.id, 'CLEARANCE_REQUESTED')
+                          }
+                        >
+                          Request Clearance
+                        </button>
+                      )}
+                      {permit.phase === 'CLEARANCE_REQUESTED' && (
+                        <button
+                          type="button"
+                          className="ze-btn ze-btn-sm"
+                          data-variant="primary"
+                          disabled={
+                            busyKey === `phase-${permit.id}` ||
+                            !ev?.canTransitionTo.RESTORED.allowed
+                          }
+                          title={ev?.canTransitionTo.RESTORED.reasons.join('; ') || 'Mark restored'}
+                          onClick={() => void handlePhaseTransition(permit.id, 'RESTORED')}
+                        >
+                          Mark Restored
                         </button>
                       )}
                       <button
