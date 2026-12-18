@@ -3,7 +3,7 @@
 ## 1. Platform Compliance & Fresh App Registration
 
 - **Runtime:** `nodejs24.x`, `arm64`, pinned locally via `.nvmrc` (`v24.22.3`) and `scripts/forge-env.sh`.
-- **Fresh Forge App ID:** Before Wave 0 deploy, tag `master` (`2d803a4`) as `archive/rollforward-v3.2.0` and run `forge register` to mint a brand-new `ZeroEnergy` App ID inside Developer Space `Codegeist 2026` (`45a5128e-46dc-47ce-a114-b3193639cc4c`). Guarantees clean Custom Entity definitions, clean Rovo/MCP registration, and zero RollForward KVS collisions.
+- **Fresh Forge App ID:** Registered `ZeroEnergy` as `ari:cloud:ecosystem::app/3cb16b03-18e1-4c7d-b278-2c47a0098622` inside Developer Space `Codegeist 2026` (`45a5128e-46dc-47ce-a114-b3193639cc4c`). Guarantees clean Custom Entity definitions, clean Rovo/MCP registration, and zero RollForward KVS collisions.
 - **Runs on Atlassian Guarantee:** Zero `remotes`, zero external `permissions.external.fetch`, zero `@forge/llm`, zero Forge Containers, zero `rovo:agentConnector`. All icons and gadget thumbnails ship inside the Custom UI resource (`resource:zeroenergy-ui;icons/...`).
 - **Minimal 6 OAuth Scopes (Zero `manage:jira-*`, Zero Org-Admin):**
   - `read:jira-user`
@@ -463,6 +463,6 @@ All 7 Custom UI surfaces communicate with `zeroenergy-resolver` exclusively thro
 
 ## 7. `rovo:skill` & Companion External MCP `SKILL.md`
 
-- `app/skills/zeroenergy-loto-skill/SKILL.md`: YAML frontmatter `name: zeroenergy-loto-safety-review` (`≤ 55` chars), deterministic 5-step safety protocol (Never guess → Compute Min-Cut / Simulate Switch → Cite exact witness + revision → Propose verified alternative → Stage draft only with `confirmStage: true`).
+- `app/skills/zeroenergy-loto-skill/SKILL.md`: YAML frontmatter `name: zeroenergy-loto-skill` (matching parent directory name per live `forge lint`), documenting all 6 `dependencies.tools` and the deterministic 5-step safety protocol.
 - `app/skills/zeroenergy-loto-skill/references/osha-1910-147-guards.md` & `references/backfeed-and-simops.md`: Compact domain guard tables loaded on demand.
 - `skills/external-mcp-skill/SKILL.md`: Standalone third-party agent skill (Claude Code / Codex / Cursor) instructing external coding & ops agents how to query `https://mcp.atlassian.com/forge/<zeroenergy-uuid>` safely over Atlassian OAuth 2.1 MCP.

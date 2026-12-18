@@ -1,11 +1,11 @@
 {
-  "name": "codegeist-2026-forge-app",
-  "version": "0.1.0",
+  "name": "zeroenergy-forge-app",
+  "version": "1.0.0",
   "private": true,
-  "description": "Codegeist 2026 Forge starter scaffold (Rovo Agent + Rovo Skill + Rovo MCP + Jira context)",
+  "description": "ZeroEnergy — Energy-Isolation (LOTO), Multi-Hop Backfeed Graph Solver, Group Lockbox & SIMOPS Safety Engine for Jira",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node -e \"const fs=require('fs'),os=require('os'),path=require('path'),cp=require('child_process');const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'rf-test-'));try{cp.execFileSync('./node_modules/.bin/tsc',['src/domain/mergeEngine.test.ts','src/services/rolloutService.test.ts','--strict','--module','CommonJS','--moduleResolution','node','--target','ES2022','--esModuleInterop','--skipLibCheck','--outDir',tmp],{stdio:'inherit'});cp.execFileSync(process.execPath,['--test',path.join(tmp,'domain','mergeEngine.test.js'),path.join(tmp,'services','rolloutService.test.js')],{stdio:'inherit',env:{...process.env,NODE_PATH:path.resolve('node_modules')}});}finally{fs.rmSync(tmp,{recursive:true,force:true});}\""
+    "test": "node ../scripts/run-app-tests.mjs"
   },
   "dependencies": {
     "@forge/api": "^8.6.1",

@@ -1,8 +1,8 @@
 {
   "name": "codegeist-2026-workspace",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Codegeist 2026 research dossier, direction strategy, and Atlassian Forge scaffold",
+  "description": "ZeroEnergy — Interactive Energy-Isolation (LOTO), Multi-Hop Backfeed Graph Solver, Group Lockbox & SIMOPS Engine for Jira Forge",
   "engines": {
     "node": "^22.23.4 || ^24.22.1 || >=26.12.1"
   },
@@ -13,9 +13,9 @@
     "forge:site:provision": "./scripts/forge-env.sh site provision",
     "forge:skills:status": "./scripts/forge-env.sh skills status",
     "forge:skills:install": "./scripts/forge-env.sh skills install --scope project --no-mcp",
-    "app:ci": "npm --prefix app ci && npm --prefix app/static/rollforward-ui ci",
-    "app:install-deps": "npm --prefix app install && npm --prefix app/static/rollforward-ui install",
-    "ui:build": "npm --prefix app/static/rollforward-ui run build",
+    "app:ci": "npm --prefix app ci && npm --prefix app/static/zeroenergy-ui ci",
+    "app:install-deps": "npm --prefix app install && npm --prefix app/static/zeroenergy-ui install",
+    "ui:build": "npm --prefix app/static/zeroenergy-ui run build",
     "app:test": "npm --prefix app run test",
     "app:typecheck": "npm --prefix app run typecheck",
     "app:validate:manifest": "node scripts/validate-manifest.mjs",

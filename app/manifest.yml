@@ -1,145 +1,64 @@
 app:
-  id: ari:cloud:ecosystem::app/64d133bf-e1f1-4b5f-ae85-a8a1ee9701b3
   runtime:
     name: nodejs24.x
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/3cb16b03-18e1-4c7d-b278-2c47a0098622
   rovo:
-    tag: rollfwd
-    description: Change-management & 3-way rollout advisor for active Jira processes.
+    tag: zeroeng
+    description: Interactive energy-isolation graph solver, LOTO group lockbox, and
+      SIMOPS safety engine for Jira.
     keywords:
-      - rollout
-      - process
-      - templates
-
-modules:
-  jira:globalPage:
-    - key: rollforward-workspace
-      resource: rollforward-ui
-      resolver:
-        function: rollforward-resolver
-      title: RollForward
-      layout: blank
-
-  rovo:agent:
-    - key: rollforward-advisor
-      name: RollForward Advisor
-      description: Simulates how proposed template changes impact running Jira launches, surfacing conflicts, protected Done work, and retained local exceptions.
-      prompt: >
-        You are the RollForward Preflight Advisor. Help process owners evaluate
-        proposed changes to active Jira launches BEFORE editing or rolling out a
-        template. Use `list-managed-processes`, `simulate-rollout`, and
-        `explain-rollout-decision` together with the `preflight-process-change`
-        skill. Always distinguish safe updates, local exceptions, In Progress
-        items, Done tasks (never retroactively mutated), and missing data. Never
-        invent Jira issue keys or dates, and direct the user to the RollForward
-        workspace in Jira Apps to apply approved changes.
-      conversationStarters:
-        - "Which active launches break if we move Creative approval to T-5 vs T-3?"
-        - "List my active RollForward processes and launches"
-        - "Explain Beacon's Creative approval conflict"
-      actions:
-        - list-managed-processes
-        - simulate-rollout
-        - explain-rollout-decision
-      skills:
-        - preflight-process-change-skill
-
-  rovo:skill:
-    - key: preflight-process-change-skill
-      source:
-        dir: skills/preflight-process-change
-      dependencies:
-        tools:
-          - list-managed-processes
-          - simulate-rollout
-          - explain-rollout-decision
-
-  rovo:mcp:
-    - key: rollforward-mcp
-      name: RollForward MCP
-      tools:
-        - list-managed-processes
-        - simulate-rollout
-        - explain-rollout-decision
-
-  action:
-    - key: list-managed-processes
-      name: List managed processes
-      function: list-processes-fn
-      actionVerb: GET
-      description: Lists RollForward templates, current version steps, and active Jira launches owned by the calling user.
-
-    - key: simulate-rollout
-      name: Simulate process rollout
-      function: simulate-rollout-fn
-      actionVerb: GET
-      description: Runs a read-only 3-way merge counterfactual simulation of a proposed step change (and optional alternative deadline) against live Jira launches.
-      inputs:
-        templateName:
-          title: Template name or ID
-          type: string
-          required: false
-          description: Process template name or ID (defaults to first owned template).
-        stepName:
-          title: Step name or ID
-          type: string
-          required: false
-          description: Existing step title/ID to modify, or new step title when isNewStep is true.
-        proposedDueOffsetDays:
-          title: Proposed due offset (days)
-          type: integer
-          required: false
-          description: Relative calendar day offset from launch anchor date (e.g., -5 for 5 days before go-live).
-        alternativeDueOffsetDays:
-          title: Alternative due offset (days)
-          type: integer
-          required: false
-          description: Optional second offset to compare side-by-side (e.g., -3 to test whether T-3 has fewer conflicts than T-5).
-        proposedTitle:
-          title: Proposed step title
-          type: string
-          required: false
-          description: Optional new step title to simulate.
-        isNewStep:
-          title: Add as new step
-          type: boolean
-          required: false
-          description: Set true to simulate adding a brand-new step obligation instead of editing an existing step.
-
-    - key: explain-rollout-decision
-      name: Explain rollout decision
-      function: explain-decision-fn
-      actionVerb: GET
-      description: Explains exact Base vs Live vs Proposed values, status guards, and any retained Keep Local exception for one launch and step.
-      inputs:
-        templateName:
-          title: Template name or ID
-          type: string
-          required: false
-          description: Process template name or ID (defaults to first owned template).
-        launchName:
-          title: Launch name or ID
-          type: string
-          required: true
-          description: Active launch name or ID (e.g., Beacon).
-        stepName:
-          title: Step name or ID
-          type: string
-          required: true
-          description: Template step name or ID (e.g., Creative approval).
-
-  function:
-    - key: rollforward-resolver
-      handler: index.handler
-    - key: list-processes-fn
-      handler: index.handleListManagedProcesses
-    - key: simulate-rollout-fn
-      handler: index.handleSimulateRollout
-    - key: explain-decision-fn
-      handler: index.handleExplainRolloutDecision
-
-resources:
-  - key: rollforward-ui
-    path: static/rollforward-ui/build
+      - loto
+      - isolation
+      - backfeed
+      - simops
+      - lockbox
+  storage:
+    entities:
+      - name: ze-head
+        attributes:
+          stamp:
+            type: string
+          revision:
+            type: integer
+          manifestHash:
+            type: string
+          eventHash:
+            type: string
+          topologyHash:
+            type: string
+          projectKey:
+            type: string
+          isExample:
+            type: boolean
+      - name: ze-event
+        attributes:
+          stamp:
+            type: string
+          sequence:
+            type: integer
+          previousHash:
+            type: string
+          eventHash:
+            type: string
+          body:
+            type: any
+      - name: ze-command
+        attributes:
+          stamp:
+            type: string
+          requestHash:
+            type: string
+          result:
+            type: any
+      - name: ze-outbox
+        attributes:
+          stamp:
+            type: string
+          status:
+            type: string
+          payload:
+            type: any
 
 permissions:
   scopes:
@@ -147,3 +66,548 @@ permissions:
     - read:jira-work
     - write:jira-work
     - storage:app
+    - read:app-data:jira
+    - write:app-data:jira
+
+resources:
+  - key: zeroenergy-ui
+    path: static/zeroenergy-ui/build
+
+modules:
+  jira:globalPage:
+    - key: zeroenergy-studio
+      resource: zeroenergy-ui
+      resolver:
+        function: zeroenergy-resolver
+      title: ZeroEnergy
+      layout: blank
+      icon: resource:zeroenergy-ui;icons/zeroenergy-logo.svg
+
+  jira:projectPage:
+    - key: zeroenergy-project-studio
+      resource: zeroenergy-ui
+      resolver:
+        function: zeroenergy-resolver
+      title: ZeroEnergy LOTO
+      layout: blank
+      icon: resource:zeroenergy-ui;icons/zeroenergy-logo.svg
+
+  jira:issuePanel:
+    - key: zeroenergy-issue-panel
+      resource: zeroenergy-ui
+      resolver:
+        function: zeroenergy-resolver
+      title: ZeroEnergy Isolation & Lockbox
+      icon: resource:zeroenergy-ui;icons/zeroenergy-logo.svg
+
+  jira:issueContext:
+    - key: zeroenergy-issue-context
+      resource: zeroenergy-ui
+      resolver:
+        function: zeroenergy-resolver
+      title: ZeroEnergy Permit
+      label: Energy Isolation
+      icon: resource:zeroenergy-ui;icons/zeroenergy-logo.svg
+      status:
+        type: lozenge
+        value:
+          label: LOTO PERMIT
+          type: inprogress
+      dynamicProperties:
+        function: ze-ctx-status-fn
+      displayConditions:
+        entityPropertyExists:
+          entity: issue
+          propertyKey: com.zeroenergy.permit
+
+  jira:dashboardGadget:
+    - key: zeroenergy-readiness-gadget
+      title: ZeroEnergy Turnaround Readiness
+      description: Live energy-isolation readiness, active Group Lockbox padlocks,
+        backfeed hazards, and SIMOPS status.
+      thumbnail: resource:zeroenergy-ui;icons/gadget-thumb.svg
+      resource: zeroenergy-ui
+      resolver:
+        function: zeroenergy-resolver
+      edit:
+        resource: zeroenergy-ui
+
+  jira:command:
+    - key: ze-cmd-studio
+      title: "ZeroEnergy: Open Command Studio"
+      icon: open
+      keywords:
+        - loto
+        - scada
+        - isolation
+        - zeroenergy
+        - schematic
+      target:
+        page: zeroenergy-studio
+    - key: ze-cmd-backfeed
+      title: "ZeroEnergy: Simulate Switch & Backfeed Check"
+      icon: notification-direct
+      keywords:
+        - backfeed
+        - breaker
+        - lockbox
+        - tie
+        - hazard
+      resolver:
+        function: zeroenergy-resolver
+      target:
+        resource: zeroenergy-ui
+        viewportSize: large
+    - key: ze-cmd-simops
+      title: "ZeroEnergy: Check SIMOPS & Verify Audit Chain"
+      icon: activity
+      keywords:
+        - simops
+        - turnaround
+        - audit
+        - ledger
+        - osha
+      resolver:
+        function: zeroenergy-resolver
+      target:
+        resource: zeroenergy-ui
+        viewportSize: large
+
+  jira:entityProperty:
+    - key: zeroenergy-permit-property
+      entityType: issue
+      propertyKey: com.zeroenergy.permit
+      values:
+        - path: siteId
+          type: string
+          searchAlias: zeSiteId
+        - path: equipmentId
+          type: string
+          searchAlias: zeEquipmentId
+        - path: zoneId
+          type: string
+          searchAlias: zeZoneId
+        - path: permitState
+          type: string
+          searchAlias: zePermitState
+        - path: zeroEnergyVerified
+          type: string
+          searchAlias: zeZeroEnergyVerified
+        - path: lockCount
+          type: number
+          searchAlias: zeLockCount
+        - path: backfeedCount
+          type: number
+          searchAlias: zeBackfeedCount
+        - path: hasActiveHazard
+          type: string
+          searchAlias: zeHasActiveHazard
+
+  jira:jqlFunction:
+    - key: zeroenergy-jql-backfeed
+      name: zeroEnergyBackfeedHazard
+      arguments: []
+      types:
+        - issue
+      operators:
+        - in
+        - not in
+      function: ze-jql-backfeed-fn
+    - key: zeroenergy-jql-unverified
+      name: zeroEnergyUnverifiedIsolation
+      arguments: []
+      types:
+        - issue
+      operators:
+        - in
+        - not in
+      function: ze-jql-unverified-fn
+    - key: zeroenergy-jql-shared-lock
+      name: zeroEnergySharingLock
+      arguments:
+        - name: deviceId
+          required: true
+      types:
+        - issue
+      operators:
+        - in
+        - not in
+      function: ze-jql-sharedlock-fn
+
+  trigger:
+    - key: zeroenergy-issue-updated-trigger
+      function: ze-issue-trigger-fn
+      events:
+        - avi:jira:updated:issue
+      filter:
+        ignoreSelf: true
+
+  rovo:agent:
+    - key: zeroenergy-safety-officer
+      name: ZeroEnergy Safety Officer
+      description: Deterministic OSHA 29 CFR 1910.147 energy-isolation, multi-hop
+        backfeed, Group Lockbox, and SIMOPS safety advisor for Jira.
+      prompt: >
+        You are the ZeroEnergy Safety Officer for critical-facility maintenance
+        in Jira. ALWAYS invoke ZeroEnergy deterministic actions for
+        reachability, min-cut isolation, counterfactual switching, lockbox
+        state, and SIMOPS checks — NEVER estimate or guess graph topology,
+        electrical/fluid conduction, or lock counts from text. Explicitly
+        distinguish observed state from proof-level isolation, cite exact
+        witness paths and snapshot revisions, state clearly when evidence is
+        UNKNOWN/incomplete, and remind operators that ZeroEnergy is a
+        digital-twin decision-support and evidence system that never remotely
+        actuates switchgear or removes physical personal locks.
+      conversationStarters:
+        - "Simulate closing TB-1 and find a safe way to restore power to Rack
+          R4."
+        - "Compute the minimum safe isolation cut-set and bleed checklist for
+          pump P-201."
+        - "Inspect Group Lockbox contention on TB-1 across all active permits."
+        - "Detect SIMOPS collisions in Hall 4 and compute a conflict-free
+          schedule."
+      actions:
+        - compute-safe-isolation
+        - simulate-switch-action
+        - evaluate-permit-gate
+        - inspect-group-lockbox
+        - optimize-simops-schedule
+        - stage-isolation-remediation
+      skills:
+        - zeroenergy-loto-skill
+
+  rovo:skill:
+    - key: zeroenergy-loto-skill
+      source:
+        dir: skills/zeroenergy-loto-skill
+      dependencies:
+        tools:
+          - compute-safe-isolation
+          - simulate-switch-action
+          - evaluate-permit-gate
+          - inspect-group-lockbox
+          - optimize-simops-schedule
+          - stage-isolation-remediation
+
+  rovo:mcp:
+    - key: zeroenergy-mcp
+      name: ZeroEnergy MCP
+      tools:
+        - compute-safe-isolation
+        - simulate-switch-action
+        - evaluate-permit-gate
+        - inspect-group-lockbox
+        - optimize-simops-schedule
+        - stage-isolation-remediation
+
+  automation:actionProvider:
+    - key: zeroenergy-automation-provider
+      actions:
+        - evaluate-permit-gate
+        - compute-safe-isolation
+        - simulate-switch-action
+        - optimize-simops-schedule
+
+  action:
+    - key: compute-safe-isolation
+      name: Compute Safe Isolation Cut-Set
+      function: ze-act-isolation
+      actionVerb: GET
+      description: Computes the exact minimum isolating cut-set, residual bleed
+        devices, required zero-energy meters, and collateral load impact for an
+        equipment node.
+      inputs:
+        siteId:
+          title: Site ID
+          type: string
+          required: false
+          description: Facility site ID (defaults to active site).
+        equipmentId:
+          title: Equipment ID
+          type: string
+          required: true
+          description: Target equipment node ID (e.g. P-201).
+      outputs:
+        status:
+          type: string
+          nullable: false
+          description: Solver status (OPTIMAL, CANNOT_ISOLATE, UNKNOWN_UNVERIFIED, or
+            SEARCH_INCOMPLETE).
+        isolatorIds:
+          type: string
+          nullable: false
+          description: Comma-separated minimum isolation device IDs.
+        bleedDeviceIds:
+          type: string
+          nullable: false
+          description: Comma-separated bleed valve IDs required to dissipate stored
+            residual energy.
+        requiredMeterIds:
+          type: string
+          nullable: false
+          description: Comma-separated meter IDs required for zero-energy verification.
+        affectedLoadIds:
+          type: string
+          nullable: false
+          description: Comma-separated downstream load IDs losing service under this
+            cut-set.
+        optimalityProven:
+          type: boolean
+          nullable: false
+          description: True when exhaustive branch-and-bound proved minimum cardinality.
+        snapshotRevision:
+          type: number
+          nullable: false
+          description: Authoritative site snapshot revision used for calculation.
+      outputContext:
+        entityName: Isolation
+        outputType: OBJECT
+        outputDomain: zeroenergy
+      config:
+        resource: zeroenergy-ui
+
+    - key: simulate-switch-action
+      name: Simulate Switch Action & Safe Restoration
+      function: ze-act-simulate
+      actionVerb: GET
+      description: Simulates opening or closing an isolation device, returns exact
+        multi-hop backfeed witness paths and blocking permits, and optionally
+        finds a safe alternative restoration sequence.
+      inputs:
+        siteId:
+          title: Site ID
+          type: string
+          required: false
+          description: Facility site ID.
+        deviceId:
+          title: Device ID
+          type: string
+          required: true
+          description: Isolator/breaker/valve ID (e.g. TB-1).
+        desiredPosition:
+          title: Desired Position
+          type: string
+          required: true
+          description: Target position OPEN or CLOSED.
+        restoreTargetNodeId:
+          title: Restore Target Node
+          type: string
+          required: false
+          description: Optional load node ID (e.g. R4) to search for a safe alternative
+            restoration sequence.
+      outputs:
+        decision:
+          type: string
+          nullable: false
+          description: Simulation verdict (BLOCKED, NO_MODELED_CONFLICT, or UNKNOWN).
+        blockingPermitCount:
+          type: number
+          nullable: false
+          description: Number of active permits exposed or holding conflicting locks.
+        blockingIssueKeys:
+          type: string
+          nullable: false
+          description: Comma-separated visible blocking Jira issue keys (restricted issues
+            redacted).
+        witnessPath:
+          type: string
+          nullable: false
+          description: Shortest multi-hop backfeed witness path (e.g. UPS-B -> TB-1 -> BA
+            -> P-201).
+        alternativeDeviceId:
+          type: string
+          nullable: false
+          description: Safe alternative isolator ID satisfying the requested restore goal,
+            if any.
+        alternativePath:
+          type: string
+          nullable: false
+          description: Safe alternative energization path, if found.
+        snapshotRevision:
+          type: number
+          nullable: false
+          description: Authoritative site snapshot revision used for simulation.
+      outputContext:
+        entityName: Simulation
+        outputType: OBJECT
+        outputDomain: zeroenergy
+      config:
+        resource: zeroenergy-ui
+
+    - key: evaluate-permit-gate
+      name: Evaluate Zero-Energy Permit Gate
+      function: ze-act-permit-gate
+      actionVerb: GET
+      description: Evaluates whether a Jira maintenance permit satisfies OSHA 1910.147
+        isolation, bleed, zero-energy meter, Group Lockbox, and backfeed guards.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: Jira issue key (e.g. OPS-102).
+        requestedTransition:
+          title: Requested Transition
+          type: string
+          required: false
+          description: Optional target phase such as WORK_ACTIVE or RESTORED.
+      outputs:
+        gateDecision:
+          type: string
+          nullable: false
+          description: Deterministic gate verdict (ALLOW, BLOCK, or UNKNOWN).
+        permitState:
+          type: string
+          nullable: false
+          description: Effective OSHA 1910.147 permit state.
+        lockCount:
+          type: number
+          nullable: false
+          description: Count of distinct active personal padlocks protecting this permit.
+        backfeedCount:
+          type: number
+          nullable: false
+          description: Count of active credible backfeed witness paths reaching protected
+            ports.
+        blockingReason:
+          type: string
+          nullable: false
+          description: Human-readable deterministic explanation of any active guard block.
+        witnessPath:
+          type: string
+          nullable: false
+          description: Primary hazard witness path if blocked by energy reachability.
+        auditHash:
+          type: string
+          nullable: false
+          description: Current SHA-256 tamper-evident audit ledger head hash.
+      outputContext:
+        entityName: PermitGate
+        outputType: OBJECT
+        outputDomain: zeroenergy
+      config:
+        resource: zeroenergy-ui
+
+    - key: inspect-group-lockbox
+      name: Inspect Group Lockbox Contention
+      function: ze-act-lockbox
+      actionVerb: GET
+      description: Inspects shared Group Lockbox padlocks, distinct lock holders, and
+        release eligibility for a device or Jira issue.
+      inputs:
+        siteId:
+          title: Site ID
+          type: string
+          required: false
+          description: Facility site ID.
+        deviceId:
+          title: Device ID
+          type: string
+          required: false
+          description: Optional isolator ID (e.g. TB-1).
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: false
+          description: Optional Jira issue key.
+
+    - key: optimize-simops-schedule
+      name: Detect & Repair SIMOPS Schedule Collisions
+      function: ze-act-simops
+      actionVerb: GET
+      description: Detects spatial-temporal SIMOPS hazard collisions and computes an
+        optimal conflict-free turnaround schedule without moving active work.
+      inputs:
+        siteId:
+          title: Site ID
+          type: string
+          required: false
+          description: Facility site ID.
+      outputs:
+        status:
+          type: string
+          nullable: false
+          description: SIMOPS solver status (OPTIMAL, FEASIBLE_UNPROVEN, INFEASIBLE, or
+            UNKNOWN).
+        initialConflictCount:
+          type: number
+          nullable: false
+          description: Count of spatial-temporal and dependency conflicts before repair.
+        repairedConflictCount:
+          type: number
+          nullable: false
+          description: Count of remaining conflicts after schedule repair.
+        optimalMakespanMinutes:
+          type: number
+          nullable: false
+          description: Optimized turnaround makespan in minutes.
+        summary:
+          type: string
+          nullable: false
+          description: Human-readable summary of repaired permit windows.
+      outputContext:
+        entityName: SimopsPlan
+        outputType: OBJECT
+        outputDomain: zeroenergy
+      config:
+        resource: zeroenergy-ui
+
+    - key: stage-isolation-remediation
+      name: Stage Isolation Remediation Draft
+      function: ze-act-stage-draft
+      actionVerb: CREATE
+      description: Stages a human-reviewable remediation plan (bleed/meter checklist,
+        safe alternative switch order, or repaired SIMOPS window) in ZeroEnergy
+        Studio without mutating Jira or releasing physical locks.
+      inputs:
+        siteId:
+          title: Site ID
+          type: string
+          required: false
+          description: Facility site ID.
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: false
+          description: Related permit issue key.
+        remediationType:
+          title: Remediation Type
+          type: string
+          required: true
+          description: SAFE_RESTORATION | SIMOPS_REPAIR | ISOLATION_CHECKLIST.
+        rationale:
+          title: Rationale
+          type: string
+          required: true
+          description: Deterministic solver justification.
+        confirmStage:
+          title: Confirm Stage
+          type: boolean
+          required: true
+          description: Must be true to stage draft.
+
+  function:
+    - key: zeroenergy-resolver
+      handler: index.resolverHandler
+    - key: ze-ctx-status-fn
+      handler: index.issueContextStatusHandler
+    - key: ze-jql-backfeed-fn
+      handler: index.jqlBackfeedHazardHandler
+    - key: ze-jql-unverified-fn
+      handler: index.jqlUnverifiedIsolationHandler
+    - key: ze-jql-sharedlock-fn
+      handler: index.jqlSharingLockHandler
+    - key: ze-issue-trigger-fn
+      handler: index.issueUpdatedTriggerHandler
+    - key: ze-act-isolation
+      handler: index.computeSafeIsolationAction
+    - key: ze-act-simulate
+      handler: index.simulateSwitchActionHandler
+    - key: ze-act-permit-gate
+      handler: index.evaluatePermitGateAction
+    - key: ze-act-lockbox
+      handler: index.inspectGroupLockboxAction
+    - key: ze-act-simops
+      handler: index.optimizeSimopsScheduleAction
+    - key: ze-act-stage-draft
+      handler: index.stageIsolationRemediationAction
