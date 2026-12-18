@@ -129,6 +129,11 @@ function verifyBuildAndCspHygiene() {
   for (const surface of SURFACES) {
     assert.ok(combinedJs.includes(surface), `Compiled bundle missing surface route "${surface}"`);
   }
+  assert.ok(
+    combinedJs.includes('AUTOMATION_ACTION_SUBMIT') &&
+      combinedJs.includes('AUTOMATION_ACTION_VALIDATE_RULE_EVENT'),
+    'Compiled bundle missing Forge Automation Custom UI host event listeners',
+  );
   for (const kind of REQUIRED_NODE_KINDS) {
     assert.ok(combinedJs.includes(kind), `Compiled bundle missing IEEE/ISA NodeKind "${kind}"`);
   }
@@ -169,9 +174,12 @@ async function verifyComponentsAndWebCryptoViaViteSsr() {
   });
 
   try {
+    const appMod = await ssrServer.ssrLoadModule('/src/App.tsx');
+    const bridgeMod = await ssrServer.ssrLoadModule('/src/bridge.ts');
     const mockMod = await ssrServer.ssrLoadModule('/src/mockData.ts');
     const symbolsMod = await ssrServer.ssrLoadModule('/src/components/scadaSymbols.tsx');
     const canvasMod = await ssrServer.ssrLoadModule('/src/components/SchematicCanvas.tsx');
+    const inspectorMod = await ssrServer.ssrLoadModule('/src/components/InspectorDrawer.tsx');
     const topologyMod = await ssrServer.ssrLoadModule('/src/components/TopologyEditor.tsx');
     const simopsMod = await ssrServer.ssrLoadModule('/src/components/SimopsTimeline.tsx');
     const permitsMod = await ssrServer.ssrLoadModule('/src/components/PermitsTab.tsx');
@@ -268,13 +276,34 @@ async function verifyComponentsAndWebCryptoViaViteSsr() {
     );
     assert.ok(panelUnboundHtml.includes('data-testid="unbound-quick-bind-bar"'), 'Missing 44px unbound quick-bind bar');
 
-    const ctxHtml = renderToStaticMarkup(
+    const ctxIsolatingHtml = renderToStaticMarkup(
       React.createElement(ctxMod.IssueContextView, {
         bootstrap,
         issueKey: 'DC-102',
       }),
     );
-    assert.ok(ctxHtml.includes('SHARED LOCK (3)'), 'Expected SHARED LOCK (3) lozenge on DC-102');
+    assert.ok(
+      ctxIsolatingHtml.includes('ISOLATING'),
+      'Expected ISOLATING lozenge on unverified DC-102 before BV4 bleed',
+    );
+
+    const ctxSharedHtml = renderToStaticMarkup(
+      React.createElement(ctxMod.IssueContextView, {
+        bootstrap: {
+          ...bootstrap,
+          boundPermitForIssue: {
+            siteId: 'hall-4',
+            permitId: 'PRM-101',
+            evaluation: site.permitEvaluations['PRM-101'],
+          },
+        },
+        issueKey: 'DC-101',
+      }),
+    );
+    assert.ok(
+      ctxSharedHtml.includes('SHARED LOCK (3)'),
+      'Expected SHARED LOCK (3) lozenge on verified multi-holder DC-101',
+    );
 
     const gadgetViewHtml = renderToStaticMarkup(
       React.createElement(gadgetMod.GadgetView, {
@@ -383,6 +412,397 @@ async function verifyComponentsAndWebCryptoViaViteSsr() {
     tamperedEvents[1].body.summary += ' [forged]';
     const tamperedCheck = await ledgerMod.verifyAuditChainWithWebCrypto(tamperedEvents);
     assert.equal(tamperedCheck.result.valid, false, 'Web Crypto verifier must detect tampered block');
+
+    // 6. Wave 2 Hardening Checks:
+    // 6a. Strict AuditLedgerTab checks: no silent re-sort, incomplete/truncated detection, empty detection, backend failure propagation
+    const reorderedEvents = structuredClone(ledgerRes.data.events);
+    const swapTmp = reorderedEvents[1];
+    reorderedEvents[1] = reorderedEvents[2];
+    reorderedEvents[2] = swapTmp;
+    const reorderedCheck = await ledgerMod.verifyAuditChainWithWebCrypto(reorderedEvents);
+    assert.equal(
+      reorderedCheck.result.valid,
+      false,
+      'Strict verifier must reject out-of-order events without re-sorting',
+    );
+
+    const truncatedEvents = structuredClone(ledgerRes.data.events.slice(0, -1));
+    const truncatedCheck = await ledgerMod.verifyAuditChainWithWebCrypto(truncatedEvents, {
+      expectedHeadHash: ledgerRes.data.verification.headEventHash,
+      expectedEventCount: ledgerRes.data.events.length,
+      backendVerification: ledgerRes.data.verification,
+    });
+    assert.equal(
+      truncatedCheck.result.valid,
+      false,
+      'Strict verifier must detect truncated/incomplete event chains against headEventHash',
+    );
+
+    const emptyCheck = await ledgerMod.verifyAuditChainWithWebCrypto([]);
+    assert.equal(emptyCheck.result.valid, false, 'Empty event array must never verify as valid');
+
+    const backendFailedCheck = await ledgerMod.verifyAuditChainWithWebCrypto(ledgerRes.data.events, {
+      backendVerification: {
+        ...ledgerRes.data.verification,
+        valid: false,
+        failures: [{ sequence: 2, reason: 'Backend storage sequence gap' }],
+      },
+    });
+    assert.equal(
+      backendFailedCheck.result.valid,
+      false,
+      'Client verifier must fail when backend verification reports invalid',
+    );
+
+    // 6b. P0-4 UNKNOWN simulation & INFEASIBLE safeAlternative must NEVER render as green/safe
+    const unknownSim = {
+      decision: 'UNKNOWN',
+      requestedActions: [{ deviceId: 'TB-1', desiredPosition: 'CLOSED' }],
+      newlyEnergized: [],
+      newlyDeenergized: [],
+      newlyAddedSourcePorts: [],
+      newlyExposedPermits: [],
+      allBlockingPermits: [],
+      residualsRecharged: [],
+      conflictingLockIds: [],
+      safeAlternative: {
+        status: 'INFEASIBLE',
+        actions: [],
+        energizedPathNodeIds: [],
+        energizedEdgeIds: [],
+        summary: 'No verified safe sequence while topology is unverified.',
+      },
+      snapshotRevision: site.snapshot.revision,
+    };
+    const inspectorUnknownHtml = renderToStaticMarkup(
+      React.createElement(inspectorMod.InspectorDrawer, {
+        site,
+        currentUser: bootstrap.currentUser,
+        selectedNodeId: 'P-201',
+        onSelectNode: noop,
+        isolationPlan: null,
+        onIsolationPlanChange: noop,
+        simulation: unknownSim,
+        onSimulationChange: noop,
+        onSiteUpdated: noop,
+      }),
+    );
+    assert.ok(
+      inspectorUnknownHtml.includes('UNKNOWN / UNVERIFIED — Cannot Confirm Safe'),
+      'Expected Amber UNKNOWN warning in InspectorDrawer',
+    );
+    assert.ok(
+      !inspectorUnknownHtml.includes('NO MODELED CONFLICT') &&
+        !inspectorUnknownHtml.includes('Clear to re-energize'),
+      'UNKNOWN simulation must never display safe/no-conflict copy',
+    );
+    assert.ok(
+      inspectorUnknownHtml.includes('No Safe Alternative Restoration Sequence Found') &&
+        !inspectorUnknownHtml.includes('data-testid="safe-alternative-card"'),
+      'INFEASIBLE safeAlternative must render warning banner, never emerald verified card',
+    );
+
+    // 6c. P0-2 InspectorDrawer strict permit & meter scoping
+    const inspectorBaHtml = renderToStaticMarkup(
+      React.createElement(inspectorMod.InspectorDrawer, {
+        site,
+        currentUser: bootstrap.currentUser,
+        selectedNodeId: 'BA',
+        onSelectNode: noop,
+        isolationPlan: null,
+        onIsolationPlanChange: noop,
+        simulation: null,
+        onSimulationChange: noop,
+        onSiteUpdated: noop,
+      }),
+    );
+    assert.ok(inspectorBaHtml.includes('MA (V)'), 'Expected MA meter for DC-101 (BA)');
+    assert.ok(
+      !inspectorBaHtml.includes('ME (V)') && !inspectorBaHtml.includes('MG (PSI)'),
+      'Must filter out P-201 meters ME/MG when inspecting BA (DC-101)',
+    );
+
+    const inspectorUbHtml = renderToStaticMarkup(
+      React.createElement(inspectorMod.InspectorDrawer, {
+        site,
+        currentUser: bootstrap.currentUser,
+        selectedNodeId: 'UB',
+        onSelectNode: noop,
+        isolationPlan: null,
+        onIsolationPlanChange: noop,
+        simulation: null,
+        onSimulationChange: noop,
+        onSiteUpdated: noop,
+      }),
+    );
+    assert.ok(
+      inspectorUbHtml.includes('data-testid="no-meter-permit-note"'),
+      'Unpermitted node UB must not fall back to DC-102/DC-101 meter form',
+    );
+
+    // 6d. P0-13 3-hop witness selection & P1-8 mini-schematic clip-free fit across Hall 4 and Process 200
+    assert.equal(
+      simRes.data.allBlockingPermits[0].witnesses[0].physicalHops,
+      2,
+      'First blocking permit PRM-101 has 2-hop witness to BA',
+    );
+    const chosenForTb1 = canvasMod.selectPrimarySimulationWitness(simRes.data, 'TB-1');
+    assert.deepEqual(
+      chosenForTb1?.nodeIds,
+      ['UPS-B', 'TB-1', 'BA', 'P-201'],
+      'Selecting TB-1 must showcase longest 3-hop witness to P-201 instead of stopping at 2-hop BA',
+    );
+    const chosenForBa = canvasMod.selectPrimarySimulationWitness(simRes.data, 'BA');
+    assert.deepEqual(
+      chosenForBa?.nodeIds,
+      ['UPS-B', 'TB-1', 'BA'],
+      'Selecting BA must prefer witness targeting selectedNodeId BA',
+    );
+
+    const proc200Res = await mockMod.mockInvoke('getSiteState', { siteId: 'process-200' });
+    assert.ok(proc200Res.ok, 'Expected Process 200 site state');
+    const proc200Site = proc200Res.data;
+
+    // IssuePanelView on Process 200 must derive D1 (never hardcoded TB-1)
+    const procPanelHtml = renderToStaticMarkup(
+      React.createElement(panelMod.IssuePanelView, {
+        bootstrap: {
+          ...bootstrap,
+          activeSite: proc200Site,
+          boundPermitForIssue: {
+            siteId: 'process-200',
+            permitId: 'PRM-201',
+            evaluation: proc200Site.permitEvaluations['PRM-201'],
+          },
+        },
+        issueKey: 'PU-201',
+        onSiteUpdated: noop,
+      }),
+    );
+    assert.ok(
+      procPanelHtml.includes('Simulate Re-Energize (D1)') && !procPanelHtml.includes('TB-1'),
+      'Process 200 IssuePanelView must derive isolator D1, never hardcoded TB-1',
+    );
+
+    // Verify mini-schematic fit math never clips ±48px equipment glyphs in 185px height
+    for (const [label, nodes] of [
+      ['Hall 4', site.snapshot.topology.nodes],
+      ['Process 200', proc200Site.snapshot.topology.nodes],
+    ]) {
+      for (const viewW of [540, 320]) {
+        const viewH = 185;
+        const fit = canvasMod.computeSchematicFitTransform(nodes, [], {
+          viewW,
+          viewH,
+          isMini: true,
+        });
+        assert.ok(fit.zoom >= 0.15, `${label} mini zoom must be >= 0.15`);
+        for (const n of nodes) {
+          const left = (n.layout.x - 48) * fit.zoom + fit.pan.x;
+          const right = (n.layout.x + 48) * fit.zoom + fit.pan.x;
+          const top = (n.layout.y - 48) * fit.zoom + fit.pan.y;
+          const bottom = (n.layout.y + 48) * fit.zoom + fit.pan.y;
+          assert.ok(
+            left >= 0 && right <= viewW && top >= 0 && bottom <= viewH,
+            `${label} glyph ${n.id} clipped in ${viewW}x${viewH} mini viewport: [${left.toFixed(1)}, ${top.toFixed(1)}]..[${right.toFixed(1)}, ${bottom.toFixed(1)}]`,
+          );
+        }
+      }
+    }
+
+    // 6e. P0-10 AutomationConfig immediate standalone render, declared-only payloads, and invalidInputs
+    const immediateAutoAppHtml = renderToStaticMarkup(
+      React.createElement(appMod.App, {
+        surfaceContext: {
+          surface: 'automationConfig',
+          inForgeIframe: true,
+          moduleKey: 'simulate-switch-action',
+          rawContext: {
+            moduleKey: 'simulate-switch-action',
+            extension: {
+              type: 'automation:actionProvider',
+              data: {
+                inputs: {
+                  deviceId: 'TB-1',
+                  desiredPosition: 'CLOSED',
+                },
+              },
+              errors: {
+                invalidInputs: {
+                  deviceId: ['Device ID is locked by rule validator'],
+                },
+              },
+            },
+          },
+        },
+      }),
+    );
+    assert.ok(
+      immediateAutoAppHtml.includes('data-testid="automation-config-form"') &&
+        !immediateAutoAppHtml.includes('ze-skeleton-block'),
+      'AutomationConfig surface must render immediately without blocking on getBootstrap',
+    );
+    assert.ok(
+      immediateAutoAppHtml.includes('data-testid="field-error-deviceId"') &&
+        immediateAutoAppHtml.includes('Device ID is locked by rule validator'),
+      'AutomationConfig must render inline invalidInputs errors from host context',
+    );
+
+    const sampleFields = {
+      siteId: 'hall-4',
+      issueKey: '{{issue.key}}',
+      requestedTransition: '',
+      equipmentId: 'P-201',
+      deviceId: 'TB-1',
+      desiredPosition: 'CLOSED',
+      restoreTargetNodeId: '',
+    };
+    assert.deepEqual(
+      autoMod.buildDeclaredInputsPayload('evaluate-permit-gate', sampleFields),
+      { issueKey: '{{issue.key}}' },
+      'evaluate-permit-gate must emit only declared keys and omit empty optional requestedTransition',
+    );
+    assert.deepEqual(
+      autoMod.buildDeclaredInputsPayload('compute-safe-isolation', sampleFields),
+      { equipmentId: 'P-201', siteId: 'hall-4' },
+      'compute-safe-isolation must emit only equipmentId and optional siteId',
+    );
+    assert.deepEqual(
+      autoMod.buildDeclaredInputsPayload('simulate-switch-action', sampleFields),
+      { deviceId: 'TB-1', desiredPosition: 'CLOSED', siteId: 'hall-4' },
+      'simulate-switch-action must emit only declared keys and omit empty restoreTargetNodeId',
+    );
+    assert.deepEqual(
+      autoMod.buildDeclaredInputsPayload('optimize-simops-schedule', { ...sampleFields, siteId: '' }),
+      {},
+      'optimize-simops-schedule must emit empty object when optional siteId is blank',
+    );
+
+    // 6f. P1-7 PermitsTab jiraIssueId lookup & UNAVAILABLE badge + P0-7 non-example cleanup guard + P1-10 unique custom site IDs + P1-6 Gadget accuracy
+    const restrictedSite = structuredClone(site);
+    restrictedSite.liveJiraIssues = {
+      '10101': {
+        issueId: '10101',
+        issueKey: 'DC-101',
+        summary: 'Accessible by jiraIssueId only',
+        statusName: 'In Progress',
+        statusCategoryKey: 'indeterminate',
+        accessible: true,
+      },
+      '10102': {
+        issueId: '10102',
+        issueKey: 'DC-102',
+        summary: '',
+        statusName: '',
+        statusCategoryKey: '',
+        accessible: false,
+        errorCode: 'FORBIDDEN',
+      },
+    };
+    const permitsRestrictedHtml = renderToStaticMarkup(
+      React.createElement(permitsMod.PermitsTab, {
+        site: restrictedSite,
+        onSiteUpdated: noop,
+      }),
+    );
+    assert.ok(
+      permitsRestrictedHtml.includes('Jira: In Progress') &&
+        permitsRestrictedHtml.includes('UNAVAILABLE (FORBIDDEN)') &&
+        permitsRestrictedHtml.includes('UNAVAILABLE (403/404)') &&
+        !permitsRestrictedHtml.includes('Jira: Synced'),
+      'PermitsTab must look up by jiraIssueId and render UNAVAILABLE on 403/404 or missing live status',
+    );
+
+    const customId1 = onboardMod.makeCustomFacilitySiteId('DC');
+    const customId2 = onboardMod.makeCustomFacilitySiteId('DC');
+    assert.notEqual(customId1, customId2, 'Sequential custom facility site IDs must never collide');
+    assert.match(customId1, /^custom-dc-[a-z0-9]+$/, 'Custom site ID must match custom-<proj>-<base36>');
+
+    const customCreateRes = await mockMod.mockInvoke('updateTopology', {
+      siteId: customId1,
+      projectKey: 'DC',
+      markVerified: false,
+      commandId: 'cmd-custom-1',
+    });
+    assert.ok(customCreateRes.ok && customCreateRes.data.snapshot.isExample === false);
+    const customStudioHtml = renderToStaticMarkup(
+      React.createElement(studioMod.CommandStudio, {
+        bootstrap: { ...bootstrap, activeSite: customCreateRes.data },
+        onRefreshBootstrap: noopAsync,
+      }),
+    );
+    assert.ok(
+      customStudioHtml.includes('Cleanup is only enabled for practice example facilities') &&
+        !customStudioHtml.includes('data-testid="cleanup-example-site-btn"'),
+      'Non-example custom facilities must disable/hide example cleanup',
+    );
+
+    const procGadgetHtml = renderToStaticMarkup(
+      React.createElement(gadgetMod.GadgetView, {
+        bootstrap: { ...bootstrap, activeSite: proc200Site },
+        editMode: false,
+        configuredSiteId: 'process-200',
+        onRefresh: noopAsync,
+      }),
+    );
+    assert.ok(
+      procGadgetHtml.includes('RES-AH @ 210.0 PSI') &&
+        !procGadgetHtml.includes('185.0 PSI') &&
+        procGadgetHtml.includes('Ledger Head Recorded (#') &&
+        !procGadgetHtml.includes('ALL PERMITS VERIFIED'),
+      'GadgetView must dynamically render Process 200 210.0 PSI residual and honest Ledger Head Recorded status',
+    );
+
+    // Expose bridgeMod verification for Forge Automation event round-trip + IssueContext priority matrix
+    const submittedPayloads = [];
+    const unsubCapture = bridgeMod.onMockForgeSubmit((p) => submittedPayloads.push(p));
+    const unsubAutoEvt = await bridgeMod.subscribeForgeEvent('AUTOMATION_ACTION_SUBMIT', () => {
+      void bridgeMod.submitForgeView(
+        autoMod.buildDeclaredInputsPayload('evaluate-permit-gate', sampleFields),
+        { silentStandaloneAlert: true },
+      );
+    });
+    bridgeMod.emitMockForgeEvent('AUTOMATION_ACTION_SUBMIT');
+    unsubAutoEvt();
+    unsubCapture();
+    assert.deepEqual(
+      submittedPayloads,
+      [{ issueKey: '{{issue.key}}' }],
+      'AUTOMATION_ACTION_SUBMIT must forward declared-only payload to view.submit',
+    );
+
+    // Verify IssueContextView 1-to-1 status lozenge priority matrix
+    assert.equal(
+      ctxMod.resolveFrontendIssueContextLozenge(site, site.snapshot.permits['PRM-101']).label,
+      'SHARED LOCK (3)',
+    );
+    assert.equal(
+      ctxMod.resolveFrontendIssueContextLozenge(site, site.snapshot.permits['PRM-102']).label,
+      'ISOLATING',
+    );
+    assert.equal(
+      ctxMod.resolveFrontendIssueContextLozenge(site, site.snapshot.permits['PRM-104']).label,
+      'UNVERIFIED',
+    );
+    const backfeedSite = structuredClone(site);
+    backfeedSite.permitEvaluations['PRM-101'].backfeedCount = 1;
+    assert.equal(
+      ctxMod.resolveFrontendIssueContextLozenge(backfeedSite, backfeedSite.snapshot.permits['PRM-101']).label,
+      'BACKFEED HAZARD',
+    );
+    const singleHolderVerifiedSite = structuredClone(site);
+    singleHolderVerifiedSite.deviceLocks['QA'].lockCount = 1;
+    singleHolderVerifiedSite.deviceLocks['QA'].activePermitIds = ['PRM-101'];
+    singleHolderVerifiedSite.deviceLocks['TB-1'].lockCount = 1;
+    singleHolderVerifiedSite.deviceLocks['TB-1'].activePermitIds = ['PRM-101'];
+    singleHolderVerifiedSite.permitEvaluations['PRM-101'].lockCount = 1;
+    assert.equal(
+      ctxMod.resolveFrontendIssueContextLozenge(
+        singleHolderVerifiedSite,
+        singleHolderVerifiedSite.snapshot.permits['PRM-101'],
+      ).label,
+      'ZERO ENERGY ✓',
+    );
   } finally {
     await ssrServer.close();
   }
@@ -482,6 +902,21 @@ async function runSmoke() {
       assert.ok(
         bannerText?.includes('WEB CRYPTO SHA-256 CHAIN VERIFIED'),
         `Expected verified ledger banner, got: ${bannerText}`,
+      );
+
+      // Verify AutomationConfig immediate render + per-change view.submit without extra keys
+      await page.goto(`${baseUrl}/?surface=automationConfig&actionKey=simulate-switch-action&theme=dark`, {
+        waitUntil: 'networkidle',
+      });
+      await page.locator('[data-testid="automation-config-form"]').waitFor({ state: 'visible' });
+      await page.fill('#ze-auto-dev', 'QB');
+      await page.getByRole('button', { name: /Save Action Configuration/i }).click();
+      const submittedAlert = await page.locator('.ze-banner').textContent();
+      assert.ok(
+        submittedAlert?.includes('"deviceId":"QB"') &&
+          submittedAlert?.includes('"desiredPosition":"CLOSED"') &&
+          !submittedAlert?.includes('"actionKey"'),
+        `Expected declared-only view.submit payload on AutomationConfig, got: ${submittedAlert}`,
       );
 
       assert.deepEqual(errors, [], `Browser console/page errors detected:\n${errors.join('\n')}`);

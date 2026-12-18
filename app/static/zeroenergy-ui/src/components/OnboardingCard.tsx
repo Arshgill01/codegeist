@@ -15,6 +15,15 @@ export interface OnboardingCardProps {
 
 type BlueprintChoice = 'hall-4' | 'process-200' | 'custom-blank';
 
+let lastCustomSiteMs = 0;
+
+export function makeCustomFacilitySiteId(projectKey: string, nowMs = Date.now()): string {
+  const effectiveMs = nowMs > lastCustomSiteMs ? nowMs : lastCustomSiteMs + 1;
+  lastCustomSiteMs = effectiveMs;
+  const slug = projectKey.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'site';
+  return `custom-${slug}-${effectiveMs.toString(36)}`;
+}
+
 export function OnboardingCard({
   compatibleProjects,
   filteredProjectNotes,
@@ -40,9 +49,10 @@ export function OnboardingCard({
     try {
       if (blueprint === 'custom-blank') {
         setProgressStep(65);
+        const customSiteId = makeCustomFacilitySiteId(selectedProjectKey);
         const blankTopology = {
           schemaVersion: 1 as const,
-          id: `custom-${selectedProjectKey.toLowerCase()}`,
+          id: customSiteId,
           name: `${selectedProjectKey} — Custom Facility Netlist`,
           revision: 1,
           verified: false,

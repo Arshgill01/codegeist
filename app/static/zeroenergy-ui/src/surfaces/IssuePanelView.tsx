@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type {
   Id,
   SimulationResult,
@@ -13,7 +13,10 @@ import {
   navigateToStudio,
   openRovoSafetyOfficer,
 } from '../bridge';
-import { SchematicCanvas } from '../components/SchematicCanvas';
+import {
+  SchematicCanvas,
+  selectPrimarySimulationWitness,
+} from '../components/SchematicCanvas';
 
 export interface IssuePanelViewProps {
   bootstrap: BootstrapResponse;
@@ -37,15 +40,24 @@ export function IssuePanelView({
   }, [site, bootstrap.boundPermitForIssue, issueKey]);
 
   const [quickBindNodeId, setQuickBindNodeId] = useState<Id>(
-    site?.snapshot.topology.nodes[0]?.id ?? 'P-201',
+    site?.snapshot.topology.nodes[0]?.id ?? '',
   );
   const [meterReading, setMeterReading] = useState<string>('0.0');
   const [selectedMeterId, setSelectedMeterId] = useState<Id>(
-    permit?.scope.requiredMeterIds[0] ?? 'ME',
+    permit?.scope.requiredMeterIds[0] ?? '',
   );
   const [reenergizeSim, setReenergizeSim] = useState<SimulationResult | null>(null);
   const [notice, setNotice] = useState<{ tone: 'danger' | 'success'; text: string } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    const reqMeters = permit?.scope.requiredMeterIds ?? [];
+    if (reqMeters.length > 0 && !reqMeters.includes(selectedMeterId)) {
+      setSelectedMeterId(reqMeters[0]);
+    } else if (reqMeters.length === 0 && selectedMeterId !== '') {
+      setSelectedMeterId('');
+    }
+  }, [permit, selectedMeterId]);
 
   if (!site) {
     return (
@@ -126,11 +138,11 @@ export function IssuePanelView({
   }
 
   const evaluation = site.permitEvaluations[permit.id];
-  const sharedDeviceId =
-    permit.scope.mandatoryDeviceIds.find((d) => d === 'TB-1') ??
+  const sharedDeviceId: Id | undefined =
     permit.scope.mandatoryDeviceIds[0] ??
-    'TB-1';
-  const sharedLockSummary = site.deviceLocks[sharedDeviceId];
+    permit.isolationRequirements[0]?.deviceId ??
+    Object.keys(site.deviceLocks)[0];
+  const sharedLockSummary = sharedDeviceId ? site.deviceLocks[sharedDeviceId] : undefined;
 
   const userHasLock = Object.values(site.snapshot.claims).some(
     (c) =>
@@ -193,6 +205,7 @@ export function IssuePanelView({
 
   const handleVerifyMeter = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!selectedMeterId || !permit.scope.requiredMeterIds.includes(selectedMeterId)) return;
     setBusyKey('meter');
     setNotice(null);
     try {
@@ -209,7 +222,27 @@ export function IssuePanelView({
         onSiteUpdated(res.data);
         setNotice({ tone: 'success', text: `Verified ${meterReading.trim()} on ${selectedMeterId} ✓` });
       } else {
-        setNotice({ tone: 'danger', text: res.message });
+        const isLiveEnergy =
+          res.code === 'GUARD_BLOCKED' &&
+          (res.details?.eventType === 'METER_LIVE_DETECTED' ||
+            res.message.includes('METER_LIVE_DETECTED') ||
+            res.message.toUpperCase().includes('LIVE ENERGY'));
+        setNotice({
+          tone: 'danger',
+          text: isLiveEnergy
+            ? `Live Energy Detected — ${res.message}`
+            : res.message,
+        });
+        if (res.code === 'GUARD_BLOCKED') {
+          const refreshed = await callResolver(
+            'getSiteState',
+            { siteId: site.snapshot.siteId },
+            { silent: true },
+          );
+          if (refreshed.ok) {
+            onSiteUpdated(refreshed.data);
+          }
+        }
       }
     } finally {
       setBusyKey(null);
@@ -217,6 +250,7 @@ export function IssuePanelView({
   };
 
   const handleSimulateReenergize = async () => {
+    if (!sharedDeviceId) return;
     setBusyKey('sim');
     try {
       const targetNode = site.snapshot.topology.nodes.find((n) => n.id === sharedDeviceId);
@@ -232,6 +266,11 @@ export function IssuePanelView({
       setBusyKey(null);
     }
   };
+
+  const primarySimWitness = selectPrimarySimulationWitness(
+    reenergizeSim,
+    permit.scope.targetNodeId,
+  );
 
   return (
     <div className="ze-surface-compact ze-col">
@@ -254,10 +293,10 @@ export function IssuePanelView({
             type="button"
             className="ze-btn ze-btn-sm"
             data-variant="warning"
-            disabled={busyKey === 'sim'}
+            disabled={busyKey === 'sim' || !sharedDeviceId}
             onClick={() => void handleSimulateReenergize()}
           >
-            Simulate Re-Energize ({sharedDeviceId})
+            Simulate Re-Energize{sharedDeviceId ? ` (${sharedDeviceId})` : ''}
           </button>
           <button
             type="button"
@@ -294,13 +333,22 @@ export function IssuePanelView({
       {reenergizeSim && (
         <div
           className="ze-card"
-          data-tone={reenergizeSim.decision === 'BLOCKED' ? 'danger' : 'success'}
+          data-testid="panel-simulation-verdict"
+          data-tone={
+            reenergizeSim.decision === 'BLOCKED'
+              ? 'danger'
+              : reenergizeSim.decision === 'UNKNOWN'
+                ? 'warning'
+                : 'success'
+          }
         >
           <div className="ze-row">
             <strong className="ze-mono">
               {reenergizeSim.decision === 'BLOCKED'
-                ? `HARD-BLOCKED (${reenergizeSim.allBlockingPermits.length} ACTIVE LOCK PERMITS ON ${sharedDeviceId}): ${reenergizeSim.allBlockingPermits.map((p) => `${p.issueKey} [${p.holderDisplayNames.join(', ') || 'Locked'}]`).join('; ')}`
-                : 'Clear to re-energize (0 active permits or locks).'}
+                ? `REFUSED / BLOCKED (${reenergizeSim.allBlockingPermits.length} ACTIVE LOCK PERMITS${sharedDeviceId ? ` ON ${sharedDeviceId}` : ''}): ${reenergizeSim.allBlockingPermits.map((p) => (p.redacted ? '[Restricted Permit]' : `${p.issueKey} [${p.holderDisplayNames.join(', ') || 'Locked'}]`)).join('; ')}`
+                : reenergizeSim.decision === 'UNKNOWN'
+                  ? 'UNKNOWN / UNVERIFIED — Cannot Confirm Safe'
+                  : 'No Modeled Conflict'}
             </strong>
             <button
               type="button"
@@ -310,6 +358,44 @@ export function IssuePanelView({
               Clear
             </button>
           </div>
+          {reenergizeSim.decision === 'BLOCKED' && primarySimWitness && (
+            <span className="ze-mono">
+              Witness ({primarySimWitness.physicalHops} hops): {primarySimWitness.nodeIds.join(' → ')}
+            </span>
+          )}
+          {reenergizeSim.decision === 'UNKNOWN' && (
+            <span className="ze-help-text">
+              Unverified topology or unknown/faulted device telemetry prevents safety confirmation. Treat equipment as energized until verified.
+            </span>
+          )}
+          {reenergizeSim.decision === 'NO_MODELED_CONFLICT' && (
+            <span className="ze-help-text">
+              No modeled backfeed or lockbox conflict in digital-twin snapshot rev {reenergizeSim.snapshotRevision}; physical field LOTO verification is still required before actuation.
+            </span>
+          )}
+          {reenergizeSim.safeAlternative &&
+            ((reenergizeSim.safeAlternative.status === 'OPTIMAL' ||
+              reenergizeSim.safeAlternative.status === 'FEASIBLE_UNPROVEN') &&
+            reenergizeSim.safeAlternative.actions.length > 0 ? (
+              <div className="ze-card" data-tone="success" data-testid="safe-alternative-card">
+                <strong className="ze-mono">
+                  Verified Safe Alternative ✓:{' '}
+                  {reenergizeSim.safeAlternative.actions
+                    .map((a) => `${a.deviceId}→${a.desiredPosition}`)
+                    .join(', ')}
+                </strong>
+                <span className="ze-help-text">{reenergizeSim.safeAlternative.summary}</span>
+              </div>
+            ) : (
+              <div
+                className="ze-card"
+                data-tone={reenergizeSim.safeAlternative.status === 'INFEASIBLE' ? 'danger' : 'warning'}
+                data-testid="safe-alternative-warning"
+              >
+                <strong className="ze-mono">No Safe Alternative Restoration Sequence Found</strong>
+                <span className="ze-help-text">{reenergizeSim.safeAlternative.summary}</span>
+              </div>
+            ))}
         </div>
       )}
 
@@ -323,7 +409,7 @@ export function IssuePanelView({
       <div className="ze-grid-2">
         <div className="ze-card">
           <div className="ze-card-title">
-            <span>Group Lockbox ({sharedDeviceId})</span>
+            <span>Group Lockbox{sharedDeviceId ? ` (${sharedDeviceId})` : ''}</span>
             <span className="ze-mono">🔒 {sharedLockSummary?.lockCount ?? 0}</span>
           </div>
           <div className="ze-row-wrap">

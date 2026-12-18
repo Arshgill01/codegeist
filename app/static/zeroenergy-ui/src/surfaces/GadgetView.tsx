@@ -1,6 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import type { BootstrapResponse } from '../../../../src/handlers/resolverContract';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type {
+  BootstrapResponse,
+  SiteViewPayload,
+} from '../../../../src/handlers/resolverContract';
 import {
+  callResolver,
   closeForgeView,
   navigateToStudio,
   submitForgeView,
@@ -21,61 +25,168 @@ export function GadgetView({
   onRefresh,
 }: GadgetViewProps): React.ReactElement {
   const [selectedSiteId, setSelectedSiteId] = useState<string>(configuredSiteId || 'all');
+  const [fetchedSite, setFetchedSite] = useState<SiteViewPayload | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!editMode && configuredSiteId) {
+      setSelectedSiteId(configuredSiteId);
+    }
+  }, [editMode, configuredSiteId]);
+
+  const loadSelectedFacilityState = useCallback(async () => {
+    if (editMode || !selectedSiteId || selectedSiteId === 'all') {
+      setFetchedSite(null);
+      return;
+    }
+    if (bootstrap.activeSite?.snapshot.siteId === selectedSiteId) {
+      setFetchedSite(bootstrap.activeSite);
+      return;
+    }
+    const res = await callResolver('getSiteState', { siteId: selectedSiteId }, { silent: true });
+    if (res.ok) {
+      setFetchedSite(res.data);
+    } else {
+      setFetchedSite(null);
+    }
+  }, [editMode, selectedSiteId, bootstrap.activeSite]);
+
+  useEffect(() => {
+    void loadSelectedFacilityState();
+  }, [loadSelectedFacilityState]);
 
   // Subscribe to JIRA_DASHBOARD_GADGET_REFRESH in View Mode
   useEffect(() => {
     if (editMode) return undefined;
     let dispose: (() => void) | undefined;
     void subscribeForgeEvent('JIRA_DASHBOARD_GADGET_REFRESH', () => {
-      void onRefresh();
+      void onRefresh().then(() => loadSelectedFacilityState());
     }).then((unsub) => {
       dispose = unsub;
     });
     return () => {
       dispose?.();
     };
-  }, [editMode, onRefresh]);
+  }, [editMode, onRefresh, loadSelectedFacilityState]);
 
   const metrics = useMemo(() => {
-    const filteredSites =
-      selectedSiteId === 'all'
-        ? bootstrap.sites
-        : bootstrap.sites.filter((s) => s.siteId === selectedSiteId);
-    const targetSites = filteredSites.length > 0 ? filteredSites : bootstrap.sites;
+    const isSpecificFacility = selectedSiteId !== 'all';
+    const effectiveSite: SiteViewPayload | undefined = isSpecificFacility
+      ? fetchedSite?.snapshot.siteId === selectedSiteId
+        ? fetchedSite
+        : bootstrap.activeSite?.snapshot.siteId === selectedSiteId
+          ? bootstrap.activeSite
+          : undefined
+      : bootstrap.sites.length === 1 &&
+          bootstrap.activeSite?.snapshot.siteId === bootstrap.sites[0]?.siteId
+        ? bootstrap.activeSite
+        : undefined;
+
+    const matchedSummary = isSpecificFacility
+      ? bootstrap.sites.find((s) => s.siteId === selectedSiteId)
+      : undefined;
 
     let permitCount = 0;
     let verifiedCount = 0;
     let activeLockCount = 0;
-    let alertCount = 0;
-    for (const s of targetSites) {
-      permitCount += s.permitCount;
-      verifiedCount += s.verifiedCount;
-      activeLockCount += s.activeLockCount;
-      alertCount += s.hazardCount + s.simopsConflictCount;
+    let hazardCount = 0;
+    let simopsConflictCount = 0;
+    let activeEventBlocks = 0;
+    let headHashShort = '';
+
+    if (effectiveSite) {
+      const evals = Object.values(effectiveSite.permitEvaluations);
+      permitCount = evals.length;
+      verifiedCount = evals.filter((e) => e.zeroEnergyVerified).length;
+      activeLockCount = Object.values(effectiveSite.snapshot.personalLocks).filter(
+        (l) => !l.removedAt,
+      ).length;
+      hazardCount = evals.filter((e) => e.hasActiveHazard).length;
+      simopsConflictCount = effectiveSite.simopsPlan.initialConflicts.length;
+      activeEventBlocks = effectiveSite.eventCount;
+      headHashShort = effectiveSite.headEventHash.slice(0, 8);
+    } else if (isSpecificFacility) {
+      if (matchedSummary) {
+        permitCount = matchedSummary.permitCount;
+        verifiedCount = matchedSummary.verifiedCount;
+        activeLockCount = matchedSummary.activeLockCount;
+        hazardCount = matchedSummary.hazardCount;
+        simopsConflictCount = matchedSummary.simopsConflictCount;
+        activeEventBlocks = matchedSummary.revision;
+        headHashShort = matchedSummary.headEventHash.slice(0, 8);
+      }
+    } else {
+      for (const s of bootstrap.sites) {
+        permitCount += s.permitCount;
+        verifiedCount += s.verifiedCount;
+        activeLockCount += s.activeLockCount;
+        hazardCount += s.hazardCount;
+        simopsConflictCount += s.simopsConflictCount;
+        activeEventBlocks += s.revision;
+      }
+      headHashShort = bootstrap.sites[0]?.headEventHash.slice(0, 8) ?? '';
     }
 
-    const activeEventBlocks = bootstrap.activeSite?.eventCount ?? targetSites.length * 6;
+    const alertCount = hazardCount + simopsConflictCount;
     const pct = permitCount > 0 ? Math.round((verifiedCount / permitCount) * 100) : 0;
+    const allPermitsVerified =
+      permitCount > 0 && verifiedCount === permitCount && alertCount === 0;
 
-    let topAlert = { tone: 'verified' as 'verified' | 'danger' | 'warning', text: 'ALL PERMITS VERIFIED & CONFLICT-FREE ✓' };
-    if (bootstrap.activeSite && bootstrap.activeSite.simopsPlan.initialConflicts.length > 0) {
-      const c = bootstrap.activeSite.simopsPlan.initialConflicts[0];
-      topAlert = {
-        tone: 'danger',
-        text: `SIMOPS COLLISION: ${c.issueKeyA} × ${c.issueKeyB} (${c.kind})`,
-      };
-    } else if (bootstrap.activeSite && bootstrap.activeSite.observedReachability.unresolvedResidualIds.length > 0) {
-      topAlert = {
-        tone: 'warning',
-        text: `TRAPPED RESIDUAL: ${bootstrap.activeSite.observedReachability.unresolvedResidualIds.join(', ')} @ 185.0 PSI`,
-      };
-    } else if (permitCount === 0) {
+    // Dynamic residual readout from topology.residuals & proofReachability.unresolvedResidualIds (zero hardcoded PSI!)
+    const unresolvedResidualReadouts = effectiveSite
+      ? effectiveSite.proofReachability.unresolvedResidualIds.map((rid) => {
+          const spec = effectiveSite.snapshot.topology.residuals.find((r) => r.id === rid);
+          return spec ? `${rid} @ ${spec.nominalReading} ${spec.unit}` : rid;
+        })
+      : [];
+
+    let topAlert: { tone: 'verified' | 'danger' | 'warning'; text: string };
+    if (bootstrap.sites.length === 0) {
       topAlert = {
         tone: 'warning',
         text: 'NO FACILITY SEEDED — Launch Command Studio to initialize.',
       };
+    } else if (isSpecificFacility && !effectiveSite && !matchedSummary) {
+      topAlert = {
+        tone: 'warning',
+        text: `FACILITY ${selectedSiteId} NOT FOUND`,
+      };
+    } else if (effectiveSite && effectiveSite.simopsPlan.initialConflicts.length > 0) {
+      const c = effectiveSite.simopsPlan.initialConflicts[0];
+      topAlert = {
+        tone: 'danger',
+        text: `SIMOPS COLLISION: ${c.issueKeyA} × ${c.issueKeyB} (${c.kind})`,
+      };
+    } else if (simopsConflictCount > 0) {
+      topAlert = {
+        tone: 'danger',
+        text: `${simopsConflictCount} SIMOPS COLLISION(S) ACTIVE`,
+      };
+    } else if (unresolvedResidualReadouts.length > 0) {
+      topAlert = {
+        tone: 'warning',
+        text: `TRAPPED RESIDUAL: ${unresolvedResidualReadouts.join(', ')}`,
+      };
+    } else if (permitCount === 0) {
+      topAlert = {
+        tone: 'warning',
+        text: 'NO ACTIVE PERMITS BOUND — Bind Jira issues in Command Studio.',
+      };
+    } else if (!allPermitsVerified) {
+      topAlert = {
+        tone: 'warning',
+        text: `${verifiedCount}/${permitCount} PERMITS VERIFIED — ISOLATION / ZERO-ENERGY PENDING`,
+      };
+    } else {
+      topAlert = {
+        tone: 'verified',
+        text: 'ALL PERMITS VERIFIED & CONFLICT-FREE ✓',
+      };
     }
+
+    const scopeLabel = !isSpecificFacility
+      ? `All Facilities (${bootstrap.sites.length})`
+      : effectiveSite?.snapshot.topology.name ?? matchedSummary?.name ?? selectedSiteId;
 
     return {
       permitCount,
@@ -83,14 +194,13 @@ export function GadgetView({
       activeLockCount,
       alertCount,
       activeEventBlocks,
+      headHashShort,
       pct,
+      allPermitsVerified,
       topAlert,
-      scopeLabel:
-        selectedSiteId === 'all'
-          ? `All Facilities (${targetSites.length})`
-          : targetSites[0]?.name ?? selectedSiteId,
+      scopeLabel,
     };
-  }, [bootstrap, selectedSiteId]);
+  }, [bootstrap, selectedSiteId, fetchedSite]);
 
   if (editMode) {
     const handleSaveConfig = async (e: React.FormEvent) => {
@@ -105,7 +215,11 @@ export function GadgetView({
 
     return (
       <div className="ze-surface-compact">
-        <form className="ze-card" onSubmit={(e) => void handleSaveConfig(e)} data-testid="gadget-edit-form">
+        <form
+          className="ze-card"
+          onSubmit={(e) => void handleSaveConfig(e)}
+          data-testid="gadget-edit-form"
+        >
           <h3 className="ze-brand-title">Configure ZeroEnergy Turnaround Readiness Gadget</h3>
           <div className="ze-form-field">
             <label className="ze-field-label" htmlFor="ze-gadget-facility">
@@ -187,7 +301,7 @@ export function GadgetView({
               cy="55"
               r={radius}
               fill="none"
-              stroke={metrics.pct === 100 ? 'var(--ze-verified)' : 'var(--ze-elec)'}
+              stroke={metrics.allPermitsVerified ? 'var(--ze-verified)' : 'var(--ze-elec)'}
               strokeWidth="10"
               strokeLinecap="round"
               strokeDasharray={`${arcLen} ${circumference}`}
@@ -212,7 +326,7 @@ export function GadgetView({
               fontFamily="var(--ze-font-mono)"
               fontSize="10"
             >
-              {metrics.verifiedCount}/{metrics.permitCount} 0.0V
+              {metrics.verifiedCount}/{metrics.permitCount} 0.0
             </text>
           </svg>
 
@@ -233,10 +347,14 @@ export function GadgetView({
               <span className="ze-kpi-meta">Active Hazard Holds</span>
             </div>
 
-            <div className="ze-kpi-card" data-status="verified">
+            <div className="ze-kpi-card" data-status="neutral">
               <span className="ze-kpi-label">Audit Blocks</span>
               <span className="ze-kpi-value">#{metrics.activeEventBlocks}</span>
-              <span className="ze-kpi-meta">SHA-256 Verified</span>
+              <span className="ze-kpi-meta">
+                {metrics.headHashShort
+                  ? `Ledger Head Recorded (#${metrics.headHashShort})`
+                  : 'No Ledger Head'}
+              </span>
             </div>
           </div>
         </div>

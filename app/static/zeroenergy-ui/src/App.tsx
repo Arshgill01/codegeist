@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { Id } from '../../../src/domain/zeroenergy/types';
 import type {
   BootstrapResponse,
@@ -23,31 +23,56 @@ export interface AppProps {
 
 export function App({ surfaceContext }: AppProps): React.ReactElement {
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loading, setLoading] = useState<boolean>(surfaceContext.surface !== 'automationConfig');
   const [activeAlert, setActiveAlert] = useState<BridgeAlert | null>(null);
   const [retryCountdown, setRetryCountdown] = useState<number>(0);
+  const activeSiteIdRef = useRef<Id | undefined>(surfaceContext.siteId);
+
+  const isAutomationSurface = surfaceContext.surface === 'automationConfig';
 
   const loadBootstrap = useCallback(
     async (explicitSiteId?: Id) => {
-      setLoading(true);
-      const res = await callResolver('getBootstrap', {
-        projectKey: surfaceContext.projectKey,
-        issueKey: surfaceContext.issueKey,
-        siteId: explicitSiteId ?? surfaceContext.siteId,
-      });
-      setLoading(false);
+      if (!isAutomationSurface) {
+        setLoading(true);
+      }
+      const res = await callResolver(
+        'getBootstrap',
+        {
+          projectKey: surfaceContext.projectKey,
+          issueKey: surfaceContext.issueKey,
+          siteId: explicitSiteId ?? activeSiteIdRef.current ?? surfaceContext.siteId,
+        },
+        { silent: isAutomationSurface },
+      );
+      if (!isAutomationSurface) {
+        setLoading(false);
+      }
       if (res.ok) {
+        if (res.data.activeSite?.snapshot.siteId) {
+          activeSiteIdRef.current = res.data.activeSite.snapshot.siteId;
+        }
         setBootstrap(res.data);
       }
     },
-    [surfaceContext.projectKey, surfaceContext.issueKey, surfaceContext.siteId],
+    [isAutomationSurface, surfaceContext.projectKey, surfaceContext.issueKey, surfaceContext.siteId],
   );
 
   useEffect(() => {
     void loadBootstrap();
   }, [loadBootstrap]);
 
-  // Subscribe to global bridge alerts (NEEDS_AUTHENTICATION, STALE_SNAPSHOT, RATE_LIMITED, ROVO_FALLBACK)
+  const handleSiteUpdated = useCallback((nextSite: SiteViewPayload) => {
+    activeSiteIdRef.current = nextSite.snapshot.siteId;
+    setBootstrap((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        activeSite: nextSite,
+      };
+    });
+  }, []);
+
+  // Subscribe to global bridge alerts (NEEDS_AUTHENTICATION, STALE_SNAPSHOT, GUARD_BLOCKED live meter, RATE_LIMITED, ROVO_FALLBACK)
   useEffect(() => {
     return onBridgeAlert((alert) => {
       setActiveAlert(alert);
@@ -56,9 +81,23 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
       }
       if (alert.code === 'STALE_SNAPSHOT') {
         void loadBootstrap();
+      } else if (
+        alert.code === 'GUARD_BLOCKED' &&
+        (alert.details?.eventType === 'METER_LIVE_DETECTED' ||
+          alert.message.includes('METER_LIVE_DETECTED') ||
+          alert.message.toUpperCase().includes('LIVE ENERGY'))
+      ) {
+        const sid = activeSiteIdRef.current;
+        if (sid) {
+          void callResolver('getSiteState', { siteId: sid }, { silent: true }).then((res) => {
+            if (res.ok) {
+              handleSiteUpdated(res.data);
+            }
+          });
+        }
       }
     });
-  }, [loadBootstrap]);
+  }, [loadBootstrap, handleSiteUpdated]);
 
   // Countdown timer for HTTP 429 RATE_LIMITED Retry-After toast
   useEffect(() => {
@@ -68,16 +107,6 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
     }, 1000);
     return () => clearInterval(timer);
   }, [retryCountdown]);
-
-  const handleSiteUpdated = useCallback((nextSite: SiteViewPayload) => {
-    setBootstrap((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        activeSite: nextSite,
-      };
-    });
-  }, []);
 
   const alertBanner = activeAlert && (
     <div
@@ -128,6 +157,21 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
       </div>
     </div>
   );
+
+  if (surfaceContext.surface === 'automationConfig') {
+    return (
+      <>
+        {alertBanner}
+        <AutomationConfig
+          bootstrap={bootstrap}
+          moduleKey={surfaceContext.moduleKey}
+          initialConfig={surfaceContext.automationConfig}
+          initialInvalidInputs={surfaceContext.automationInvalidInputs}
+          rawContext={surfaceContext.rawContext}
+        />
+      </>
+    );
+  }
 
   if (loading && !bootstrap) {
     return (
@@ -252,18 +296,6 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
             bootstrap={bootstrap}
             initialTab="simops"
             onSiteUpdated={handleSiteUpdated}
-          />
-        </>
-      );
-
-    case 'automationConfig':
-      return (
-        <>
-          {alertBanner}
-          <AutomationConfig
-            bootstrap={bootstrap}
-            moduleKey={surfaceContext.moduleKey}
-            initialConfig={surfaceContext.automationConfig}
           />
         </>
       );

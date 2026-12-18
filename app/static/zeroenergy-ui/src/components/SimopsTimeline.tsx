@@ -34,7 +34,10 @@ export function SimopsTimeline({
   const { snapshot, simopsPlan } = site;
   const [previewPlan, setPreviewPlan] = useState<SimopsPlan | null>(null);
   const [busyKey, setBusyKey] = useState<'preview' | 'commit' | null>(null);
-  const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{
+    tone: 'success' | 'warning' | 'danger';
+    text: string;
+  } | null>(null);
 
   const activePlan = previewPlan ?? simopsPlan;
   const permits = useMemo(() => Object.values(snapshot.permits), [snapshot.permits]);
@@ -69,9 +72,12 @@ export function SimopsTimeline({
       });
       if (res.ok) {
         setPreviewPlan(res.data.plan);
-        setFeedback(
-          `Disjunctive Precedence Solver (${res.data.plan.status}): Collisions ${res.data.plan.initialConflicts.length} → ${res.data.plan.repairedConflicts.length} ✓`,
-        );
+        setFeedback({
+          tone: res.data.plan.repairedConflicts.length === 0 ? 'success' : 'warning',
+          text: `Disjunctive Precedence Solver (${res.data.plan.status}): Collisions ${res.data.plan.initialConflicts.length} → ${res.data.plan.repairedConflicts.length} ✓`,
+        });
+      } else {
+        setFeedback({ tone: 'danger', text: res.message });
       }
     } finally {
       setBusyKey(null);
@@ -92,7 +98,20 @@ export function SimopsTimeline({
           onSiteUpdated(res.data.site);
         }
         setPreviewPlan(null);
-        setFeedback('Committed conflict-free SIMOPS turnaround windows to CAS store and Jira projections ✓');
+        const warnings = res.data.syncWarnings ?? [];
+        if (warnings.length > 0) {
+          setFeedback({
+            tone: 'warning',
+            text: `Schedule committed to ZeroEnergy ledger, with Jira sync warnings: ${warnings.join('; ')}`,
+          });
+        } else {
+          setFeedback({
+            tone: 'success',
+            text: 'Committed conflict-free SIMOPS turnaround windows to CAS store and Jira projections ✓',
+          });
+        }
+      } else {
+        setFeedback({ tone: 'danger', text: res.message });
       }
     } finally {
       setBusyKey(null);
@@ -153,8 +172,12 @@ export function SimopsTimeline({
         </div>
 
         {feedback && (
-          <div className="ze-card" data-tone="success">
-            <span className="ze-mono">{feedback}</span>
+          <div
+            className="ze-card"
+            data-testid="simops-feedback-banner"
+            data-tone={feedback.tone}
+          >
+            <span className="ze-mono">{feedback.text}</span>
           </div>
         )}
       </section>
