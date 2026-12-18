@@ -365,6 +365,8 @@ modules:
         outputDomain: zeroenergy
       config:
         resource: zeroenergy-ui
+      resolver:
+        function: zeroenergy-resolver
 
     - key: simulate-switch-action
       name: Simulate Switch Action & Safe Restoration
@@ -433,6 +435,8 @@ modules:
         outputDomain: zeroenergy
       config:
         resource: zeroenergy-ui
+      resolver:
+        function: zeroenergy-resolver
 
     - key: evaluate-permit-gate
       name: Evaluate Zero-Energy Permit Gate
@@ -487,6 +491,8 @@ modules:
         outputDomain: zeroenergy
       config:
         resource: zeroenergy-ui
+      resolver:
+        function: zeroenergy-resolver
 
     - key: inspect-group-lockbox
       name: Inspect Group Lockbox Contention
@@ -551,6 +557,8 @@ modules:
         outputDomain: zeroenergy
       config:
         resource: zeroenergy-ui
+      resolver:
+        function: zeroenergy-resolver
 
     - key: stage-isolation-remediation
       name: Stage Isolation Remediation Draft

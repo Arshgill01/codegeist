@@ -11,6 +11,8 @@ import {
 import type { PresetPermitBlueprint } from '../domain/zeroenergy/fixtures';
 import { computeMinimumIsolation } from '../domain/zeroenergy/isolation';
 import {
+  activeClaims,
+  requiredDevices,
   computeAllDeviceLocks,
   computeDeviceLockSummary,
   getDistinctActiveLockCountForPermit,
@@ -21,7 +23,7 @@ import {
   evaluateAllPermits,
   evaluatePermit,
 } from '../domain/zeroenergy/permit';
-import { evaluateReachability, formatWitnessPath } from '../domain/zeroenergy/reachability';
+import { evaluateReachability, formatWitnessPath, freshZero, invalidateExposedEvidence } from '../domain/zeroenergy/reachability';
 import { evaluateAndRepairSimops } from '../domain/zeroenergy/simops';
 import { simulateSwitchAction } from '../domain/zeroenergy/switching';
 import {
@@ -84,13 +86,16 @@ import {
   defaultJiraAdapter,
   isForgeAuthChallenge,
 } from '../jira/jiraAdapter';
-import { projectAllPermitsToJira, projectPermitToJira } from '../jira/jiraProjectionService';
+import { projectAllPermitsToJira } from '../jira/jiraProjectionService';
 import type { ProjectionResult } from '../jira/jiraProjectionService';
 import { verifyAuditChain } from '../storage/auditLedger';
 import { SafetyStore, SafetyStoreError, defaultSafetyStore } from '../storage/safetyStore';
 import type { SiteHeadRecord, SiteJqlContribution } from '../storage/safetyStore';
 import {
   REDACTED_ISSUE_LABEL,
+  redactAuditEvents,
+  redactSiteViewForUser,
+  redactSimopsPlan,
   redactDeviceLockSummaryForUser,
   redactSimulationForUser,
 } from './redactionService';
@@ -262,6 +267,19 @@ function buildSiteJqlContributionFromEvaluations(
   };
 }
 
+function permitsAffectedByLocks(before: SiteSnapshot, next: SiteSnapshot, permitId: Id, deviceIds: Id[]) {
+  const devices = new Set(deviceIds);
+  const ids = new Set([permitId]);
+  for (const permit of Object.values(next.permits)) {
+    if (permit.isolationEpoch !== before.permits[permit.id].isolationEpoch ||
+        requiredDevices(permit).some(id => devices.has(id))) ids.add(permit.id);
+  }
+  for (const claim of activeClaims(next)) {
+    if (devices.has(next.equipmentLocks[claim.equipmentLockId].deviceId)) ids.add(claim.permitId);
+  }
+  return [...ids];
+}
+
 export class SafetyCommandService {
   private readonly store: SafetyStore;
   private readonly jira: JiraAdapter;
@@ -302,6 +320,21 @@ export class SafetyCommandService {
     return { replayed: true, eventType: existing.result.event.body.eventType };
   }
 
+  private async requirePermitAccess(permit: Permit): Promise<void> {
+    const live = (await this.jira.bulkFetchLiveIssues([permit.jiraIssueId]))[permit.jiraIssueId];
+    if (!live?.accessible || live.issueId !== permit.jiraIssueId) {
+      throw new SafetyCommandError('FORBIDDEN', 'Jira issue is inaccessible or restricted.');
+    }
+  }
+
+  private async refreshJql(): Promise<void> {
+    try {
+      await this.jira.refreshJqlPrecomputations(await this.store.getJqlIndex());
+    } catch {
+      // Jira cache refresh is best effort after the authoritative KVS commit.
+    }
+  }
+
   private async syncJqlAndProjections(
     snapshot: SiteSnapshot,
     head: SiteHeadRecord,
@@ -314,19 +347,14 @@ export class SafetyCommandService {
 
     const contrib = buildSiteJqlContributionFromEvaluations(snapshot, evaluations, deviceLocks, ts);
     await this.store.updateJqlIndexForSite(snapshot.siteId, contrib);
+    await this.refreshJql();
 
     const projDeps = {
       evaluatePermitFn: this.engine.evaluatePermit,
       buildPropertyFn: this.engine.buildPermitEntityProperty,
     };
 
-    const results: ProjectionResult[] = permitIds
-      ? await Promise.all(
-          permitIds.map((pid) =>
-            projectPermitToJira(this.jira, snapshot, pid, head.eventHash, ts, projDeps),
-          ),
-        )
-      : await projectAllPermitsToJira(this.jira, snapshot, head.eventHash, ts, projDeps);
+    const results = await projectAllPermitsToJira(this.jira, snapshot, head.eventHash, ts, projDeps, permitIds);
 
     const hasConflict = results.some((r) => r.status === 'SYNC_CONFLICT');
     const hasFailure = results.some((r) => r.status === 'SYNC_FAILED');
@@ -361,76 +389,12 @@ export class SafetyCommandService {
       liveJiraIssuesOverride ??
       (permitIssueIds.length > 0 ? await this.jira.bulkFetchLiveIssues(permitIssueIds) : {});
 
-    // Apply fail-closed redaction to any inaccessible Jira tickets in the view copy.
-    const viewSnapshot = structuredClone(snapshot);
-    const restrictedKeySet = new Set<string>();
-    for (const permit of Object.values(viewSnapshot.permits)) {
-      const live = liveJiraIssues[permit.jiraIssueId] ?? liveJiraIssues[permit.issueKey];
-      if (!live || !live.accessible) {
-        restrictedKeySet.add(permit.issueKey);
-        permit.issueKey = REDACTED_ISSUE_LABEL;
-        permit.summary = REDACTED_ISSUE_LABEL;
-      }
-    }
-
-    const permitEvaluations: Record<Id, PermitEvaluation> = {};
-    for (const [pid, ev] of Object.entries(rawPermitEvaluations)) {
-      const live = liveJiraIssues[ev.jiraIssueId] ?? liveJiraIssues[ev.issueKey];
-      if (!live || !live.accessible) {
-        permitEvaluations[pid] = {
-          ...ev,
-          issueKey: REDACTED_ISSUE_LABEL,
-        };
-      } else {
-        permitEvaluations[pid] = ev;
-      }
-    }
-
-    const deviceLocks: Record<Id, DeviceLockSummary> = {};
-    for (const [devId, summary] of Object.entries(rawDeviceLocks)) {
-      deviceLocks[devId] = redactDeviceLockSummaryForUser(summary, liveJiraIssues);
-    }
-
-    const redactKey = (k: string) => (restrictedKeySet.has(k) ? REDACTED_ISSUE_LABEL : k);
-    const simopsPlan: SimopsPlan =
-      restrictedKeySet.size === 0
-        ? rawSimopsPlan
-        : {
-            ...rawSimopsPlan,
-            initialConflicts: rawSimopsPlan.initialConflicts.map((c) => ({
-              ...c,
-              issueKeyA: redactKey(c.issueKeyA),
-              issueKeyB: redactKey(c.issueKeyB),
-            })),
-            repairedConflicts: rawSimopsPlan.repairedConflicts.map((c) => ({
-              ...c,
-              issueKeyA: redactKey(c.issueKeyA),
-              issueKeyB: redactKey(c.issueKeyB),
-            })),
-            before: rawSimopsPlan.before.map((a) => ({
-              ...a,
-              issueKey: redactKey(a.issueKey),
-            })),
-            after: rawSimopsPlan.after.map((a) => ({
-              ...a,
-              issueKey: redactKey(a.issueKey),
-            })),
-          };
-
-    const stagedDrafts = await this.store.listStagedDrafts(snapshot.siteId);
-
-    return {
-      snapshot: viewSnapshot,
-      observedReachability,
-      proofReachability,
-      permitEvaluations,
-      deviceLocks,
-      simopsPlan,
-      liveJiraIssues,
-      stagedDrafts,
-      headEventHash: head.eventHash,
-      eventCount: head.revision,
-    };
+    return redactSiteViewForUser({
+      snapshot, observedReachability, proofReachability,
+      permitEvaluations: rawPermitEvaluations, deviceLocks: rawDeviceLocks, simopsPlan: rawSimopsPlan,
+      liveJiraIssues, stagedDrafts: await this.store.listStagedDrafts(snapshot.siteId),
+      headEventHash: head.eventHash, eventCount: head.revision,
+    });
   }
 
   async getBootstrap(req: {
@@ -477,7 +441,8 @@ export class SafetyCommandService {
         (await this.store.getIssueBinding(req.issueKey));
       if (binding) {
         const loaded = await this.store.loadSiteSnapshot(binding.siteId);
-        if (loaded && loaded.snapshot.permits[binding.permitId]) {
+        const live = (await this.jira.bulkFetchLiveIssues([binding.jiraIssueId]))[binding.jiraIssueId];
+        if (live?.accessible && live.issueId === binding.jiraIssueId && loaded?.snapshot.permits[binding.permitId]) {
           const evaluation = this.engine.evaluatePermit(loaded.snapshot, binding.permitId, {
             nowIso: ts,
           });
@@ -619,6 +584,8 @@ export class SafetyCommandService {
       buildSiteJqlContributionFromEvaluations(loaded.snapshot, evaluations, deviceLocks, ts),
     );
 
+    await this.refreshJql();
+
     // Build liveJiraIssues directly from created issues to keep seed strictly <6s.
     const liveJiraIssues: Record<string, JiraIssueLiveStatus> = {};
     for (const item of created) {
@@ -649,6 +616,9 @@ export class SafetyCommandService {
       throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
     }
 
+    if (loaded.snapshot.isExample !== true) {
+      throw new SafetyCommandError('FORBIDDEN', 'Cleanup is available only on example sites.');
+    }
     const issues = Object.values(loaded.snapshot.permits).map((p) => ({
       jiraIssueId: p.jiraIssueId,
       issueKey: p.issueKey,
@@ -658,12 +628,15 @@ export class SafetyCommandService {
     const { deletedIssueKeys, unboundIssueKeys, skippedIssueKeys } =
       await this.jira.deleteOrUnbindIssues(issues);
 
-    await this.store.deleteSiteData(req.siteId);
+    if (!skippedIssueKeys.length) {
+      await this.store.deleteSiteData(req.siteId);
+      await this.refreshJql();
+    }
 
     return {
       deletedIssueKeys,
       unboundIssueKeys,
-      skippedIssueKeys,
+      skippedIssueKeys: skippedIssueKeys.map(() => REDACTED_ISSUE_LABEL),
       durationMs: Date.now() - startMs,
     };
   }
@@ -758,7 +731,7 @@ export class SafetyCommandService {
       authorizedWorkerIds: [currentUser.accountId],
       isolationRequirements: [...minCut.isolators, ...minCut.dischargeRequirements],
       topologyHash: snapshot.topologyHash,
-      isolationEpoch: 1,
+      isolationEpoch: Math.max(1, ...matchingResidualIds.map(id => snapshot.residuals[id]?.dischargeEpoch ?? 1)),
       revision: 1,
     };
 
@@ -786,6 +759,7 @@ export class SafetyCommandService {
         details: { permitId, hazards: req.hazards },
         timestamp: ts,
       },
+      bindPermitId: permitId,
       outboxPayload: { op: 'bindJiraIssue', permitIds: [permitId] },
     });
 
@@ -807,15 +781,22 @@ export class SafetyCommandService {
     if (!permit) {
       throw new SafetyCommandError('NOT_FOUND', `Permit ${req.permitId} not found`);
     }
+    await this.requirePermitAccess(permit);
 
-    const activeClaims = Object.values(snapshot.claims).filter(
+    const unreleasedClaims = Object.values(snapshot.claims).filter(
       (c) => c.permitId === permit.id && !c.releasedAt,
     );
-    if (activeClaims.length > 0) {
+    if (unreleasedClaims.length > 0) {
       throw new SafetyCommandError(
         'GUARD_BLOCKED',
-        `Cannot unbind ${permit.issueKey} while ${activeClaims.length} active personal lock claim(s) remain affixed. Release personal padlocks first.`,
+        `Cannot unbind ${permit.issueKey} while ${unreleasedClaims.length} active personal lock claim(s) remain affixed. Release personal padlocks first.`,
       );
+    }
+
+    if (['WORK_ACTIVE', 'ISOLATION_LOCKED', 'ZERO_ENERGY_VERIFIED'].includes(permit.phase) ||
+        Object.values(snapshot.permits).some(p => p.id !== permit.id && p.phase !== 'RESTORED' &&
+          p.schedule.prerequisites.includes(permit.id))) {
+      throw new SafetyCommandError('GUARD_BLOCKED', 'Cannot unbind a protected permit or a required prerequisite.');
     }
 
     const nextSnapshot = structuredClone(snapshot);
@@ -863,6 +844,7 @@ export class SafetyCommandService {
         req.siteId,
         buildSiteJqlContributionFromEvaluations(latest.snapshot, evals, locks, ts),
       );
+      await this.refreshJql();
       return this.buildSiteView(latest.snapshot, latest.head);
     }
 
@@ -912,6 +894,12 @@ export class SafetyCommandService {
     const permit = snapshot.permits[req.permitId];
     if (!permit) {
       throw new SafetyCommandError('NOT_FOUND', `Permit ${req.permitId} not found`);
+    }
+    await this.requirePermitAccess(permit);
+
+    if (snapshot.isExample !== true && permit.authorizedWorkerIds.length &&
+        permit.coordinatorId !== currentUser.accountId && !permit.authorizedWorkerIds.includes(currentUser.accountId)) {
+      throw new SafetyCommandError('FORBIDDEN', 'Only authorized workers may affix a lock to this permit.');
     }
 
     const targetDeviceIds =
@@ -1073,6 +1061,8 @@ export class SafetyCommandService {
       actor: currentUser.accountId,
     });
 
+    invalidateExposedEvidence(snapshot, nextSnapshot, Date.parse(ts));
+    const permitIds = permitsAffectedByLocks(snapshot, nextSnapshot, permit.id, lockedDeviceIds);
     const commitResult = await this.store.commitSiteCommand({
       siteId: req.siteId,
       commandId: req.commandId,
@@ -1093,12 +1083,12 @@ export class SafetyCommandService {
         details: { personalLockId: personalLock.id, deviceIds: lockedDeviceIds },
         timestamp: ts,
       },
-      outboxPayload: { op: 'affixPersonalLock', permitIds: [nextPermit.id] },
+      outboxPayload: { op: 'affixPersonalLock', permitIds },
     });
 
     const latest = (await this.store.loadSiteSnapshot(req.siteId))!;
     if (!commitResult.replayed) {
-      await this.syncJqlAndProjections(latest.snapshot, latest.head, req.commandId, [nextPermit.id]);
+      await this.syncJqlAndProjections(latest.snapshot, latest.head, req.commandId, permitIds);
     }
     return this.buildSiteView(latest.snapshot, latest.head);
   }
@@ -1128,12 +1118,14 @@ export class SafetyCommandService {
     if (!permit) {
       throw new SafetyCommandError('NOT_FOUND', `Permit ${req.permitId} not found`);
     }
+    await this.requirePermitAccess(permit);
 
     // OSHA 29 CFR 1910.147(e)(3): worker may release ONLY their own personal padlock.
     const releaseCheck = this.engine.validatePersonalLockRelease(
       snapshot,
       req.permitId,
       currentUser.accountId,
+      req.deviceIds,
     );
     if (!releaseCheck.allowed) {
       throw new SafetyCommandError(
@@ -1149,6 +1141,7 @@ export class SafetyCommandService {
     const filterDeviceSet = req.deviceIds?.length ? new Set(req.deviceIds) : undefined;
 
     const releasedClaimIds: Id[] = [];
+    const releasedDeviceIds: Id[] = [];
     for (const claimId of releaseCheck.claimIds) {
       const claim = nextSnapshot.claims[claimId];
       if (!claim || claim.releasedAt) continue;
@@ -1159,6 +1152,7 @@ export class SafetyCommandService {
       }
       claim.releasedAt = ts;
       releasedClaimIds.push(claimId);
+      releasedDeviceIds.push(nextSnapshot.equipmentLocks[claim.equipmentLockId].deviceId);
     }
 
     if (releasedClaimIds.length === 0) {
@@ -1181,6 +1175,8 @@ export class SafetyCommandService {
       }
     }
 
+    invalidateExposedEvidence(snapshot, nextSnapshot, Date.parse(ts));
+    const permitIds = permitsAffectedByLocks(snapshot, nextSnapshot, permit.id, releasedDeviceIds);
     const commitResult = await this.store.commitSiteCommand({
       siteId: req.siteId,
       commandId: req.commandId,
@@ -1201,12 +1197,12 @@ export class SafetyCommandService {
         details: { releasedClaimIds, removedPersonalLockIds },
         timestamp: ts,
       },
-      outboxPayload: { op: 'releasePersonalLock', permitIds: [permit.id] },
+      outboxPayload: { op: 'releasePersonalLock', permitIds },
     });
 
     const latest = (await this.store.loadSiteSnapshot(req.siteId))!;
     if (!commitResult.replayed) {
-      await this.syncJqlAndProjections(latest.snapshot, latest.head, req.commandId, [permit.id]);
+      await this.syncJqlAndProjections(latest.snapshot, latest.head, req.commandId, permitIds);
     }
     return this.buildSiteView(latest.snapshot, latest.head);
   }
@@ -1281,6 +1277,7 @@ export class SafetyCommandService {
       }
     }
 
+    invalidateExposedEvidence(snapshot, nextSnapshot, Date.parse(ts));
     const commitResult = await this.store.commitSiteCommand({
       siteId: req.siteId,
       commandId: req.commandId,
@@ -1344,11 +1341,15 @@ export class SafetyCommandService {
     if (!permit) {
       throw new SafetyCommandError('NOT_FOUND', `Permit ${req.permitId} not found`);
     }
+    await this.requirePermitAccess(permit);
     const meter = snapshot.topology.meters.find((m) => m.id === req.meterId);
     if (!meter) {
       throw new SafetyCommandError('VALIDATION_ERROR', `Meter ${req.meterId} not found in topology`);
     }
 
+    if (!permit.scope.requiredMeterIds.includes(meter.id)) {
+      throw new SafetyCommandError('VALIDATION_ERROR', 'Meter is outside this permit’s required scope.');
+    }
     const parsed = parseCanonicalDecimal(req.reading, meter.precision);
     if (!parsed || parsed.negative) {
       throw new SafetyCommandError(
@@ -1357,16 +1358,16 @@ export class SafetyCommandService {
       );
     }
 
-    const normalizedReading =
-      parsed.isExactZero && meter.precision > 0
-        ? `0.${'0'.repeat(meter.precision)}`
-        : req.reading;
+    if (parsed.isExactZero && (req.reading.startsWith('-') || parsed.fractionalPart.length !== meter.precision)) {
+      throw new SafetyCommandError('VALIDATION_ERROR', `Zero must have exactly ${meter.precision} decimal places.`);
+    }
     const ts = this.nowIso();
     const validUntil = new Date(this.now().getTime() + meter.maximumAgeSeconds * 1000).toISOString();
-    const evidence: MeterEvidence = {
+    const evidence: MeterEvidence & { permitId: Id } = {
+      permitId: permit.id,
       id: `MTR-${req.meterId}-${req.commandId}`,
       meterId: req.meterId,
-      reading: normalizedReading,
+      reading: req.reading,
       unit: meter.unit,
       measuredAt: ts,
       verifiedBy: currentUser.accountId,
@@ -1383,16 +1384,7 @@ export class SafetyCommandService {
     if (!parsed.isExactZero) {
       const liveSnapshot = structuredClone(snapshot);
       liveSnapshot.meters[req.meterId] = [...(liveSnapshot.meters[req.meterId] ?? []), evidence];
-      for (const residual of liveSnapshot.topology.residuals) {
-        if (residual.meterIds.includes(req.meterId)) {
-          const prev = liveSnapshot.residuals[residual.id] ?? {
-            residualId: residual.id,
-            energizedLatch: true,
-            dischargeEpoch: permit.isolationEpoch,
-          };
-          liveSnapshot.residuals[residual.id] = { ...prev, energizedLatch: true };
-        }
-      }
+      invalidateExposedEvidence(snapshot, liveSnapshot, Date.parse(ts), meter.id);
 
       const commitResult = await this.store.commitSiteCommand({
         siteId: req.siteId,
@@ -1419,12 +1411,12 @@ export class SafetyCommandService {
           },
           timestamp: ts,
         },
-        outboxPayload: { op: 'recordMeterEvidence', permitIds: [permit.id], liveDetected: true },
+        outboxPayload: { op: 'recordMeterEvidence', permitIds: Object.keys(snapshot.permits), liveDetected: true },
       });
 
       if (!commitResult.replayed) {
         const latest = (await this.store.loadSiteSnapshot(req.siteId))!;
-        await this.syncJqlAndProjections(latest.snapshot, latest.head, req.commandId, [permit.id]);
+        await this.syncJqlAndProjections(latest.snapshot, latest.head, req.commandId);
       }
 
       throw new SafetyCommandError(
@@ -1439,7 +1431,6 @@ export class SafetyCommandService {
       );
     }
 
-    // EXACT ZERO READING ("0.0"): enforce bleed valve discharge prerequisite on covered residuals.
     const coveredResiduals = snapshot.topology.residuals.filter((r) =>
       r.meterIds.includes(req.meterId),
     );
@@ -1460,33 +1451,26 @@ export class SafetyCommandService {
     const nextSnapshot = structuredClone(snapshot);
     nextSnapshot.meters[req.meterId] = [...(nextSnapshot.meters[req.meterId] ?? []), evidence];
 
-    // Clear residual latch if all bleed valves are OPEN and all required meters for the residual have fresh "0.0" evidence.
     for (const residual of coveredResiduals) {
-      const allMetersZero = residual.meterIds.every((mId) => {
-        const entries = nextSnapshot.meters[mId] ?? [];
-        return entries.some(
-          (e) =>
-            e.isolationEpoch === permit.isolationEpoch &&
-            e.topologyHash === nextSnapshot.topologyHash &&
-            Date.parse(e.validUntil) >= this.now().getTime() &&
-            parseCanonicalDecimal(e.reading)?.isExactZero === true,
-        );
-      });
-      if (allMetersZero) {
-        const prev = nextSnapshot.residuals[residual.id] ?? {
-          residualId: residual.id,
-          energizedLatch: true,
-          dischargeEpoch: permit.isolationEpoch,
-        };
-        nextSnapshot.residuals[residual.id] = {
-          ...prev,
-          energizedLatch: false,
-          dischargeEpoch: permit.isolationEpoch,
-        };
+      const state = nextSnapshot.residuals[residual.id];
+      if (state && state.dischargeEpoch === permit.isolationEpoch && state.lastBledAt &&
+          residual.meterIds.every(id => freshZero(nextSnapshot, id, permit.isolationEpoch,
+            Date.parse(ts), Date.parse(state.lastBledAt!), permit.id))) {
+        state.energizedLatch = false;
       }
     }
 
+    const nextPermit = nextSnapshot.permits[permit.id];
+    nextPermit.holds = nextPermit.holds.filter(h => h !== 'BACKFEED_BLOCKED');
     const evalAfter = this.engine.evaluatePermit(nextSnapshot, permit.id, { nowIso: ts });
+    if (permit.holds.includes('BACKFEED_BLOCKED')) {
+      if (evalAfter.backfeedWitnesses.length || permit.scope.residualIds.some(id => !snapshot.residuals[id]?.lastBledAt)) {
+        throw new SafetyCommandError('GUARD_BLOCKED', 'Re-establish isolation and bleed before taking new readings.');
+      }
+      if (!evalAfter.zeroEnergyVerified && !evalAfter.canTransitionTo.ZERO_ENERGY_VERIFIED.allowed) {
+        nextPermit.holds = permit.holds;
+      }
+    }
     if (
       nextSnapshot.permits[permit.id].phase === 'ISOLATION_LOCKED' &&
       evalAfter.canTransitionTo.ZERO_ENERGY_VERIFIED?.allowed
@@ -1520,12 +1504,12 @@ export class SafetyCommandService {
         },
         timestamp: ts,
       },
-      outboxPayload: { op: 'recordMeterEvidence', permitIds: [permit.id] },
+      outboxPayload: { op: 'recordMeterEvidence', permitIds: Object.keys(snapshot.permits) },
     });
 
     const latest = (await this.store.loadSiteSnapshot(req.siteId))!;
     if (!commitResult.replayed) {
-      await this.syncJqlAndProjections(latest.snapshot, latest.head, req.commandId, [permit.id]);
+      await this.syncJqlAndProjections(latest.snapshot, latest.head, req.commandId);
     }
     return this.buildSiteView(latest.snapshot, latest.head);
   }
@@ -1555,6 +1539,7 @@ export class SafetyCommandService {
     if (!permit) {
       throw new SafetyCommandError('NOT_FOUND', `Permit ${req.permitId} not found`);
     }
+    await this.requirePermitAccess(permit);
 
     const ts = this.nowIso();
     const evaluation = this.engine.evaluatePermit(snapshot, req.permitId, { nowIso: ts });
@@ -1609,7 +1594,7 @@ export class SafetyCommandService {
 
   async optimizeSimops(
     req: OptimizeSimopsRequest,
-  ): Promise<{ plan: SimopsPlan; site?: SiteViewPayload }> {
+  ): Promise<{ plan: SimopsPlan; site?: SiteViewPayload; syncWarnings?: string[] }> {
     const loaded = await this.store.loadSiteSnapshot(req.siteId);
     if (!loaded) {
       throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
@@ -1617,8 +1602,10 @@ export class SafetyCommandService {
     const { snapshot, head } = loaded;
     const plan = this.engine.evaluateAndRepairSimops(snapshot);
 
+    const live = await this.jira.bulkFetchLiveIssues(Object.values(snapshot.permits).map(p => p.jiraIssueId));
+    const visiblePlan = redactSimopsPlan(plan, snapshot, live);
     if (!req.commit) {
-      return { plan };
+      return { plan: visiblePlan };
     }
 
     if (plan.status !== 'OPTIMAL' && plan.status !== 'FEASIBLE_UNPROVEN') {
@@ -1637,6 +1624,9 @@ export class SafetyCommandService {
       const permit = nextSnapshot.permits[alloc.permitId];
       if (!permit || alloc.fixed) continue;
       if (permit.schedule.proposedStart !== alloc.startMinute) {
+        if (!live[permit.jiraIssueId]?.accessible || live[permit.jiraIssueId].issueId !== permit.jiraIssueId) {
+          throw new SafetyCommandError('FORBIDDEN', 'Cannot reschedule a restricted Jira issue.');
+        }
         permit.schedule.proposedStart = alloc.startMinute;
         permit.revision += 1;
         updatedAllocations.push({
@@ -1681,22 +1671,32 @@ export class SafetyCommandService {
     });
 
     const latest = (await this.store.loadSiteSnapshot(req.siteId))!;
+    const syncWarnings: string[] = [];
     if (!commitResult.replayed) {
-      await this.syncJqlAndProjections(latest.snapshot, latest.head, commandId);
+      const projections = await this.syncJqlAndProjections(latest.snapshot, latest.head, commandId);
+      for (const result of projections) {
+        if (result.status === 'SYNCED') continue;
+        const visible = Object.values(live).some(issue => issue.accessible && issue.issueKey === result.issueKey);
+        syncWarnings.push(`Jira property sync ${result.status} for ${visible ? result.issueKey : REDACTED_ISSUE_LABEL}.`);
+      }
 
-      // Best-effort sync of Jira duedate for shifted permits; never fail commit if project lacks duedate.
+      const propertyWarnings = syncWarnings.length;
       for (const item of updatedAllocations) {
         try {
           const dueDate = formatDueDateIso(latest.snapshot.turnaroundAnchorIso, item.endMinute);
           await this.jira.updateIssueDueDate(item.jiraIssueId, dueDate);
         } catch (err) {
           if (isForgeAuthChallenge(err)) throw err;
+          syncWarnings.push(`Jira due date sync failed for ${live[item.jiraIssueId].issueKey}.`);
         }
+      }
+      if (syncWarnings.length > propertyWarnings) {
+        await this.store.updateOutboxStatus(req.siteId, commandId, 'SYNC_FAILED', { syncWarnings });
       }
     }
 
     const site = await this.buildSiteView(latest.snapshot, latest.head);
-    return { plan, site };
+    return { plan: visiblePlan, site, syncWarnings };
   }
 
   async updateTopology(req: UpdateTopologyRequest): Promise<SiteViewPayload> {
@@ -1715,7 +1715,7 @@ export class SafetyCommandService {
       const { snapshot, head } = loaded;
       const { deviceId, fault } = req.faultInjection;
       const node = snapshot.topology.nodes.find((n) => n.id === deviceId);
-      if (!node) {
+      if (!node?.device) {
         throw new SafetyCommandError('VALIDATION_ERROR', `Device ${deviceId} not found in topology`);
       }
 
@@ -1756,6 +1756,7 @@ export class SafetyCommandService {
         actor: currentUser.accountId,
       });
 
+      invalidateExposedEvidence(snapshot, nextSnapshot, Date.parse(ts));
       const commitResult = await this.store.commitSiteCommand({
         siteId: req.siteId,
         commandId: req.commandId,
@@ -1785,7 +1786,14 @@ export class SafetyCommandService {
       return this.buildSiteView(latest.snapshot, latest.head);
     }
 
-    // Branch B: Full topology edit or JSON / CSV netlist import.
+    // Full edits and standalone verification both require a caller-supplied CAS stamp.
+    const existingLoaded = req.siteId ? await this.store.loadSiteSnapshot(req.siteId) : undefined;
+    if (existingLoaded && !req.expectedStamp) {
+      throw new SafetyCommandError('STALE_SNAPSHOT', 'An expected stamp is required for an existing site.');
+    }
+    if (!existingLoaded && req.expectedStamp) {
+      throw new SafetyCommandError('STALE_SNAPSHOT', 'The site no longer exists.');
+    }
     let validation;
     const isImport = Boolean(req.jsonText || req.csvText);
     if (req.jsonText !== undefined) {
@@ -1794,6 +1802,8 @@ export class SafetyCommandService {
       validation = this.engine.parseTopologyCsv(req.csvText);
     } else if (req.topology !== undefined) {
       validation = this.engine.validateTopology(req.topology);
+    } else if (req.markVerified && existingLoaded) {
+      validation = this.engine.validateTopology(existingLoaded.snapshot.topology);
     } else {
       throw new SafetyCommandError(
         'VALIDATION_ERROR',
@@ -1813,9 +1823,8 @@ export class SafetyCommandService {
       verified: isImport ? false : req.markVerified === true ? true : validation.topology.verified,
     };
 
-    const existingLoaded = req.siteId ? await this.store.loadSiteSnapshot(req.siteId) : undefined;
     if (existingLoaded) {
-      const { snapshot, head } = existingLoaded;
+      const { snapshot } = existingLoaded;
       const bumpedTopology: Topology = {
         ...validatedTopology,
         revision: snapshot.topology.revision + 1,
@@ -1838,6 +1847,7 @@ export class SafetyCommandService {
         }
       }
 
+      invalidateExposedEvidence(snapshot, nextSnapshot, Date.parse(ts));
       const requestHash = hashCanonical({
         op: 'updateTopology',
         siteId: snapshot.siteId,
@@ -1850,7 +1860,7 @@ export class SafetyCommandService {
         siteId: snapshot.siteId,
         commandId: req.commandId,
         requestHash,
-        expectedStamp: req.expectedStamp ?? head.stamp,
+        expectedStamp: req.expectedStamp,
         nextSnapshot,
         eventDraft: {
           siteId: snapshot.siteId,
@@ -1973,15 +1983,31 @@ export class SafetyCommandService {
   }
 
   async getAuditLedger(req: { siteId: Id }): Promise<AuditLedgerResponse> {
-    const head = await this.store.getSiteHead(req.siteId);
-    if (!head) {
+    const loaded = await this.store.loadSiteSnapshot(req.siteId);
+    if (!loaded) {
       throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
     }
+    const { snapshot, head } = loaded;
     const events = await this.store.getEvents(req.siteId);
     const verification = verifyAuditChain(events, head.eventHash);
+    const keys = new Set<string>();
+    for (const { body } of events) {
+      if (body.issueKey) keys.add(body.issueKey);
+      if (Array.isArray(body.details?.createdIssueKeys)) {
+        for (const key of body.details.createdIssueKeys) if (typeof key === 'string') keys.add(key);
+      }
+    }
+    // Use the immutable Jira ID for bound tickets, and check historical keys after unbinding.
+    const byKey = new Map(Object.values(snapshot.permits).map(p => [p.issueKey, p.jiraIssueId]));
+    const live = await this.jira.bulkFetchLiveIssues([...keys].map(key => byKey.get(key) ?? key));
+    const restricted = [...keys].filter(key => {
+      const id = byKey.get(key);
+      const issue = live[id ?? key];
+      return !issue?.accessible || (id ? issue.issueId !== id : issue.issueKey !== key);
+    });
     return {
       siteId: req.siteId,
-      events,
+      events: redactAuditEvents(events, restricted),
       verification,
     };
   }
@@ -2004,7 +2030,15 @@ export class SafetyCommandService {
       );
     }
 
+    if (draft.issueKey) {
+      const permit = Object.values(loaded.snapshot.permits).find(p => p.issueKey === draft.issueKey);
+      if (!permit) throw new SafetyCommandError('FORBIDDEN', 'Draft issue is unavailable.');
+      await this.requirePermitAccess(permit);
+    }
     if (req.action === 'APPLY' && draft.remediationType === 'SIMOPS_REPAIR') {
+      if (draft.payload.stagedRevision !== loaded.snapshot.revision || req.expectedStamp !== loaded.head.stamp) {
+        throw new SafetyCommandError('STALE_SNAPSHOT', 'The site has changed since this draft was staged.');
+      }
       const { site } = await this.optimizeSimops({
         siteId: req.siteId,
         commit: true,
@@ -2058,7 +2092,7 @@ export class SafetyCommandService {
   async resolveDefaultSiteId(preferredSiteId?: Id): Promise<Id | undefined> {
     if (preferredSiteId) {
       const head = await this.store.getSiteHead(preferredSiteId);
-      if (head) return preferredSiteId;
+      return head ? preferredSiteId : undefined;
     }
     const ids = await this.store.listSiteIds();
     return ids[0];
@@ -2077,7 +2111,7 @@ export class SafetyCommandService {
         permitState: 'UNKNOWN_UNVERIFIED',
         lockCount: 0,
         backfeedCount: 0,
-        blockingReason: `Issue ${issueKey} is not bound to any ZeroEnergy permit.`,
+        blockingReason: 'Issue is not bound to any ZeroEnergy permit.',
         witnessPath: '',
         auditHash: '',
         snapshotRevision: 0,
@@ -2087,12 +2121,15 @@ export class SafetyCommandService {
     // Verify caller Jira visibility via asUser() (fail-closed on 403/404; always rethrow auth challenges).
     const liveMap = await this.jira.bulkFetchLiveIssues([binding.jiraIssueId]);
     const live = liveMap[binding.jiraIssueId];
-    if (!live || !live.accessible) {
+    if (!live?.accessible || live.issueId !== binding.jiraIssueId) {
+      const restricted = await this.store.loadSiteSnapshot(binding.siteId);
+      const evaluation = restricted?.snapshot.permits[binding.permitId]
+        ? this.engine.evaluatePermit(restricted.snapshot, binding.permitId, { nowIso: this.nowIso() }) : undefined;
       return {
         gateDecision: 'BLOCK',
         permitState: 'UNKNOWN_UNVERIFIED',
-        lockCount: 0,
-        backfeedCount: 0,
+        lockCount: evaluation?.lockCount ?? 0,
+        backfeedCount: evaluation?.backfeedCount ?? 0,
         blockingReason: 'Jira issue is inaccessible or restricted for the calling user.',
         witnessPath: '',
         auditHash: '',
@@ -2183,16 +2220,17 @@ export class SafetyCommandService {
       const binding =
         (await this.store.getIssueBindingByKey(input.issueKey)) ??
         (await this.store.getIssueBinding(input.issueKey));
-      if (binding) {
-        siteId = binding.siteId;
-        targetPermitId = binding.permitId;
+      if (!binding || (siteId && binding.siteId !== siteId)) {
+        return { devices: [], summary: 'Unknown issue or site for this lockbox.', snapshotRevision: 0 };
       }
+      siteId = binding.siteId;
+      targetPermitId = binding.permitId;
     }
     siteId = await this.resolveDefaultSiteId(siteId);
     if (!siteId) {
       return {
         devices: [],
-        summary: 'No active ZeroEnergy site found.',
+        summary: input.siteId ? 'Requested site not found.' : 'No active ZeroEnergy site found.',
         snapshotRevision: 0,
       };
     }
@@ -2207,6 +2245,9 @@ export class SafetyCommandService {
     }
 
     const { snapshot, head } = loaded;
+    if (input.deviceId && !snapshot.topology.nodes.some(n => n.id === input.deviceId && n.device)) {
+      return { siteId, devices: [], summary: 'Device not found in topology.', snapshotRevision: head.revision };
+    }
     const allDeviceLocks = this.engine.computeAllDeviceLocks(snapshot);
 
     let selected: DeviceLockSummary[];
@@ -2290,9 +2331,14 @@ export class SafetyCommandService {
       return { staged: false, reason: `Site ${siteId} not found.` };
     }
 
+    if (input.issueKey) {
+      const permit = Object.values(loaded.snapshot.permits).find(p => p.issueKey === input.issueKey);
+      if (!permit) return { staged: false, reason: 'No matching permit for this site.' };
+      await this.requirePermitAccess(permit);
+    }
     const currentUser = await this.jira.getCurrentUser();
     const ts = this.nowIso();
-    const draftId = `draft-${this.now().getTime().toString(36)}-${hashCanonical({ input, ts }).slice(0, 8)}`;
+    const draftId = `draft-${this.now().getTime().toString(36)}-${hashCanonical({ input, ts, revision: loaded.head.revision }).slice(0, 8)}`;
     const draft: StagedRemediationDraft = {
       id: draftId,
       siteId,
@@ -2304,17 +2350,17 @@ export class SafetyCommandService {
       status: 'PENDING',
       payload: {
         snapshotRevision: loaded.head.revision,
+        // The staging event advances the authoritative revision in the same transaction.
+        stagedRevision: loaded.snapshot.revision + 1,
         advisoryOnly: true,
       },
     };
-
-    // Never mutates Jira issues or physical locks!
-    await this.store.saveStagedDraft(draft);
 
     const commandId = `stage-${draftId}`;
     await this.store.commitSiteCommand({
       siteId,
       commandId,
+      stagedDraft: draft,
       requestHash: hashCanonical({ op: 'stageRemediationDraft', draft }),
       expectedStamp: loaded.head.stamp,
       nextSnapshot: structuredClone(loaded.snapshot),

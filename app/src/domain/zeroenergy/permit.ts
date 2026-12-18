@@ -53,7 +53,7 @@ export function evaluatePermit(
   }).sort();
   const meterIds = new Set(p.scope.requiredMeterIds);
   for (const r of t.residuals) if (residualIds.has(r.id)) for (const id of r.meterIds) meterIds.add(id);
-  const missingMeterIds = [...meterIds].filter(id => !freshZero(snapshot, id, p.isolationEpoch, now)).sort();
+  const missingMeterIds = [...meterIds].filter(id => !freshZero(snapshot, id, p.isolationEpoch, now, -Infinity, p.id)).sort();
   const lockCount = getDistinctActiveLockCountForPermit(snapshot, permitId);
   const active = protectedPermit(p);
   const backfeed = p.holds.includes('BACKFEED_BLOCKED') || (active && witnesses.length > 0);

@@ -1634,6 +1634,8 @@ test('JiraAdapter: detects auth challenges, parses 429 Retry-After, discovers co
 
   // deleteOrUnbindIssues safety: delete ONLY unmodified example issues; unbind user-owned or modified!
   const mockJira = makeMockJira();
+  mockJira.state.issues.get('10001')!.summary = '[ZeroEnergy Example] Bus-A Maintenance';
+  mockJira.state.issues.get('10002')!.summary = '[ZeroEnergy Example] P-201 Seal Swap';
   // Issue 10001: unmodified example -> DELETE
   // Issue 10002: example BUT user added a subtask -> UNBIND ONLY (NEVER DELETE)
   mockJira.state.issues.get('10002')!.subtasks = [{ id: 'sub-1' }];
@@ -1819,11 +1821,12 @@ test('SafetyCommandService: physical lock preservation on Jira failure, bleed/me
   const mockJira = makeMockJira();
   const engine = makeMockEngine();
 
+  let nowMs = FIXED_NOW.getTime();
   const service = new SafetyCommandService({
     store,
     jira: mockJira.adapter,
     engine,
-    now: () => FIXED_NOW,
+    now: () => new Date(nowMs++),
   });
 
   // Seed site via SafetyCommandService
@@ -2376,7 +2379,7 @@ test('SafetyCommandService: multi-ticket personal lock deduplication, bind/unbin
   const afterAffix = await service.affixPersonalLock({
     siteId: 'site-ops',
     permitId: boundPermit.id,
-    deviceIds: ['TB-1', 'QA'],
+    deviceIds: ['TB-1'], // Partial isolation leaves this permit in DRAFT.
     expectedStamp: afterBind.snapshot.stamp,
     commandId: 'cmd-affix-77',
   });

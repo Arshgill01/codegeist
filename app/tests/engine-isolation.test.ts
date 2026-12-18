@@ -13,7 +13,8 @@ const hall = () => buildHall4Fixture(options);
 const residuals = (s: SiteSnapshot) => evaluateReachability(s, 'PROOF', { nowIso }).unresolvedResidualIds;
 function meter(s: SiteSnapshot, id: string) {
   const m = s.topology.meters.find(m => m.id === id)!;
-  s.meters[id] = [{ ...s.meters.MA[0], id: 'test-' + id, meterId: id, unit: m.unit, procedureId: m.procedureId }];
+  const reading = { ...s.meters.MA[0], permitId: 'DC-102', id: 'test-' + id, meterId: id, unit: m.unit, procedureId: m.procedureId };
+  s.meters[id] = [reading];
   return s.meters[id][0];
 }
 
@@ -256,4 +257,37 @@ test('24. Exhaustive subset oracle on 128 generated networks with tie paths and 
     if (mask & 64) link('D1', 'BA', 'e');
     compare(s, 'BA');
   }
+});
+
+test('One worker can leave active work only while another worker covers each released isolator on that permit', () => {
+  const s = hall();
+  const permitId = 'DC-101';
+  assert.equal(validatePersonalLockRelease(s, permitId, 'alice').allowed, false);
+  for (const device of ['QA', 'TB-1']) {
+    const claim = s.claims['C-DC-102-' + device];
+    const id = 'extra-' + device;
+    s.claims[id] = { ...claim, id, permitId };
+    const release = validatePersonalLockRelease(s, permitId, 'alice');
+    assert.equal(release.allowed, device === 'TB-1');
+    assert.equal(validatePersonalLockRelease(s, permitId, 'alice', ['QA']).allowed, true);
+  }
+});
+
+test('Two permits sharing an instrument and epoch must each provide their own proof', () => {
+  const s = hall();
+  const other = structuredClone(s.permits['DC-101']);
+  other.id = 'OTHER';
+  other.jiraIssueId = other.issueKey = 'OPS-888';
+  s.permits[other.id] = other;
+  for (const claim of Object.values(s.claims).filter(c => c.permitId === 'DC-101')) {
+    const id = 'other-' + claim.id;
+    s.claims[id] = { ...claim, id, permitId: other.id };
+  }
+  assert.equal(evaluatePermit(s, 'DC-101', options).zeroEnergyVerified, true);
+  assert.deepEqual(evaluatePermit(s, other.id, options).missingMeterIds, ['MA']);
+  const evidence = { ...s.meters.MA[0], id: 'other-meter', permitId: other.id };
+  s.meters.MA.push(evidence);
+  assert.equal(evaluatePermit(s, other.id, options).zeroEnergyVerified, true);
+  evidence.reading = '120.0';
+  assert.equal(evaluatePermit(s, 'DC-101', options).zeroEnergyVerified, false);
 });

@@ -1,6 +1,6 @@
 import { isValidId } from '../domain/zeroenergy/canonical';
 import { defaultSafetyStore, type SafetyStore } from '../storage/safetyStore';
-import { isAuthChallengeError } from './resolver';
+import { isForgeAuthChallenge } from '../jira/jiraAdapter';
 
 export const MAX_JQL_SHARED_LOCK_IDS = 900;
 export const EMPTY_JQL_FALLBACK = 'zeSiteId = "__EMPTY__"';
@@ -49,7 +49,7 @@ export function createJqlUnverifiedIsolationHandler() {
   };
 }
 
-export function createJqlSharingLockHandler(store: SafetyStore = defaultSafetyStore) {
+export function createJqlSharingLockHandler(store: Pick<SafetyStore, 'getJqlIndex'> = defaultSafetyStore) {
   return async function jqlSharingLock(args?: JqlFunctionArgs): Promise<JqlFunctionResult> {
     const rawArgs = args?.clause?.arguments;
     if (!Array.isArray(rawArgs) || rawArgs.length !== 1 || !isValidId(rawArgs[0])) {
@@ -95,7 +95,7 @@ export function createJqlSharingLockHandler(store: SafetyStore = defaultSafetySt
           : `id in (${uniqueValidIds.join(', ')})`,
       };
     } catch (err) {
-      if (isAuthChallengeError(err)) {
+      if (isForgeAuthChallenge(err)) {
         throw err;
       }
       return { error: 'Unable to query ZeroEnergy Group Lockbox index right now.' };

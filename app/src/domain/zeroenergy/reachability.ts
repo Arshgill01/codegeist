@@ -10,16 +10,23 @@ export interface ReachabilityOptions {
   maxWitnesses?: number;
 }
 
-export function freshZero(snapshot: SiteSnapshot, meterId: Id, epoch: number, now: number, since = -Infinity) {
+export function freshZero(snapshot: SiteSnapshot, meterId: Id, epoch: number, now: number, since = -Infinity, permitId?: Id) {
   const meter = snapshot.topology.meters.find(m => m.id === meterId);
   const readings = snapshot.meters[meterId] ?? [];
   if (!meter || !readings.length) return false;
-  const time = Math.max(...readings.map(e => Date.parse(e.measuredAt)));
+  const scoped = readings.filter(e => e.isolationEpoch === epoch &&
+    (!permitId || ('permitId' in e && e.permitId === permitId)));
+  if (!scoped.length) return false;
+  const time = Math.max(...scoped.map(e => Date.parse(e.measuredAt)));
   if (!(time <= now && now - time <= meter.maximumAgeSeconds * 1000 && time >= since)) return false;
-  // A later live reading (or a contradictory simultaneous reading) supersedes a zero.
-  return readings.filter(e => Date.parse(e.measuredAt) === time).every(e =>
+  // A live reading from any permit supersedes a zero, including at the same instant.
+  // Bound allocation by the recorded input even on imported high-precision meters.
+  if (!scoped.some(e => e.reading.length === (meter.precision ? meter.precision + 2 : 1))) return false;
+  const expectedZero = meter.precision === 0 ? '0' : '0.' + '0'.repeat(meter.precision);
+  if (readings.some(e => Date.parse(e.measuredAt) >= time && e.reading !== expectedZero)) return false;
+  return scoped.filter(e => Date.parse(e.measuredAt) === time).every(e =>
     e.meterId === meterId && e.unit === meter.unit && e.procedureId === meter.procedureId &&
-    e.reading === '0.0' && e.isolationEpoch === epoch && e.topologyHash === snapshot.topologyHash &&
+    e.reading === expectedZero && e.topologyHash === snapshot.topologyHash &&
     now < Date.parse(e.validUntil));
 }
 
@@ -45,6 +52,7 @@ export function energySources(snapshot: SiteSnapshot, g: PortGraph, now: number,
     const since = Math.max(state?.lastBledAt ? Date.parse(state.lastBledAt) : -Infinity,
       ...r.bleedDeviceIds.map(id => Date.parse(snapshot.observations[id]?.observedAt)));
     const ready = snapshot.topology.verified && state?.residualId === r.id &&
+      (state.dischargeEpoch === 1 || !!state.lastBledAt) &&
       r.bleedDeviceIds.length > 0 && r.bleedDeviceIds.every(id => {
         const o = snapshot.observations[id];
         return o?.fault === 'NONE' && (o.position === 'OPEN' || o.position === 'LOCKED_OPEN') &&
@@ -58,6 +66,63 @@ export function energySources(snapshot: SiteSnapshot, g: PortGraph, now: number,
     if (!ready || primary.has(key)) residuals.set(key, r.id);
   }
   return { primary, residuals, sources: [...new Set([...g.primary, ...residuals.keys()])].sort() };
+}
+
+// Apply once to the pending snapshot so clearing a fault cannot resurrect old proof.
+export function invalidateExposedEvidence(before: SiteSnapshot, next: SiteSnapshot, now: number, liveMeterId?: Id) {
+  function exposure(site: SiteSnapshot) {
+    const proof = expandGraph(site, 'PROOF');
+    const observed = expandGraph(site, 'OBSERVED');
+    const energy = energySources(site, proof, now, observed);
+    return { primary: energy.primary, actual: flood(observed, observed.primary),
+      stored: flood(proof, [...energy.residuals.keys()]) };
+  }
+  const prior = exposure(before);
+  const current = exposure(next);
+  const newlyLive = (key: string) => (current.primary.has(key) && !prior.primary.has(key)) ||
+    (current.actual.has(key) && !prior.actual.has(key));
+  const recharged = new Set<Id>();
+  for (const r of next.topology.residuals) {
+    const lostBleed = r.bleedDeviceIds.some(id => {
+      const prev = before.observations[id], obs = next.observations[id];
+      return prev?.fault === 'NONE' && ['OPEN', 'LOCKED_OPEN'].includes(prev.position) &&
+        (obs?.fault !== 'NONE' || !['OPEN', 'LOCKED_OPEN'].includes(obs.position));
+    });
+    if (newlyLive(portKey(r.reservoir)) || lostBleed || (liveMeterId && r.meterIds.includes(liveMeterId))) {
+      recharged.add(r.id);
+    }
+  }
+  const affected = new Set<Id>();
+  const permits = Object.values(next.permits).filter(p =>
+    p.phase === 'ISOLATION_LOCKED' || p.phase === 'ZERO_ENERGY_VERIFIED' || p.phase === 'WORK_ACTIVE');
+  for (const p of permits) {
+    if (p.scope.protectedPorts.map(portKey).some(k => newlyLive(k) ||
+        (current.stored.has(k) && !prior.stored.has(k))) ||
+        (liveMeterId && p.scope.requiredMeterIds.includes(liveMeterId))) affected.add(p.id);
+  }
+  // A shared reservoir must be discharged again for every scope it protects.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const p of permits) {
+      if (!affected.has(p.id) && !p.scope.residualIds.some(id => recharged.has(id))) continue;
+      affected.add(p.id);
+      for (const id of p.scope.residualIds) {
+        if (!recharged.has(id)) { recharged.add(id); changed = true; }
+      }
+    }
+  }
+  for (const id of affected) {
+    const permit = next.permits[id];
+    permit.isolationEpoch++;
+    permit.revision++;
+    if (!permit.holds.includes('BACKFEED_BLOCKED')) permit.holds.push('BACKFEED_BLOCKED');
+  }
+  for (const id of recharged) {
+    const owner = permits.find(p => p.scope.residualIds.includes(id));
+    next.residuals[id] = { residualId: id, energizedLatch: true,
+      dischargeEpoch: owner?.isolationEpoch ?? (before.residuals[id]?.dischargeEpoch ?? 0) + 1 };
+  }
 }
 
 // First minimize physical length with 0-1 layers, then BFS on tight arcs only.

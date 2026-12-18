@@ -1,9 +1,12 @@
 import type {
+  AuditEventRecord,
   BlockingPermit,
+  SimopsPlan,
+  SiteSnapshot,
   DeviceLockSummary,
   SimulationResult,
 } from '../domain/zeroenergy/types';
-import type { JiraIssueLiveStatus } from '../handlers/resolverContract';
+import type { JiraIssueLiveStatus, SiteViewPayload } from '../handlers/resolverContract';
 
 export const REDACTED_ISSUE_LABEL = '[Restricted Permit]';
 export const REDACTED_WORKER_LABEL = 'Authorized Worker (Restricted)';
@@ -13,22 +16,29 @@ function isLiveIssueAccessible(
   jiraIssueId?: string,
   issueKey?: string,
 ): boolean {
-  if (jiraIssueId && liveIssues[jiraIssueId]) {
-    return liveIssues[jiraIssueId].accessible === true;
+  if (jiraIssueId) {
+    const live = liveIssues[jiraIssueId];
+    return live?.accessible === true && live.issueId === jiraIssueId;
   }
-  if (issueKey && liveIssues[issueKey]) {
-    return liveIssues[issueKey].accessible === true;
+  return Object.values(liveIssues).some(status => status.accessible === true && status.issueKey === issueKey);
+}
+
+// Some legacy permit, lock and claim IDs embed Jira keys. Preserve distinct references
+// across maps and arrays even when several restricted tickets share one device.
+function maskReferences<T>(value: T, keys: string[]): T {
+  if (!keys.length) return value;
+  const aliases = [...new Set(keys)].sort((a, b) => b.length - a.length || a.localeCompare(b));
+  function mask(text: string) {
+    for (const [i, key] of aliases.entries()) text = text.split(key).join('restricted-' + (i + 1));
+    return text;
   }
-  for (const status of Object.values(liveIssues)) {
-    if (
-      (jiraIssueId && status.issueId === jiraIssueId) ||
-      (issueKey && status.issueKey === issueKey)
-    ) {
-      return status.accessible === true;
-    }
+  function visit(item: unknown): unknown {
+    if (typeof item === 'string') return mask(item);
+    if (Array.isArray(item)) return item.map(visit);
+    if (!item || typeof item !== 'object') return item;
+    return Object.fromEntries(Object.entries(item).map(([key, val]) => [mask(key), visit(val)]));
   }
-  // Fail-closed: unknown or missing visibility entry is treated as inaccessible.
-  return false;
+  return visit(value) as T;
 }
 
 function sanitizeText(
@@ -91,7 +101,9 @@ export function redactSimulationForUser(
   simulation: SimulationResult,
   liveIssues: Record<string, JiraIssueLiveStatus>,
 ): SimulationResult {
-  return {
+  const restricted = [...simulation.newlyExposedPermits, ...simulation.allBlockingPermits]
+    .filter(p => !isLiveIssueAccessible(liveIssues, p.jiraIssueId, p.issueKey));
+  return maskReferences({
     ...simulation,
     newlyExposedPermits: simulation.newlyExposedPermits.map((bp) =>
       redactBlockingPermit(bp, liveIssues),
@@ -99,7 +111,7 @@ export function redactSimulationForUser(
     allBlockingPermits: simulation.allBlockingPermits.map((bp) =>
       redactBlockingPermit(bp, liveIssues),
     ),
-  };
+  }, restricted.map(p => p.issueKey));
 }
 
 /**
@@ -123,7 +135,7 @@ export function redactDeviceLockSummaryForUser(
   });
 
   const activePersonalLocks = summary.activePersonalLocks.map((lock) => {
-    const anyAccessible = lock.issueKeys.some((key) =>
+    const allAccessible = lock.issueKeys.length > 0 && lock.issueKeys.every((key) =>
       isLiveIssueAccessible(liveIssues, undefined, key),
     );
     const mappedKeys = lock.issueKeys.map((key) => {
@@ -134,7 +146,7 @@ export function redactDeviceLockSummaryForUser(
       return REDACTED_ISSUE_LABEL;
     });
 
-    if (!anyAccessible) {
+    if (!allAccessible) {
       restrictedNames.push(lock.holderDisplayName);
       return {
         ...lock,
@@ -156,11 +168,91 @@ export function redactDeviceLockSummaryForUser(
     sanitizeText(reason, restrictedKeys, restrictedNames),
   );
 
-  return {
+  return maskReferences({
     ...summary,
     activePermitIds: [...summary.activePermitIds],
     activeIssueKeys,
     activePersonalLocks,
     releaseBlockReasons,
-  };
+  }, restrictedKeys);
+}
+
+export function redactSimopsPlan(
+  plan: SimopsPlan, snapshot: SiteSnapshot, live: Record<string, JiraIssueLiveStatus>,
+): SimopsPlan {
+  const restricted = Object.values(snapshot.permits)
+    .filter(p => !isLiveIssueAccessible(live, p.jiraIssueId)).map(p => p.issueKey);
+  const key = (value: string) => restricted.includes(value) ? REDACTED_ISSUE_LABEL : value;
+  const allocation = (a: SimopsPlan['before'][number]) => ({ ...a, issueKey: key(a.issueKey) });
+  const conflict = (c: SimopsPlan['initialConflicts'][number]) => ({
+    ...c, issueKeyA: key(c.issueKeyA), issueKeyB: key(c.issueKeyB),
+    reason: sanitizeText(c.reason, restricted, []),
+  });
+  return maskReferences({
+    ...plan, before: plan.before.map(allocation), after: plan.after.map(allocation),
+    initialConflicts: plan.initialConflicts.map(conflict), repairedConflicts: plan.repairedConflicts.map(conflict),
+  }, restricted);
+}
+
+export function redactSiteViewForUser(view: SiteViewPayload): SiteViewPayload {
+  const { snapshot, liveJiraIssues: live } = view;
+  const restricted = Object.values(snapshot.permits).filter(p => !isLiveIssueAccessible(live, p.jiraIssueId));
+  const keys = restricted.map(p => p.issueKey);
+  const ids = new Set(restricted.map(p => p.id));
+  const meters = new Set(restricted.flatMap(p => p.scope.requiredMeterIds));
+  const result = structuredClone(view);
+  result.liveJiraIssues = Object.fromEntries(Object.entries(live).filter(([id]) => isLiveIssueAccessible(live, id)));
+  result.simopsPlan = redactSimopsPlan(view.simopsPlan, snapshot, live);
+  for (const p of restricted) {
+    const permit = result.snapshot.permits[p.id];
+    permit.issueKey = permit.summary = REDACTED_ISSUE_LABEL;
+    permit.authorizedWorkerIds = [];
+    permit.coordinatorId = 'restricted';
+    result.permitEvaluations[p.id].issueKey = REDACTED_ISSUE_LABEL;
+  }
+  for (const claim of Object.values(result.snapshot.claims)) {
+    if (!ids.has(claim.permitId)) continue;
+    claim.workerAccountId = 'restricted';
+    const lock = result.snapshot.personalLocks[claim.personalLockId];
+    if (lock) {
+      lock.holderAccountId = 'restricted';
+      lock.holderDisplayName = REDACTED_WORKER_LABEL;
+    }
+  }
+  for (const [id, entries] of Object.entries(result.snapshot.meters)) {
+    for (const e of entries) {
+      if ('permitId' in e ? ids.has(String(e.permitId)) : meters.has(id)) {
+        e.verifiedBy = 'restricted';
+        e.verifiedByName = REDACTED_WORKER_LABEL;
+      }
+    }
+  }
+  for (const [id, summary] of Object.entries(view.deviceLocks)) {
+    result.deviceLocks[id] = redactDeviceLockSummaryForUser(summary, result.liveJiraIssues);
+  }
+  for (const draft of result.stagedDrafts) {
+    if (draft.issueKey && !isLiveIssueAccessible(result.liveJiraIssues, undefined, draft.issueKey)) {
+      draft.issueKey = draft.rationale = REDACTED_ISSUE_LABEL;
+      draft.stagedBy = 'restricted';
+      draft.payload = {};
+    }
+  }
+  return maskReferences(result, keys);
+}
+
+export function redactAuditEvents(events: AuditEventRecord[], restrictedKeys: string[]): AuditEventRecord[] {
+  const result = structuredClone(events);
+  for (const { body } of result) {
+    if (body.issueKey && restrictedKeys.includes(body.issueKey)) {
+      body.issueKey = body.summary = REDACTED_ISSUE_LABEL;
+      body.actor = 'restricted';
+      body.actorDisplayName = REDACTED_WORKER_LABEL;
+      body.commandId = 'restricted-' + body.sequence;
+      delete body.details;
+    } else if (Array.isArray(body.details?.createdIssueKeys)) {
+      body.details.createdIssueKeys = body.details.createdIssueKeys.map(key =>
+        restrictedKeys.includes(key) ? REDACTED_ISSUE_LABEL : key);
+    }
+  }
+  return maskReferences(result, restrictedKeys);
 }

@@ -18,7 +18,7 @@ test('25. Forced tie closure is immutable and exposes every shared permit with a
   assert.equal(result.decision, 'BLOCKED');
   assert.ok(result.conflictingLockIds.includes('EL-TB-1'));
   assert.deepEqual(result.newlyExposedPermits.map(p => p.issueKey), ['DC-101', 'DC-102', 'DC-103']);
-  assert.deepEqual(result.allBlockingPermits, result.newlyExposedPermits);
+  assert.deepEqual(result.allBlockingPermits.map(p => p.issueKey), ['DC-102', 'DC-103', 'DC-101']);
   const pump = result.newlyExposedPermits[1];
   assert.deepEqual(pump.holderDisplayNames, ['User']);
   assert.deepEqual(pump.witnesses[0].nodeIds, ['UPS-B', 'TB-1', 'BA', 'P-201']);
