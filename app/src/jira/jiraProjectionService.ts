@@ -163,8 +163,8 @@ export async function projectAllPermitsToJira(
   auditHash: string,
   nowIso: string = new Date().toISOString(),
   deps?: ProjectionDependencies,
+  permitIds: Id[] = Object.keys(snapshot.permits).sort(),
 ): Promise<ProjectionResult[]> {
-  const permitIds = Object.keys(snapshot.permits).sort();
   const results: ProjectionResult[] = [];
   for (let i = 0; i < permitIds.length; i += PROJECTION_WAVE_SIZE) {
     const wave = permitIds.slice(i, i + PROJECTION_WAVE_SIZE);

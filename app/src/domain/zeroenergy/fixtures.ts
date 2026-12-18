@@ -120,14 +120,14 @@ function fixture(options: FixtureBuildOptions, preset: keyof typeof PRESET_PERMI
     }));
     site.permits[id] = {
       id, jiraIssueId: issue?.jiraIssueId ?? id, issueKey: issue?.issueKey ?? defaultIssueKey, summary,
-      isExample: true, phase, holds: [], scope: { targetNodeId, protectedPorts, mandatoryDeviceIds: [],
+      isExample: true, phase, holds: [], scope: { targetNodeId, protectedPorts, mandatoryDeviceIds: [...devices],
         requiredMeterIds, residualIds, zoneIds: [zoneId], hazards, procedureId: 'WORK-' + id },
       schedule: { durationMinutes: duration, releaseMinute: 480, deadlineMinute: 720, proposedStart: start,
         ...(phase === 'DRAFT' ? {} : { fixedStart: start }), prerequisites },
       coordinatorId, authorizedWorkerIds: [worker.accountId], isolationRequirements,
       topologyHash: site.topologyHash, isolationEpoch: 1, revision: 1,
     };
-    if (!devices.length) return;
+    if (phase === 'DRAFT' || !devices.length) return;
     const personalLockId = 'PL-' + id;
     box.personalLockIds.push(personalLockId);
     site.personalLocks[personalLockId] = { id: personalLockId, serial: 'SN-' + id, holderAccountId: worker.accountId,
@@ -145,9 +145,10 @@ function fixture(options: FixtureBuildOptions, preset: keyof typeof PRESET_PERMI
     if (phase === 'WORK_ACTIVE') {
       for (const meterId of requiredMeterIds) {
         const m = topology.meters.find(m => m.id === meterId)!;
-        site.meters[meterId].push({ id: 'EV-' + meterId, meterId, reading: '0.0', unit: m.unit, measuredAt: now,
+        const evidence = { id: 'EV-' + meterId, permitId: id, meterId, reading: '0.0', unit: m.unit, measuredAt: now,
           verifiedBy: worker.accountId, verifiedByName: worker.displayName, instrumentId: 'TESTER-1', procedureId: m.procedureId,
-          isolationEpoch: 1, topologyHash: site.topologyHash, validUntil: new Date(Date.parse(now) + m.maximumAgeSeconds * 1000).toISOString() });
+          isolationEpoch: 1, topologyHash: site.topologyHash, validUntil: new Date(Date.parse(now) + m.maximumAgeSeconds * 1000).toISOString() };
+        site.meters[meterId].push(evidence);
       }
     }
   }
@@ -251,7 +252,7 @@ export function buildProcess200Fixture(options: FixtureBuildOptions): SiteSnapsh
   edge('AH.p', 'MH.m', H);
   site.topologyHash = computeTopologyHash(site.topology);
   permit(0, 'ISOLATION_LOCKED', 540, 120, ['PRESSURIZED_OPENING'], ['D1', 'VS', 'VSR', 'V0', 'VO']);
-  permit(1, 'DRAFT', 480, 60, ['LIVE_ELECTRICAL'], []);
-  permit(2, 'DRAFT', 570, 60, ['HOT_WORK'], [], options.currentUser, ['PU-202']);
+  permit(1, 'DRAFT', 480, 60, ['LIVE_ELECTRICAL'], ['Q1']);
+  permit(2, 'DRAFT', 570, 60, ['HOT_WORK'], ['V0', 'VO'], options.currentUser, ['PU-202']);
   return site;
 }

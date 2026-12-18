@@ -1,5 +1,8 @@
 import api, { NeedsAuthenticationError, route } from '@forge/api';
 import type { Route } from '@forge/api';
+import { createJqlSharingLockHandler, jqlBackfeedHazardHandler, jqlUnverifiedIsolationHandler } from '../handlers/jqlFunctions';
+import type { JqlFunctionClause } from '../handlers/jqlFunctions';
+import type { JqlPrecomputedIndex } from '../storage/safetyStore';
 import type { PresetPermitBlueprint } from '../domain/zeroenergy/fixtures';
 import type { JiraPermitEntityProperty } from '../domain/zeroenergy/types';
 import type {
@@ -13,6 +16,7 @@ export const PERMIT_PROPERTY_KEY = 'com.zeroenergy.permit';
 const NEEDS_AUTHENTICATION_ERR_CODE = 'NEEDS_AUTHENTICATION_ERR';
 const DISCOVERY_WAVE_SIZE = 4;
 const CLEANUP_WAVE_SIZE = 4;
+const EXAMPLE_PREFIX = '[ZeroEnergy Example]';
 const BULKFETCH_BATCH_SIZE = 100;
 
 const REQUIRED_PROJECT_PERMISSIONS = [
@@ -107,7 +111,7 @@ export function isForgeAuthChallenge(err: unknown): boolean {
       serviceKey?: unknown;
       cause?: unknown;
     };
-    if (obj.name === 'NeedsAuthenticationError') return true;
+    if (obj.name === 'NeedsAuthenticationError' || obj.name === NEEDS_AUTHENTICATION_ERR_CODE) return true;
     if (obj.code === NEEDS_AUTHENTICATION_ERR_CODE || obj.errorCode === NEEDS_AUTHENTICATION_ERR_CODE) return true;
     if (typeof obj.message === 'string') {
       if (
@@ -208,6 +212,7 @@ interface RawBulkIssue {
     duedate?: string | null;
     subtasks?: unknown[];
     issuelinks?: unknown[];
+    comment?: { total?: number };
     project?: { key?: string };
   };
 }
@@ -622,21 +627,57 @@ export class JiraAdapter {
     return results;
   }
 
+  // Only app-owned precomputations use app auth. All issue reads and writes use the user driver.
+  async refreshJqlPrecomputations(index: JqlPrecomputedIndex): Promise<void> {
+    try {
+      const app = api.asApp();
+      const sharingLock = createJqlSharingLockHandler({ getJqlIndex: async () => index });
+      let startAt = 0;
+      while (true) {
+        const page = await app.requestJira(route`/rest/api/3/jql/function/computation?startAt=${startAt}`,
+          { method: 'GET', headers: { Accept: 'application/json' } });
+        if (!page.ok) return;
+        const data = await page.json() as {
+          values: (JqlFunctionClause & { id: string; value?: string })[];
+          isLast: boolean;
+        };
+        const values: { id: string; value: string }[] = [];
+        for (const clause of data.values) {
+          const handler = clause.functionName === 'zeroEnergySharingLock' ? sharingLock :
+            clause.functionName === 'zeroEnergyBackfeedHazard' ? jqlBackfeedHazardHandler :
+            clause.functionName === 'zeroEnergyUnverifiedIsolation' ? jqlUnverifiedIsolationHandler : undefined;
+          if (!handler) continue;
+          const result = await handler({ clause });
+          if ('jql' in result && result.jql !== clause.value) values.push({ id: clause.id, value: result.jql });
+        }
+        if (values.length) {
+          const updated = await app.requestJira(route`/rest/api/3/jql/function/computation`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ values }),
+          });
+          if (!updated.ok) return;
+        }
+        if (data.isLast !== false || !data.values.length) return;
+        startAt += data.values.length;
+      }
+    } catch {
+      // An unavailable precomputation endpoint cannot roll back the safety command.
+    }
+  }
+
   async createPresetIssues(
     projectKey: string,
     issueTypeId: string,
     blueprints: PresetPermitBlueprint[],
     propertiesByPermitId: Record<string, JiraPermitEntityProperty>,
   ): Promise<Array<{ permitId: string; jiraIssueId: string; issueKey: string }>> {
-    // Parallel Promise.all embedding com.zeroenergy.permit inline (<6s target for 4 issues).
-    return Promise.all(
+    const results = await Promise.allSettled(
       blueprints.map(async (bp) => {
         const prop = propertiesByPermitId[bp.permitId];
         const body: Record<string, unknown> = {
           fields: {
             project: { key: projectKey },
             issuetype: { id: issueTypeId },
-            summary: bp.summary,
+            summary: bp.summary.startsWith(EXAMPLE_PREFIX) ? bp.summary : `${EXAMPLE_PREFIX} ${bp.summary}`,
             description: toAdfDocument(bp.description),
           },
         };
@@ -656,6 +697,14 @@ export class JiraAdapter {
         };
       }),
     );
+    const created = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []);
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) {
+      await Promise.allSettled(created.map(issue =>
+        this.request(route`/rest/api/3/issue/${issue.jiraIssueId}`, { method: 'DELETE' })));
+      throw failure.reason;
+    }
+    return created;
   }
 
   async deleteOrUnbindIssues(
@@ -678,7 +727,7 @@ export class JiraAdapter {
         method: 'POST',
         body: {
           issueIdsOrKeys: batch,
-          fields: ['summary', 'subtasks', 'issuelinks'],
+          fields: ['summary', 'subtasks', 'issuelinks', 'comment'],
         },
       });
       if (res.ok) {
@@ -702,7 +751,8 @@ export class JiraAdapter {
 
       const subtaskCount = Array.isArray(live.fields?.subtasks) ? live.fields.subtasks.length : 0;
       const linkCount = Array.isArray(live.fields?.issuelinks) ? live.fields.issuelinks.length : 0;
-      const safeToDelete = issue.isExample === true && subtaskCount === 0 && linkCount === 0;
+      const safeToDelete = issue.isExample === true && live.fields?.summary?.startsWith(EXAMPLE_PREFIX) &&
+        subtaskCount === 0 && linkCount === 0 && (live.fields.comment?.total ?? 0) === 0;
 
       if (safeToDelete) {
         const delRes = await this.request(route`/rest/api/3/issue/${issue.jiraIssueId}`, {

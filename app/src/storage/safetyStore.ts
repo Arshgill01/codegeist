@@ -68,6 +68,8 @@ export interface CommitCommandInput {
   nextSnapshot: SiteSnapshot;
   eventDraft: Omit<AuditEventBody, 'sequence' | 'previousHash' | 'beforeManifestHash' | 'afterManifestHash'>;
   outboxPayload?: Record<string, unknown>;
+  bindPermitId?: Id;
+  stagedDraft?: StagedRemediationDraft;
 }
 
 export interface CommitCommandResult {
@@ -756,6 +758,9 @@ export class SafetyStore {
     for (let i = 0; i < items.length; i += BATCH_WAVE_SIZE) {
       const wave = items.slice(i, i + BATCH_WAVE_SIZE);
       const res = await this.driver.batchGet<T>(wave);
+      if (res.failedKeys.length) {
+        throw new SafetyStoreError('CORRUPT_STORE', 'KVS batch read returned failed keys.');
+      }
       for (const hit of res.successfulKeys) {
         out.set(hit.key, hit.value);
       }
@@ -1078,6 +1083,25 @@ export class SafetyStore {
       });
     }
 
+    if (input.stagedDraft) {
+      const draft = input.stagedDraft;
+      const prior = await this.listStagedDrafts(siteId);
+      tx.set(draftsKey(siteId), [draft, ...prior.filter(d => d.id !== draft.id)].slice(0, MAX_STAGED_DRAFTS));
+    }
+
+    // The global issue map must be reserved before two independent site CAS operations can race.
+    const binding = input.bindPermitId && normalizedSnapshot.permits[input.bindPermitId];
+    if (binding) {
+      const entry: IssueBindingIndexEntry = { siteId, permitId: binding.id, issueKey: binding.issueKey,
+        jiraIssueId: binding.jiraIssueId, updatedAt: eventBody.timestamp };
+      try {
+        await this.driver.set(issueMapKey(binding.jiraIssueId), entry, { keyPolicy: 'FAIL_IF_EXISTS' });
+      } catch (error) {
+        if (!isKeyAlreadyExistsError(error)) throw error;
+        throw new SafetyStoreError('STALE_SNAPSHOT', 'Jira issue was already claimed by another binding.');
+      }
+    }
+
     try {
       await tx.execute();
     } catch (err) {
@@ -1096,6 +1120,7 @@ export class SafetyStore {
           event: racedReceipt.result.event,
         };
       }
+      if (binding) await this.driver.delete(issueMapKey(binding.jiraIssueId));
       if (isTransactionConditionError(err)) {
         throw new SafetyStoreError(
           'STALE_SNAPSHOT',
@@ -1244,9 +1269,10 @@ export class SafetyStore {
     const ordered: AuditEventRecord[] = [];
     for (let seq = 1; seq <= head.revision; seq += 1) {
       const rec = fetched.get(`${siteId}:${seq}`);
-      if (rec !== undefined) {
-        ordered.push(rec);
+      if (!rec) {
+        throw new SafetyStoreError('CORRUPT_STORE', `Missing audit event ${seq} of ${head.revision}.`);
       }
+      ordered.push(rec);
     }
     return ordered;
   }

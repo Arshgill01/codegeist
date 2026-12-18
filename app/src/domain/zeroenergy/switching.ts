@@ -31,6 +31,12 @@ function addedSources(g: PortGraph, sources: string[], before: ReturnType<typeof
   return added;
 }
 
+function exposedWork(site: SiteSnapshot) {
+  const claimed = new Set(activeClaims(site).map(c => c.permitId));
+  return Object.values(site.permits).filter(p => protectedPermit(p) &&
+    (p.phase !== 'CLEARANCE_REQUESTED' || claimed.has(p.id)));
+}
+
 function alternative(
   initial: SiteSnapshot, goal: ServiceGoal, nowIso: string, max: number,
 ): SafeRestorationSequence {
@@ -38,7 +44,7 @@ function alternative(
     status: incomplete ? 'SEARCH_INCOMPLETE' : 'INFEASIBLE', actions: [], energizedPathNodeIds: [], energizedEdgeIds: [],
     summary: incomplete ? 'Safe sequence search incomplete' : 'No verified safe sequence',
   });
-  const permitted = Object.values(initial.permits).filter(protectedPermit);
+  const permitted = exposedWork(initial);
   // Switching does not change work windows. Check the active schedule once, excluding proposed work.
   const schedule = evaluateAndRepairSimops(initial, { maxBranches: 0 });
   const active = new Set(permitted.map(p => p.id));
@@ -101,7 +107,7 @@ export function simulateSwitchAction(
   const conflicts = new Set<Id>(), recharged = new Set<Id>();
   const blockers = new Map<Id, BlockingPermit>(), exposed = new Map<Id, BlockingPermit>();
   const claims = activeClaims(site);
-  const permits = Object.values(site.permits).filter(protectedPermit).sort((a, b) => a.id < b.id ? -1 : 1);
+  const permits = exposedWork(site).sort((a, b) => a.id < b.id ? -1 : 1);
   for (const { deviceId, desiredPosition } of actions) {
     const n = site.topology.nodes.find(n => n.id === deviceId);
     const o = site.observations[deviceId];
@@ -145,6 +151,7 @@ export function simulateSwitchAction(
         witnesses.push(...paths(site, current.proof, [...current.proofEnergy.residuals.keys()], targets,
           'SHORTEST', Infinity, current.proofEnergy.residuals).witnesses);
       }
+      witnesses.sort((a, b) => b.physicalHops - a.physicalHops);
       if (changing && requiredDevices(p).includes(deviceId)) reasons.push('Required device ' + deviceId);
       if (p.holds.length) reasons.push(...p.holds);
       for (const r of p.isolationRequirements) {
@@ -159,7 +166,10 @@ export function simulateSwitchAction(
         holderAccountIds: [...new Set(personal.map(l => l.holderAccountId))].sort(),
         holderDisplayNames: [...new Set(personal.map(l => l.holderDisplayName))].sort(),
       };
-      if (!blockers.has(p.id) || newlyLive) blockers.set(p.id, item);
+      const previous = blockers.get(p.id);
+      if (!previous || (witnesses[0]?.physicalHops ?? -1) > (previous.witnesses[0]?.physicalHops ?? -1)) {
+        blockers.set(p.id, item);
+      }
       if (newlyLive || lostDischarge) exposed.set(p.id, item);
     }
   }
@@ -170,7 +180,9 @@ export function simulateSwitchAction(
     newlyEnergized: refs([...current.live].filter(k => !before.live.has(k))),
     newlyDeenergized: refs([...before.live].filter(k => !current.live.has(k))),
     newlyAddedSourcePorts: refs(addedSources(current.graph, current.energy.sources, before)),
-    newlyExposedPermits: [...exposed.values()], allBlockingPermits: [...blockers.values()],
+    newlyExposedPermits: [...exposed.values()],
+    allBlockingPermits: [...blockers.values()].sort((a, b) =>
+      (b.witnesses[0]?.physicalHops ?? -1) - (a.witnesses[0]?.physicalHops ?? -1)),
     residualsRecharged: [...recharged].sort(), conflictingLockIds: [...conflicts].sort(),
     ...(decision === 'BLOCKED' && options.serviceGoal ? {
       safeAlternative: alternative(snapshot, options.serviceGoal, nowIso, options.maxStates ?? 10000),

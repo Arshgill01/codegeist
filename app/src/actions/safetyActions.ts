@@ -145,7 +145,7 @@ function pickPrimaryWitness(permits: BlockingPermit[]): Witness | undefined {
   for (const permit of permits) {
     if (!Array.isArray(permit.witnesses)) continue;
     for (const witness of permit.witnesses) {
-      if (!best || witness.physicalHops < best.physicalHops) {
+      if (!best || witness.physicalHops > best.physicalHops) {
         best = witness;
       }
     }
@@ -162,10 +162,6 @@ function deduplicateBlockingPermits(permits: BlockingPermit[]): BlockingPermit[]
     out.push(permit);
   }
   return out;
-}
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 
 export function createSafetyActionHandlers(
@@ -199,7 +195,7 @@ export function createSafetyActionHandlers(
     try {
       const siteId = await service.resolveDefaultSiteId(requestedSiteId);
       if (!siteId) {
-        return failClosed('No active ZeroEnergy facility site found.');
+        return failClosed(requestedSiteId ? 'Requested site not found.' : 'No active ZeroEnergy facility site found.');
       }
 
       const plan = await service.computeMinCut({ siteId, equipmentId });
@@ -233,7 +229,7 @@ export function createSafetyActionHandlers(
       if (isAuthChallengeError(err)) {
         throw err;
       }
-      return failClosed(errorMessage(err));
+      return failClosed('Isolation evidence is unavailable.');
     }
   }
 
@@ -280,7 +276,7 @@ export function createSafetyActionHandlers(
     try {
       const siteId = await service.resolveDefaultSiteId(requestedSiteId);
       if (!siteId) {
-        return failClosed('No active ZeroEnergy facility site found.');
+        return failClosed(requestedSiteId ? 'Requested site not found.' : 'No active ZeroEnergy facility site found.');
       }
 
       const sim = await service.simulateSwitch({
@@ -343,7 +339,7 @@ export function createSafetyActionHandlers(
           blockingPermits: blockingPermits.map((permit) => ({
             issueKey: permit.redacted ? REDACTED_ISSUE_LABEL : permit.issueKey,
             redacted: Boolean(permit.redacted),
-            reasons: Array.isArray(permit.reasons) ? permit.reasons : [],
+            reasons: permit.redacted ? [REDACTED_ISSUE_LABEL] : Array.isArray(permit.reasons) ? permit.reasons : [],
             witnessPaths: Array.isArray(permit.witnesses)
               ? permit.witnesses.map(formatWitnessPath).filter(Boolean)
               : [],
@@ -355,7 +351,7 @@ export function createSafetyActionHandlers(
       if (isAuthChallengeError(err)) {
         throw err;
       }
-      return failClosed(errorMessage(err));
+      return failClosed('Switch simulation is unavailable.');
     }
   }
 
@@ -407,7 +403,7 @@ export function createSafetyActionHandlers(
       if (isAuthChallengeError(err)) {
         throw err;
       }
-      return failClosed(errorMessage(err));
+      return failClosed('Permit is inaccessible or unavailable.');
     }
   }
 
@@ -471,7 +467,7 @@ export function createSafetyActionHandlers(
       return {
         siteId: requestedSiteId ?? '',
         devices: [],
-        summary: `Unable to inspect Group Lockbox: ${errorMessage(err)}`,
+        summary: 'Unable to inspect Group Lockbox.',
         snapshotRevision: 0,
       };
     }
@@ -495,7 +491,7 @@ export function createSafetyActionHandlers(
     try {
       const siteId = await service.resolveDefaultSiteId(requestedSiteId);
       if (!siteId) {
-        return failClosed('No active ZeroEnergy facility site found.');
+        return failClosed(requestedSiteId ? 'Requested site not found.' : 'No active ZeroEnergy facility site found.');
       }
 
       const { plan } = await service.optimizeSimops({ siteId, commit: false });
@@ -536,7 +532,7 @@ export function createSafetyActionHandlers(
       if (isAuthChallengeError(err)) {
         throw err;
       }
-      return failClosed(`Unable to compute SIMOPS schedule: ${errorMessage(err)}`);
+      return failClosed('Unable to compute SIMOPS schedule.');
     }
   }
 
@@ -641,7 +637,7 @@ export function createSafetyActionHandlers(
         staged: false,
         draftId: '',
         status: 'REJECTED',
-        reason: errorMessage(err),
+        reason: 'Unable to stage remediation for the requested scope.',
       };
     }
   }

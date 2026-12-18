@@ -26,6 +26,10 @@ export function activeClaims(snapshot: SiteSnapshot) {
 }
 
 export function computeDeviceLockSummary(snapshot: SiteSnapshot, deviceId: Id): DeviceLockSummary {
+  if (!snapshot.topology.nodes.some(n => n.id === deviceId && n.device)) {
+    return { deviceId, lockCount: 0, activePermitIds: [], activeIssueKeys: [], activePersonalLocks: [],
+      canReleaseEquipmentLock: false, releaseBlockReasons: ['Device not found in topology'] };
+  }
   const permits = Object.values(snapshot.permits).filter(protectedPermit);
   const requirements = new Set(permits.filter(p => requiredDevices(p).includes(deviceId)).map(p => p.id));
   const byLock = new Map<Id, Set<Id>>();
@@ -69,13 +73,27 @@ export function validatePersonalLockRelease(
   snapshot: SiteSnapshot,
   permitId: Id,
   actorAccountId: Id,
+  deviceIds?: Id[],
 ): PersonalLockReleaseCheck {
   const claims = activeClaims(snapshot);
   const own = claims.filter(c => c.permitId === permitId &&
+    (!deviceIds?.length || deviceIds.includes(snapshot.equipmentLocks[c.equipmentLockId].deviceId)) &&
     snapshot.personalLocks[c.personalLockId].holderAccountId === actorAccountId);
   if (!snapshot.permits[permitId] || !own.length) {
     return { allowed: false, reasons: ['Only the holder may release an active personal lock on this permit'],
       personalLockIds: [], claimIds: [] };
+  }
+  const permit = snapshot.permits[permitId];
+  if (permit.phase === 'WORK_ACTIVE') {
+    const required = new Set([...permit.scope.mandatoryDeviceIds,
+      ...permit.isolationRequirements.filter(r => r.purpose === 'ISOLATE').map(r => r.deviceId)]);
+    const remaining = new Set(claims.filter(c => c.permitId === permitId && !own.includes(c))
+      .map(c => snapshot.equipmentLocks[c.equipmentLockId].deviceId));
+    if (!remaining.size || [...required].some(id => !remaining.has(id))) {
+      return { allowed: false, reasons: [
+        'Cannot remove personal lock while work is active; transition permit to CLEARANCE_REQUESTED first per OSHA 1910.147(e).',
+      ], personalLockIds: [], claimIds: [] };
+    }
   }
   // End the selected permit's claims only. The padlock stays until its last claim ends.
   const shared = new Set(claims.filter(c => c.permitId !== permitId).map(c => c.personalLockId));
