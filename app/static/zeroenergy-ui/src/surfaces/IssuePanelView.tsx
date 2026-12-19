@@ -4,7 +4,7 @@ import type {BootstrapResponse,SiteViewPayload} from '../../../../src/handlers/r
 import {callResolver,navigateToStudio} from '../bridge';
 import {requiredDevices} from '../../../../src/domain/zeroenergy/lockbox';
 import {human,units,utc} from '../utils/cryptoAndFormat';
-import {useGateRefresh} from '../components/decay';
+import {useDecayClock,useGateRefresh} from '../components/decay';
 import {proof,restricted,permitStatus,meterChecks} from '../components/evidence';
 import {PermitStepper} from '../components/PermitStepper';
 import {EnergyStrip,EmbeddedSimulation} from '../components/SimulationVerdictCard';
@@ -197,11 +197,24 @@ export function IssuePanelView({
 
   const e=site.permitEvaluations[permit.id];
   if(!e||restricted(permit))return <p>Evidence unavailable</p>;
+  return <BoundPermitPanel site={site} permit={permit} e={e} bootstrap={bootstrap} onSiteUpdated={onSiteUpdated} sim={sim} explore={explore}/>;
+}
+
+function BoundPermitPanel({site,permit,e,bootstrap,onSiteUpdated,sim,explore}:{
+  site:SiteViewPayload;
+  permit:SiteViewPayload['snapshot']['permits'][string];
+  e:SiteViewPayload['permitEvaluations'][string];
+  bootstrap:BootstrapResponse;
+  onSiteUpdated:(next:SiteViewPayload)=>void;
+  sim:boolean;
+  explore:(next:boolean)=>void;
+}){
+  const now=useDecayClock(site,undefined,e.gate?.validUntilMs);
   const cert=proof(site,e.certificate,{permit});
   const path=cert?.paths[0];
   const isolators=requiredDevices(permit).filter(id=>!permit.isolationRequirements.some(r=>r.deviceId===id&&r.purpose==='DISSIPATE'));
   const status=permitStatus(site,permit);
-  const checks=meterChecks(site,permit);
+  const checks=meterChecks(site,permit,now);
   return <main className="ze-surface-compact panel">
   <div className="ze-row"><b>{permit.issueKey} · {permit.scope.targetNodeId}</b><button onClick={()=>explore(!sim)}>{sim?'Return to Live':'What-if'}</button></div>
   {sim?<EmbeddedSimulation site={site} target={permit.scope.targetNodeId}/>:<>
@@ -210,5 +223,5 @@ export function IssuePanelView({
   {path&&<p>Isolators · {isolators.join(', ')}</p>}
   {e.zeroEnergyVerified&&checks.length>0&&checks.every(c=>c.valid)&&<details><summary className="verified">Zero readings verified</summary>{checks.map(c=><p key={c.id}>{c.id} · {units(c.latest.reading+' '+c.latest.unit)} · {c.latest.verifiedByName} · {utc(c.latest.measuredAt)}</p>)}</details>}
   <PermitStepper key={permit.id} site={site} permit={permit} user={bootstrap.currentUser} update={onSiteUpdated}/></>}
-  </main>
+  </main>;
 }

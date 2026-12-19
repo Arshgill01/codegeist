@@ -182,7 +182,7 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  async function ask(){
   if(time)return;
   const question=lens==='Barriers'?'Explain the worst single-point breach.':lens==='What-if'?'Trace the exposure and compare a safe restoration.':'Explain the next guarded step and who remains protected.';
-  const result=await openRovoSafetyOfficer([facility(s.topology),'siteId '+siteId,'revision '+s.revision,lens,node??'',question].join(' · '));
+  const result=await openRovoSafetyOfficer([facility(s.topology),'siteId '+siteId,'revision '+s.revision,lens,node??'',question].filter(Boolean).join(' · '));
   if(result.opened)watch(Date.now()+60_000);
  }
  useEffect(()=>{
