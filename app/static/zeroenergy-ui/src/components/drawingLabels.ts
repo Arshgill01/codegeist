@@ -101,6 +101,7 @@ function slots(n:TopologyNode,b:Box,w:number,h:number,z:number,stretch:number,an
  const candidates:Point[]=[];
  if(n.id==='CB-LOAD')candidates.push([0,-Math.max(30,dy)],above,[0,-20],[-6,-20],[-10,-18]);
  if(n.id==='CB-PV'&&z*stretch<.47)candidates.push([2,b.h+h+.5]);
+ if(n.id==='DS-13K'&&z*stretch<.47)candidates.push([0,b.h+h+1]);
  if(n.id==='CRIT-LOAD')candidates.push([0,Math.max(38,dy)]);
  if(n.id==='PV-INV')candidates.push(above,[-4,-dy],[-8,-dy]);
  if(n.id==='BESS-DC'&&z*stretch<.62)candidates.push(above);
@@ -228,6 +229,7 @@ export function drawingLabels(scene:Scene){
    [dx,dy],[-dx,dy],[0,dy],[b.w+16,0],[-b.w-16,0],[0,-b.h-10],[0,b.h+10],
   ];
   if(tight)candidates.unshift([stretch>1.3?-dx:0,dy]);
+  if(n.id==='DS-13K'&&z<.45)candidates.unshift(stretch>1.2?[0,b.h+13]:[0,40],[0,b.h+10],[0,dy]);
   if(n.id==='CB-13K'&&z*stretch<.47)candidates.unshift([0,dy]);
   if(n.id==='CB-PV'&&z*stretch<.47)candidates.unshift([0,-39]);
   const position=place(b,13,8,candidates);
@@ -236,7 +238,7 @@ export function drawingLabels(scene:Scene){
    occupied.gap=0;
    busy.push({...occupied,x:occupied.x+7,w:4,gap:labelGap});
   }
-  if(position&&!position.leader&&!position.x&&position.y<-30)position.leader=[0,position.y+8];
+  if(position&&!position.leader&&Math.abs(position.y)>30)position.leader=[position.x,position.y+(position.y<0?8:-8)];
   if(position)badges.set(n.id,position);
  }
  const compHops=(scene.compTrace??[]).map(points=>{
@@ -254,7 +256,7 @@ export function drawingLabels(scene:Scene){
  const labels=new Map<string,Label>(),missing:string[]=[];
  // Converters & crisis loads get priority before optional multi-line roles on adjacent meters.
  const discharging=new Set(t.residuals.filter(r=>site.observedReachability.unresolvedResidualIds.includes(r.id)&&decayAt(site,r,scene.now).since!==undefined).map(r=>r.reservoir.nodeId));
- const priority=(n:TopologyNode)=>n.id===scene.selected?0:scene.path?.includes(n.id)?1:discharging.has(n.id)?1.5:locked.has(n.id)?2:
+ const priority=(n:TopologyNode)=>n.id===scene.selected?0:scene.path?.includes(n.id)?1:discharging.has(n.id)?1.5:n.id==='GRID-13K'?1.8:locked.has(n.id)?2:
   n.id==='CB-LOAD'||n.kind==='UPS'&&n.transfers.some(t=>t.kind==='CONVERT')?3:
   n.kind==='ACCUMULATOR'||n.kind==='RACK_LOAD'||n.device?.approvedIsolationDevice===false&&n.kind==='DISCONNECT'?4:
   z>=.45&&n.kind==='METER_POINT'?6:5;
@@ -277,7 +279,7 @@ export function drawingLabels(scene:Scene){
 
   // Tier 1 & 2: Plain-English equipment role + status (bounded local placement so neighbor bays stay clear on tight viewports)
   const localRadius=z>=.64?22:0;
-  const minRoleZoom=t.id.startsWith('microgrid-500')?.36:.33;
+  const minRoleZoom=t.id.startsWith('microgrid-500')?(z*stretch<.47?.47:.36):.33;
   if(z>=minRoleZoom){
    if(status){
     if(z>=.52)rawOptions.push({lines:[n.id,role.full,status.text],kinds:['id','role',statusKind],radius:localRadius});

@@ -157,8 +157,9 @@ export function spaceRows(base:Topology,paths:Route[],stretch:number,z:number,ta
  const row=pitch(narrowPv?[[100,84],[210,168],[250,208],[340,340]]:compact?.rows,640);
  const yAt=(y:number)=>320+(row(y)-320)*stretch;
  const meterShift=base.id==='microgrid-500'?(compact?-100:narrowPv?-70:0):0;
+ const m13kDrop=base.id==='microgrid-500'&&compact?40:0;
  const t={...base,nodes:base.nodes.map(n=>({...n,layout:{
-   x:col(n.layout.x)+(n.id==='M-480'?meterShift:0),y:yAt(n.layout.y+(narrowPv&&n.id==='M-DC'?60:0)),
+   x:col(n.layout.x)+(n.id==='M-480'?meterShift:0),y:yAt(n.layout.y+(narrowPv&&n.id==='M-DC'?60:n.id==='M-13K'?m13kDrop:0)),
   }})),
   zones:base.zones.map(zone=>{
    const {x,y,width,height}=zone.bounds;
@@ -166,15 +167,16 @@ export function spaceRows(base:Topology,paths:Route[],stretch:number,z:number,ta
   })};
  const original=new Map(base.nodes.map(n=>[n.id,n]));
  const routes=paths.map(({edge,points})=>({edge,points:points.map(([x,y],i):Point=>{
+  const dy=edge.id==='E4'?m13kDrop:0;
   const end=i===0?edge.from:i===points.length-1?edge.to:undefined;
   const node=end&&original.get(end.nodeId);
   if(node&&node.kind!=='BUS'){
    const vertical=points[i?i-1:1][0]===x;
    const {x:cx,y:cy}=node.layout;
-   if(vertical&&Math.abs(y-cy)<=24)return [col(x),yAt(cy)+(y-cy)];
-   if(!vertical&&Math.abs(x-cx)<=24)return [col(cx)+(node.id==='M-480'?meterShift:0)+(x-cx),yAt(y)];
+   if(vertical&&Math.abs(y-cy)<=24)return [col(x),yAt(cy+dy)+(y-cy)];
+   if(!vertical&&Math.abs(x-cx)<=24)return [col(cx)+(node.id==='M-480'?meterShift:0)+(x-cx),yAt(y+dy)];
   }
-  return [col(x),yAt(y)];
+  return [col(x),yAt(y+dy)];
  })}));
  return {t,routes,taps:taps.map(([x,y]):Point=>[col(x),yAt(y)])};
 }
