@@ -1,7 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import type {
+  Hazard,
   Id,
   SimulationResult,
+  TopologyNode,
 } from '../../../../src/domain/zeroenergy/types';
 import type {
   BootstrapResponse,
@@ -17,6 +19,56 @@ import {
   SchematicCanvas,
   selectPrimarySimulationWitness,
 } from '../components/SchematicCanvas';
+
+const LazyRunbookAndCertificateModal = lazy(() =>
+  import('../components/RunbookAndCertificateModal').then((m) => ({
+    default: m.RunbookAndCertificateModal,
+  })),
+);
+
+const ALL_HAZARDS: Hazard[] = [
+  'LIVE_ELECTRICAL',
+  'PRESSURIZED_OPENING',
+  'HOT_WORK',
+  'CONFINED_SPACE',
+  'OVERHEAD_LIFT',
+];
+
+const PREFERRED_BIND_KINDS: ReadonlySet<TopologyNode['kind']> = new Set([
+  'PUMP',
+  'EQUIPMENT',
+  'RACK_LOAD',
+  'CDU',
+  'CHILLER',
+  'PDU',
+  'BUS',
+  'TRANSFORMER',
+]);
+
+function pickDefaultQuickBindNodeId(nodes: TopologyNode[]): Id {
+  const nonSourcePreferred = nodes.find(
+    (n) => n.sourcePorts.length === 0 && PREFERRED_BIND_KINDS.has(n.kind),
+  );
+  if (nonSourcePreferred) return nonSourcePreferred.id;
+  const nonSourceAny = nodes.find((n) => n.sourcePorts.length === 0);
+  if (nonSourceAny) return nonSourceAny.id;
+  return nodes[0]?.id ?? '';
+}
+
+function defaultHazardForNode(node: TopologyNode | undefined): Hazard {
+  if (!node) return 'LIVE_ELECTRICAL';
+  const hasFluid = node.ports.some(
+    (p) =>
+      p.carrier === 'PRESSURIZED_GLYCOL' ||
+      p.carrier === 'PRESSURIZED_STEAM' ||
+      p.carrier === 'HYDROCARBON',
+  );
+  const hasElec = node.ports.some(
+    (p) => p.carrier === 'ELECTRICAL_480V' || p.carrier === 'ELECTRICAL_DC',
+  );
+  if (hasFluid && !hasElec) return 'PRESSURIZED_OPENING';
+  return 'LIVE_ELECTRICAL';
+}
 
 export interface IssuePanelViewProps {
   bootstrap: BootstrapResponse;
@@ -39,8 +91,16 @@ export function IssuePanelView({
     return Object.values(site.snapshot.permits).find((p) => p.issueKey === issueKey);
   }, [site, bootstrap.boundPermitForIssue, issueKey]);
 
-  const [quickBindNodeId, setQuickBindNodeId] = useState<Id>(
-    site?.snapshot.topology.nodes[0]?.id ?? '',
+  const defaultQuickBindNode = useMemo(
+    () => pickDefaultQuickBindNodeId(site?.snapshot.topology.nodes ?? []),
+    [site?.snapshot.topology.nodes],
+  );
+
+  const [quickBindNodeId, setQuickBindNodeId] = useState<Id>(defaultQuickBindNode);
+  const [quickBindHazard, setQuickBindHazard] = useState<Hazard>(() =>
+    defaultHazardForNode(
+      site?.snapshot.topology.nodes.find((n) => n.id === defaultQuickBindNode),
+    ),
   );
   const [meterReading, setMeterReading] = useState<string>('0.0');
   const [selectedMeterId, setSelectedMeterId] = useState<Id>(
@@ -49,6 +109,69 @@ export function IssuePanelView({
   const [reenergizeSim, setReenergizeSim] = useState<SimulationResult | null>(null);
   const [notice, setNotice] = useState<{ tone: 'danger' | 'success'; text: string } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [runbookModalOpen, setRunbookModalOpen] = useState<boolean>(false);
+
+  // Candidate isolators for Simulate Re-Energize, defaulting to permit's most-contended shared isolator
+  const candidateIsolatorIds = useMemo(() => {
+    if (!site || !permit) return [];
+    const seen = new Set<Id>();
+    const list: Id[] = [];
+    for (const id of permit.scope.mandatoryDeviceIds) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        list.push(id);
+      }
+    }
+    for (const req of permit.isolationRequirements) {
+      if (req.purpose === 'ISOLATE' && !seen.has(req.deviceId)) {
+        seen.add(req.deviceId);
+        list.push(req.deviceId);
+      }
+    }
+    if (list.length === 0) {
+      const firstLockDev = Object.keys(site.deviceLocks)[0];
+      if (firstLockDev) list.push(firstLockDev);
+    }
+    return list;
+  }, [site, permit]);
+
+  const defaultSimDeviceId = useMemo(() => {
+    if (!site || candidateIsolatorIds.length === 0) return '';
+    let bestId = candidateIsolatorIds[0];
+    let bestScore = -1;
+    for (const devId of candidateIsolatorIds) {
+      const dl = site.deviceLocks[devId];
+      const permitsSharing = dl?.activePermitIds.length ?? 0;
+      const locks = dl?.lockCount ?? 0;
+      const isTie =
+        site.snapshot.topology.nodes.find((n) => n.id === devId)?.kind === 'TIE_BREAKER'
+          ? 1
+          : 0;
+      const score = permitsSharing * 1000 + locks * 10 + isTie;
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = devId;
+      }
+    }
+    return bestId;
+  }, [site, candidateIsolatorIds]);
+
+  const [selectedSimDeviceId, setSelectedSimDeviceId] = useState<Id>(defaultSimDeviceId);
+
+  useEffect(() => {
+    setQuickBindNodeId(defaultQuickBindNode);
+    setQuickBindHazard(
+      defaultHazardForNode(
+        site?.snapshot.topology.nodes.find((n) => n.id === defaultQuickBindNode),
+      ),
+    );
+  }, [site?.snapshot.siteId, defaultQuickBindNode, site?.snapshot.topology.nodes]);
+
+  useEffect(() => {
+    if (!candidateIsolatorIds.includes(selectedSimDeviceId)) {
+      setSelectedSimDeviceId(defaultSimDeviceId);
+    }
+  }, [candidateIsolatorIds, defaultSimDeviceId, selectedSimDeviceId]);
 
   useEffect(() => {
     const reqMeters = permit?.scope.requiredMeterIds ?? [];
@@ -58,6 +181,22 @@ export function IssuePanelView({
       setSelectedMeterId('');
     }
   }, [permit, selectedMeterId]);
+
+  // All bleed / discharge devices relevant strictly to this permit's residuals (e.g. BOTH BS & BH on PU-201; none on electrical-only DC-101/DC-103!)
+  const relevantBleedNodes = useMemo(() => {
+    if (!site || !permit) return [];
+    const bleedIds = new Set<Id>();
+    for (const rid of permit.scope.residualIds) {
+      const spec = site.snapshot.topology.residuals.find((r) => r.id === rid);
+      if (spec) {
+        for (const bid of spec.bleedDeviceIds) bleedIds.add(bid);
+      }
+    }
+    for (const req of permit.isolationRequirements) {
+      if (req.purpose === 'DISSIPATE') bleedIds.add(req.deviceId);
+    }
+    return site.snapshot.topology.nodes.filter((n) => bleedIds.has(n.id));
+  }, [site, permit]);
 
   if (!site) {
     return (
@@ -80,13 +219,14 @@ export function IssuePanelView({
   // Compact 44px Quick-Bind Bar on unbound Jira issues
   if (!permit) {
     const handleQuickBind = async () => {
+      if (!quickBindNodeId) return;
       setBusyKey('bind');
       try {
         const res = await callResolver('bindJiraIssue', {
           siteId: site.snapshot.siteId,
           issueKey,
           targetNodeId: quickBindNodeId,
-          hazards: ['LIVE_ELECTRICAL'],
+          hazards: [quickBindHazard],
           proposedStartMinute: 660,
           durationMinutes: 60,
         });
@@ -107,7 +247,15 @@ export function IssuePanelView({
               className="ze-select"
               aria-label="Target equipment node to bind"
               value={quickBindNodeId}
-              onChange={(e) => setQuickBindNodeId(e.target.value)}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setQuickBindNodeId(nextId);
+                setQuickBindHazard(
+                  defaultHazardForNode(
+                    site.snapshot.topology.nodes.find((n) => n.id === nextId),
+                  ),
+                );
+              }}
             >
               {site.snapshot.topology.nodes.map((n) => (
                 <option key={n.id} value={n.id}>
@@ -115,11 +263,23 @@ export function IssuePanelView({
                 </option>
               ))}
             </select>
+            <select
+              className="ze-select"
+              aria-label="Primary SIMOPS hazard class"
+              value={quickBindHazard}
+              onChange={(e) => setQuickBindHazard(e.target.value as Hazard)}
+            >
+              {ALL_HAZARDS.map((hz) => (
+                <option key={hz} value={hz}>
+                  {hz}
+                </option>
+              ))}
+            </select>
             <button
               type="button"
               className="ze-btn ze-btn-sm"
               data-variant="primary"
-              disabled={busyKey === 'bind'}
+              disabled={busyKey === 'bind' || !quickBindNodeId}
               onClick={() => void handleQuickBind()}
             >
               {busyKey === 'bind' ? 'Binding…' : 'Bind Permit'}
@@ -138,11 +298,8 @@ export function IssuePanelView({
   }
 
   const evaluation = site.permitEvaluations[permit.id];
-  const sharedDeviceId: Id | undefined =
-    permit.scope.mandatoryDeviceIds[0] ??
-    permit.isolationRequirements[0]?.deviceId ??
-    Object.keys(site.deviceLocks)[0];
-  const sharedLockSummary = sharedDeviceId ? site.deviceLocks[sharedDeviceId] : undefined;
+  const activeSimDeviceId: Id | undefined = selectedSimDeviceId || defaultSimDeviceId || undefined;
+  const sharedLockSummary = activeSimDeviceId ? site.deviceLocks[activeSimDeviceId] : undefined;
 
   const userHasLock = Object.values(site.snapshot.claims).some(
     (c) =>
@@ -151,16 +308,14 @@ export function IssuePanelView({
       !c.releasedAt,
   );
 
-  const bleedNode = site.snapshot.topology.nodes.find((n) => n.kind === 'BLEED_VALVE');
-  const bleedOpen =
-    bleedNode &&
-    (site.snapshot.observations[bleedNode.id]?.position === 'OPEN' ||
-      site.snapshot.observations[bleedNode.id]?.position === 'LOCKED_OPEN');
+  const permitDriftAlerts = (site.activeDriftAlerts ?? []).filter(
+    (a) => a.permitId === permit.id || a.issueKey === permit.issueKey,
+  );
 
   const miniIncludeIds = [
     ...permit.scope.mandatoryDeviceIds,
     ...permit.scope.requiredMeterIds,
-    ...(bleedNode ? [bleedNode.id] : []),
+    ...relevantBleedNodes.map((b) => b.id),
   ];
 
   const handlePhaseTransition = async (targetPhase: 'WORK_ACTIVE' | 'CLEARANCE_REQUESTED' | 'RESTORED') => {
@@ -206,19 +361,21 @@ export function IssuePanelView({
     }
   };
 
-  const handleToggleBleed = async () => {
-    if (!bleedNode) return;
-    setBusyKey('bleed');
+  const handleToggleBleed = async (bleedDeviceId: Id, currentlyOpen: boolean) => {
+    setBusyKey(`bleed-${bleedDeviceId}`);
+    setNotice(null);
     try {
       const res = await callResolver('toggleBleedValve', {
         siteId: site.snapshot.siteId,
-        deviceId: bleedNode.id,
-        desiredPosition: bleedOpen ? 'CLOSED' : 'OPEN',
+        deviceId: bleedDeviceId,
+        desiredPosition: currentlyOpen ? 'CLOSED' : 'OPEN',
         expectedStamp: site.snapshot.stamp,
-        commandId: makeCommandId('panel-bleed'),
+        commandId: makeCommandId(`panel-bleed-${bleedDeviceId.toLowerCase()}`),
       });
       if (res.ok) {
         onSiteUpdated(res.data);
+      } else {
+        setNotice({ tone: 'danger', text: res.message });
       }
     } finally {
       setBusyKey(null);
@@ -272,14 +429,20 @@ export function IssuePanelView({
   };
 
   const handleSimulateReenergize = async () => {
-    if (!sharedDeviceId) return;
+    if (!activeSimDeviceId) return;
     setBusyKey('sim');
     try {
-      const targetNode = site.snapshot.topology.nodes.find((n) => n.id === sharedDeviceId);
-      const energizePos = targetNode?.device?.isolationPosition === 'CLOSED' ? 'OPEN' : 'CLOSED';
+      const targetNode = site.snapshot.topology.nodes.find((n) => n.id === activeSimDeviceId);
+      const obs = site.snapshot.observations[activeSimDeviceId];
+      const energizePos =
+        obs?.position === 'CLOSED' || obs?.position === 'LOCKED_CLOSED'
+          ? 'OPEN'
+          : targetNode?.device?.isolationPosition === 'CLOSED'
+            ? 'OPEN'
+            : 'CLOSED';
       const res = await callResolver('simulateSwitch', {
         siteId: site.snapshot.siteId,
-        actions: [{ deviceId: sharedDeviceId, desiredPosition: energizePos }],
+        actions: [{ deviceId: activeSimDeviceId, desiredPosition: energizePos }],
       });
       if (res.ok) {
         setReenergizeSim(res.data);
@@ -296,6 +459,14 @@ export function IssuePanelView({
 
   return (
     <div className="ze-surface-compact ze-col">
+      {permitDriftAlerts.length > 0 && (
+        <div className="ze-card" data-tone="danger" data-testid="panel-drift-alert">
+          <strong className="ze-mono">
+            ⚠ JIRA WORKFLOW DRIFT DETECTED: {permitDriftAlerts[0].summary}
+          </strong>
+        </div>
+      )}
+
       {/* Top Status & Navigation Row */}
       <div className="ze-row-wrap">
         <div className="ze-row-wrap">
@@ -311,14 +482,36 @@ export function IssuePanelView({
         </div>
 
         <div className="ze-row-wrap">
+          {candidateIsolatorIds.length > 1 && (
+            <select
+              className="ze-select"
+              aria-label="Isolator to simulate re-energizing"
+              value={activeSimDeviceId ?? ''}
+              onChange={(e) => setSelectedSimDeviceId(e.target.value)}
+            >
+              {candidateIsolatorIds.map((devId) => (
+                <option key={devId} value={devId}>
+                  {devId} (🔒{site.deviceLocks[devId]?.lockCount ?? 0})
+                </option>
+              ))}
+            </select>
+          )}
           <button
             type="button"
             className="ze-btn ze-btn-sm"
             data-variant="warning"
-            disabled={busyKey === 'sim' || !sharedDeviceId}
+            disabled={busyKey === 'sim' || !activeSimDeviceId}
             onClick={() => void handleSimulateReenergize()}
           >
-            Simulate Re-Energize{sharedDeviceId ? ` (${sharedDeviceId})` : ''}
+            Simulate Re-Energize{activeSimDeviceId ? ` (${activeSimDeviceId})` : ''}
+          </button>
+          <button
+            type="button"
+            className="ze-btn ze-btn-sm"
+            data-testid="panel-runbook-tag-btn"
+            onClick={() => setRunbookModalOpen(true)}
+          >
+            📋 Runbook / Tag
           </button>
           <button
             type="button"
@@ -367,7 +560,7 @@ export function IssuePanelView({
           <div className="ze-row">
             <strong className="ze-mono">
               {reenergizeSim.decision === 'BLOCKED'
-                ? `REFUSED / BLOCKED (${reenergizeSim.allBlockingPermits.length} ACTIVE LOCK PERMITS${sharedDeviceId ? ` ON ${sharedDeviceId}` : ''}): ${reenergizeSim.allBlockingPermits.map((p) => (p.redacted ? '[Restricted Permit]' : `${p.issueKey} [${p.holderDisplayNames.join(', ') || 'Locked'}]`)).join('; ')}`
+                ? `REFUSED / BLOCKED (${reenergizeSim.allBlockingPermits.length} ACTIVE LOCK PERMITS${activeSimDeviceId ? ` ON ${activeSimDeviceId}` : ''}): ${reenergizeSim.allBlockingPermits.map((p) => (p.redacted ? '[Restricted Permit]' : `${p.issueKey} [${p.holderDisplayNames.join(', ') || 'Locked'}]`)).join('; ')}`
                 : reenergizeSim.decision === 'UNKNOWN'
                   ? 'UNKNOWN / UNVERIFIED — Cannot Confirm Safe'
                   : 'No Modeled Conflict'}
@@ -431,7 +624,7 @@ export function IssuePanelView({
       <div className="ze-grid-2">
         <div className="ze-card">
           <div className="ze-card-title">
-            <span>Group Lockbox{sharedDeviceId ? ` (${sharedDeviceId})` : ''}</span>
+            <span>Group Lockbox{activeSimDeviceId ? ` (${activeSimDeviceId})` : ''}</span>
             <span className="ze-mono">🔒 {sharedLockSummary?.lockCount ?? 0}</span>
           </div>
           <div className="ze-row-wrap">
@@ -494,21 +687,41 @@ export function IssuePanelView({
 
         <div className="ze-card">
           <div className="ze-card-title">
-            <span>Residual Bleed &amp; 0.0 Verification</span>
+            <span>
+              {relevantBleedNodes.length > 0
+                ? 'Residual Bleed & 0.0 Verification'
+                : '0.0 Zero-Energy Meter Verification'}
+            </span>
           </div>
-          <div className="ze-row-wrap">
-            {bleedNode && (
-              <button
-                type="button"
-                className="ze-btn ze-btn-sm"
-                data-variant={bleedOpen ? 'default' : 'warning'}
-                disabled={busyKey === 'bleed'}
-                onClick={() => void handleToggleBleed()}
-              >
-                {bleedOpen ? `${bleedNode.id}: VENTED ✓` : `Vent ${bleedNode.id}`}
-              </button>
+          <div className="ze-col">
+            {relevantBleedNodes.length > 0 && (
+              <div className="ze-row-wrap" data-testid="panel-bleed-controls">
+                {relevantBleedNodes.map((bleedNode) => {
+                  const isOpen =
+                    site.snapshot.observations[bleedNode.id]?.position === 'OPEN' ||
+                    site.snapshot.observations[bleedNode.id]?.position === 'LOCKED_OPEN';
+                  const linkedRes = site.snapshot.topology.residuals.find((r) =>
+                    r.bleedDeviceIds.includes(bleedNode.id),
+                  );
+                  const isElec = linkedRes?.unit === 'V';
+                  return (
+                    <button
+                      key={bleedNode.id}
+                      type="button"
+                      className="ze-btn ze-btn-sm"
+                      data-variant={isOpen ? 'default' : 'warning'}
+                      disabled={busyKey === `bleed-${bleedNode.id}`}
+                      onClick={() => void handleToggleBleed(bleedNode.id, isOpen)}
+                    >
+                      {isOpen
+                        ? `${bleedNode.id}: ${isElec ? 'DISCHARGED' : 'VENTED'} ✓`
+                        : `${isElec ? 'Discharge' : 'Vent'} ${bleedNode.id}`}
+                    </button>
+                  );
+                })}
+              </div>
             )}
-            {permit.scope.requiredMeterIds.length > 0 && (
+            {permit.scope.requiredMeterIds.length > 0 ? (
               <form className="ze-row-wrap" onSubmit={(e) => void handleVerifyMeter(e)}>
                 <select
                   className="ze-select"
@@ -539,10 +752,31 @@ export function IssuePanelView({
                   Verify 0.0
                 </button>
               </form>
+            ) : (
+              <span className="ze-help-text">No meter points required on this permit.</span>
             )}
           </div>
         </div>
       </div>
+
+      {runbookModalOpen && (
+        <Suspense
+          fallback={
+            <div className="ze-modal-backdrop">
+              <div className="ze-modal">
+                <div className="ze-skeleton-block" />
+              </div>
+            </div>
+          }
+        >
+          <LazyRunbookAndCertificateModal
+            site={site}
+            targetNodeId={permit.scope.targetNodeId}
+            permit={permit}
+            onClose={() => setRunbookModalOpen(false)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

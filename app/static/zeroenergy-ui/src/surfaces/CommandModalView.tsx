@@ -3,6 +3,8 @@ import type {
   Id,
   LedgerVerificationResult,
   SimulationResult,
+  SwitchAction,
+  TopologyNode,
 } from '../../../../src/domain/zeroenergy/types';
 import type {
   BootstrapResponse,
@@ -22,6 +24,63 @@ import {
   selectPrimarySimulationWitness,
 } from '../components/SchematicCanvas';
 
+function pickDefaultSwitchDeviceId(site: SiteViewPayload | undefined): Id {
+  if (!site) return '';
+  const switchable = site.snapshot.topology.nodes.filter((n) => Boolean(n.device));
+  const lockedSorted = Object.values(site.deviceLocks)
+    .filter((dl) => dl.lockCount > 0)
+    .sort((a, b) => {
+      if (b.activePermitIds.length !== a.activePermitIds.length) {
+        return b.activePermitIds.length - a.activePermitIds.length;
+      }
+      if (b.lockCount !== a.lockCount) return b.lockCount - a.lockCount;
+      const aTie = site.snapshot.topology.nodes.find((n) => n.id === a.deviceId)?.kind === 'TIE_BREAKER' ? 1 : 0;
+      const bTie = site.snapshot.topology.nodes.find((n) => n.id === b.deviceId)?.kind === 'TIE_BREAKER' ? 1 : 0;
+      return bTie - aTie;
+    });
+  if (lockedSorted[0]) return lockedSorted[0].deviceId;
+  const tieBreaker = switchable.find((n) => n.kind === 'TIE_BREAKER');
+  return tieBreaker?.id ?? switchable[0]?.id ?? '';
+}
+
+function pickOppositePosition(site: SiteViewPayload | undefined, devId: Id): 'OPEN' | 'CLOSED' {
+  if (!site || !devId) return 'CLOSED';
+  const obs = site.snapshot.observations[devId];
+  if (obs) {
+    if (
+      obs.position === 'OPEN' ||
+      obs.position === 'LOCKED_OPEN' ||
+      obs.position === 'FAILED_OPEN'
+    ) {
+      return 'CLOSED';
+    }
+    if (obs.position === 'CLOSED' || obs.position === 'LOCKED_CLOSED') {
+      return 'OPEN';
+    }
+  }
+  const node = site.snapshot.topology.nodes.find((n) => n.id === devId);
+  return node?.device?.isolationPosition === 'CLOSED' ? 'OPEN' : 'CLOSED';
+}
+
+function pickPrimaryLoadNodes(site: SiteViewPayload | undefined): TopologyNode[] {
+  if (!site) return [];
+  return site.snapshot.topology.nodes
+    .filter(
+      (n) =>
+        (n.kind === 'RACK_LOAD' ||
+          n.kind === 'PDU' ||
+          n.kind === 'PUMP' ||
+          n.kind === 'EQUIPMENT') &&
+        n.criticality > 0,
+    )
+    .sort((a, b) => {
+      const aRack = a.kind === 'RACK_LOAD' ? 1 : 0;
+      const bRack = b.kind === 'RACK_LOAD' ? 1 : 0;
+      if (bRack !== aRack) return bRack - aRack;
+      return b.criticality - a.criticality;
+    });
+}
+
 export interface CommandModalViewProps {
   bootstrap: BootstrapResponse;
   initialTab: 'backfeed' | 'simops';
@@ -40,27 +99,46 @@ export function CommandModalView({
     () => site?.snapshot.topology.nodes.filter((n) => Boolean(n.device)) ?? [],
     [site],
   );
+  const candidateLoadNodes = useMemo(() => pickPrimaryLoadNodes(site), [site]);
 
-  const [deviceId, setDeviceId] = useState<Id>('TB-1');
-  const [desiredPos, setDesiredPos] = useState<'CLOSED' | 'OPEN'>('CLOSED');
-  const [restoreR4, setRestoreR4] = useState<boolean>(true);
+  const initialDeviceId = useMemo(() => pickDefaultSwitchDeviceId(site), [site]);
+  const initialDesiredPos = useMemo(
+    () => pickOppositePosition(site, initialDeviceId),
+    [site, initialDeviceId],
+  );
+  const defaultLoadId = candidateLoadNodes[0]?.id ?? '';
+
+  const [deviceId, setDeviceId] = useState<Id>(initialDeviceId);
+  const [desiredPos, setDesiredPos] = useState<'CLOSED' | 'OPEN'>(initialDesiredPos);
+  const [enableServiceGoal, setEnableServiceGoal] = useState<boolean>(Boolean(defaultLoadId));
+  const [serviceGoalNodeId, setServiceGoalNodeId] = useState<Id>(defaultLoadId);
   const [simulation, setSimulation] = useState<SimulationResult | null>(null);
   const [ledgerVerification, setLedgerVerification] = useState<LedgerVerificationResult | null>(null);
   const [simopsNotice, setSimopsNotice] = useState<{
     tone: 'success' | 'warning' | 'danger';
     text: string;
   } | null>(null);
+  const [switchNotice, setSwitchNotice] = useState<{
+    tone: 'success' | 'danger';
+    text: string;
+  } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
-  const runBackfeedCheck = async (dev = deviceId, pos = desiredPos) => {
-    if (!site) return;
+  const runBackfeedCheck = async (
+    dev = deviceId,
+    pos = desiredPos,
+    goalNodeId = enableServiceGoal ? serviceGoalNodeId : '',
+  ) => {
+    if (!site || !dev) return;
     setBusyKey('sim');
+    setSwitchNotice(null);
     try {
-      const hasR4 = site.snapshot.topology.nodes.some((n) => n.id === 'R4');
+      const validGoal =
+        goalNodeId && site.snapshot.topology.nodes.some((n) => n.id === goalNodeId);
       const res = await callResolver('simulateSwitch', {
         siteId: site.snapshot.siteId,
         actions: [{ deviceId: dev, desiredPosition: pos }],
-        serviceGoal: restoreR4 && hasR4 ? { targetNodeId: 'R4', minEnergizedPorts: 1 } : undefined,
+        serviceGoal: validGoal ? { targetNodeId: goalNodeId, minEnergizedPorts: 1 } : undefined,
       });
       if (res.ok) {
         setSimulation(res.data);
@@ -70,19 +148,57 @@ export function CommandModalView({
     }
   };
 
-  // Auto-run instant simulation on mount when Cmd+K opens ze-cmd-backfeed
+  // Sync dynamic defaults & auto-run simulation when Cmd+K opens ze-cmd-backfeed (ZERO Hall-4 hardcoding!)
   useEffect(() => {
-    if (initialTab === 'backfeed' && site) {
-      const defaultDev =
-        site.snapshot.topology.nodes.find((n) => n.id === 'TB-1')?.id ??
-        switchableDevices[0]?.id;
-      if (defaultDev) {
-        setDeviceId(defaultDev);
-        void runBackfeedCheck(defaultDev, 'CLOSED');
-      }
+    if (!site) return;
+    const nextDev = pickDefaultSwitchDeviceId(site);
+    const nextPos = pickOppositePosition(site, nextDev);
+    const nextLoad = pickPrimaryLoadNodes(site)[0]?.id ?? '';
+    setDeviceId(nextDev);
+    setDesiredPos(nextPos);
+    setServiceGoalNodeId(nextLoad);
+    setEnableServiceGoal(Boolean(nextLoad));
+    if (initialTab === 'backfeed' && nextDev) {
+      void runBackfeedCheck(nextDev, nextPos, nextLoad);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialTab, site?.snapshot.siteId]);
+
+  const handleExecuteSafeActions = async (actionsToRun: SwitchAction[]) => {
+    if (!site || actionsToRun.length === 0) return;
+    setBusyKey('exec-switch');
+    setSwitchNotice(null);
+    try {
+      let stamp = site.snapshot.stamp;
+      let latest: SiteViewPayload | null = null;
+      for (const act of actionsToRun) {
+        const res = await callResolver('operateUnlockedDevice', {
+          siteId: site.snapshot.siteId,
+          deviceId: act.deviceId,
+          desiredPosition: act.desiredPosition,
+          expectedStamp: stamp,
+          commandId: makeCommandId(`cmd-switch-${act.deviceId.toLowerCase()}`),
+        });
+        if (!res.ok) {
+          setSwitchNotice({ tone: 'danger', text: res.message });
+          if (latest) onSiteUpdated(latest);
+          return;
+        }
+        latest = res.data;
+        stamp = res.data.snapshot.stamp;
+      }
+      if (latest) {
+        onSiteUpdated(latest);
+        setSimulation(null);
+        setSwitchNotice({
+          tone: 'success',
+          text: `Executed safe switch: ${actionsToRun.map((a) => `${a.deviceId}→${a.desiredPosition}`).join(', ')} ✓`,
+        });
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   const handleVerifyAuditChain = async () => {
     if (!site) return;
@@ -137,6 +253,59 @@ export function CommandModalView({
   };
 
   const primarySimWitness = selectPrimarySimulationWitness(simulation, deviceId);
+
+  // Dynamically compute miniIncludeNodeIds from simulated device + witness + safeAlternative + blocking permits + load goal
+  const dynamicMiniIncludeNodeIds = useMemo(() => {
+    if (!site) return [];
+    const ids = new Set<Id>();
+    if (deviceId) ids.add(deviceId);
+    if (enableServiceGoal && serviceGoalNodeId) ids.add(serviceGoalNodeId);
+
+    // Direct 1-hop neighbors of simulated device
+    for (const edge of site.snapshot.topology.edges) {
+      if (edge.from.nodeId === deviceId) ids.add(edge.to.nodeId);
+      if (edge.to.nodeId === deviceId) ids.add(edge.from.nodeId);
+    }
+
+    if (primarySimWitness) {
+      for (const nid of primarySimWitness.nodeIds) ids.add(nid);
+    }
+    if (simulation) {
+      for (const bp of simulation.allBlockingPermits) {
+        const p = site.snapshot.permits[bp.permitId];
+        if (p) ids.add(p.scope.targetNodeId);
+        for (const w of bp.witnesses) {
+          for (const nid of w.nodeIds) ids.add(nid);
+        }
+      }
+      if (simulation.safeAlternative) {
+        for (const nid of simulation.safeAlternative.energizedPathNodeIds) ids.add(nid);
+        for (const act of simulation.safeAlternative.actions) ids.add(act.deviceId);
+      }
+    }
+    return Array.from(ids);
+  }, [site, deviceId, enableServiceGoal, serviceGoalNodeId, primarySimWitness, simulation]);
+
+  const selectedGoalNode = candidateLoadNodes.find((n) => n.id === serviceGoalNodeId);
+
+  const canExecSim = Boolean(
+    site &&
+      simulation &&
+      simulation.decision === 'NO_MODELED_CONFLICT' &&
+      simulation.requestedActions.length > 0 &&
+      simulation.requestedActions.every((a) => (site.deviceLocks[a.deviceId]?.lockCount ?? 0) === 0),
+  );
+
+  const canExecAlt = Boolean(
+    site &&
+      simulation?.safeAlternative &&
+      (simulation.safeAlternative.status === 'OPTIMAL' ||
+        simulation.safeAlternative.status === 'FEASIBLE_UNPROVEN') &&
+      simulation.safeAlternative.actions.length > 0 &&
+      simulation.safeAlternative.actions.every(
+        (a) => (site.deviceLocks[a.deviceId]?.lockCount ?? 0) === 0,
+      ),
+  );
 
   if (!site) {
     return (
@@ -225,7 +394,11 @@ export function CommandModalView({
                 className="ze-select"
                 aria-label="Breaker or valve device"
                 value={deviceId}
-                onChange={(e) => setDeviceId(e.target.value)}
+                onChange={(e) => {
+                  const nextDev = e.target.value;
+                  setDeviceId(nextDev);
+                  setDesiredPos(pickOppositePosition(site, nextDev));
+                }}
               >
                 {switchableDevices.map((d) => (
                   <option key={d.id} value={d.id}>
@@ -242,19 +415,36 @@ export function CommandModalView({
                 <option value="CLOSED">→ CLOSED</option>
                 <option value="OPEN">→ OPEN</option>
               </select>
-              <label className="ze-row-wrap">
-                <input
-                  type="checkbox"
-                  checked={restoreR4}
-                  onChange={(e) => setRestoreR4(e.target.checked)}
-                />
-                <span>Goal: Restore Rack R4</span>
-              </label>
+              {candidateLoadNodes.length > 0 && (
+                <div className="ze-row-wrap">
+                  <label className="ze-row-wrap">
+                    <input
+                      type="checkbox"
+                      checked={enableServiceGoal}
+                      onChange={(e) => setEnableServiceGoal(e.target.checked)}
+                    />
+                    <span>Goal: Restore</span>
+                  </label>
+                  <select
+                    className="ze-select"
+                    aria-label="Service restoration load target"
+                    value={serviceGoalNodeId}
+                    disabled={!enableServiceGoal}
+                    onChange={(e) => setServiceGoalNodeId(e.target.value)}
+                  >
+                    {candidateLoadNodes.map((ln) => (
+                      <option key={ln.id} value={ln.id}>
+                        {ln.id} ({ln.label})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <button
                 type="button"
                 className="ze-btn"
                 data-variant="warning"
-                disabled={busyKey === 'sim'}
+                disabled={busyKey === 'sim' || !deviceId}
                 onClick={() => void runBackfeedCheck()}
               >
                 {busyKey === 'sim' ? 'Simulating…' : 'Run Backfeed Check'}
@@ -265,7 +455,11 @@ export function CommandModalView({
                 data-variant="rovo"
                 onClick={() =>
                   void openRovoSafetyOfficer(
-                    `Simulate ${deviceId} -> ${desiredPos} on ${site.snapshot.siteId} and recommend a conflict-free switching path for Rack R4.`,
+                    `Simulate ${deviceId} -> ${desiredPos} on ${site.snapshot.siteId}${
+                      enableServiceGoal && selectedGoalNode
+                        ? ` and recommend a conflict-free switching path to restore ${selectedGoalNode.label} (${selectedGoalNode.id})`
+                        : ''
+                    }.`,
                   )
                 }
               >
@@ -274,12 +468,18 @@ export function CommandModalView({
             </div>
           </section>
 
+          {switchNotice && (
+            <div className="ze-card" data-tone={switchNotice.tone}>
+              <span className="ze-mono">{switchNotice.text}</span>
+            </div>
+          )}
+
           <SchematicCanvas
             site={site}
             selectedNodeId={deviceId}
             simulation={simulation}
             miniFocusNodeId={deviceId}
-            miniIncludeNodeIds={['UPS-B', 'TB-1', 'BA', 'P-201', 'QB', 'BB', 'PDB', 'R4']}
+            miniIncludeNodeIds={dynamicMiniIncludeNodeIds}
           />
 
           {simulation && (
@@ -310,9 +510,24 @@ export function CommandModalView({
               </div>
 
               {simulation.decision === 'NO_MODELED_CONFLICT' && (
-                <p className="ze-help-text">
-                  No modeled backfeed or lockbox conflict in digital-twin snapshot rev {simulation.snapshotRevision}; physical field LOTO verification is still required before actuation.
-                </p>
+                <div className="ze-col">
+                  <p className="ze-help-text">
+                    No modeled backfeed or lockbox conflict in digital-twin snapshot rev {simulation.snapshotRevision}; physical field LOTO verification is still required before actuation.
+                  </p>
+                  {canExecSim && (
+                    <button
+                      type="button"
+                      className="ze-btn ze-btn-sm"
+                      data-variant="success"
+                      disabled={busyKey === 'exec-switch'}
+                      onClick={() => void handleExecuteSafeActions(simulation.requestedActions)}
+                    >
+                      {busyKey === 'exec-switch'
+                        ? 'Executing…'
+                        : `⚡ Execute Safe Switch (${simulation.requestedActions.map((a) => `${a.deviceId}→${a.desiredPosition}`).join(', ')})`}
+                    </button>
+                  )}
+                </div>
               )}
 
               {simulation.decision === 'UNKNOWN' && (
@@ -353,6 +568,21 @@ export function CommandModalView({
                       ({simulation.safeAlternative.energizedPathNodeIds.join(' → ')})
                     </strong>
                     <span className="ze-help-text">{simulation.safeAlternative.summary}</span>
+                    {canExecAlt && (
+                      <button
+                        type="button"
+                        className="ze-btn ze-btn-sm"
+                        data-variant="success"
+                        disabled={busyKey === 'exec-switch'}
+                        onClick={() =>
+                          void handleExecuteSafeActions(simulation.safeAlternative?.actions ?? [])
+                        }
+                      >
+                        {busyKey === 'exec-switch'
+                          ? 'Executing…'
+                          : `⚡ Execute Safe Switch (${simulation.safeAlternative.actions.map((a) => `${a.deviceId}→${a.desiredPosition}`).join(', ')})`}
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div

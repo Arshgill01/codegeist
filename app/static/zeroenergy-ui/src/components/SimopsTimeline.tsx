@@ -3,9 +3,8 @@ import type { SimopsPlan } from '../../../../src/domain/zeroenergy/types';
 import type { SiteViewPayload } from '../../../../src/handlers/resolverContract';
 import { callResolver, makeCommandId, openJiraIssue } from '../bridge';
 
-const START_HORIZON_MIN = 480; // 08:00
-const END_HORIZON_MIN = 960; // 16:00
-const TOTAL_MIN = END_HORIZON_MIN - START_HORIZON_MIN; // 480m
+const DEFAULT_START_MIN = 480; // 08:00
+const DEFAULT_END_MIN = 960; // 16:00
 const LABEL_COL_W = 240;
 const TRACK_W = 600;
 const ROW_H = 48;
@@ -17,9 +16,8 @@ function formatUtcMinute(min: number): string {
   return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}`;
 }
 
-function minuteToTrackX(min: number): number {
-  const clamped = Math.max(START_HORIZON_MIN, Math.min(END_HORIZON_MIN, min));
-  return LABEL_COL_W + ((clamped - START_HORIZON_MIN) / TOTAL_MIN) * TRACK_W;
+function isRestrictedIssueKey(issueKey: string): boolean {
+  return issueKey === '[Restricted Permit]' || issueKey.startsWith('[Restricted');
 }
 
 export interface SimopsTimelineProps {
@@ -41,6 +39,43 @@ export function SimopsTimeline({
 
   const activePlan = previewPlan ?? simopsPlan;
   const permits = useMemo(() => Object.values(snapshot.permits), [snapshot.permits]);
+
+  // Dynamically compute Gantt horizon (default 08:00–16:00, auto-expanding up to 20:00+ when bound permits exceed 16:00)
+  const { startHorizonMin, endHorizonMin, hourTicks } = useMemo(() => {
+    let minStart = DEFAULT_START_MIN;
+    let maxEnd = DEFAULT_END_MIN;
+
+    for (const p of permits) {
+      const s = p.schedule.fixedStart ?? p.schedule.proposedStart;
+      const e = s + p.schedule.durationMinutes;
+      if (s < minStart) minStart = s;
+      if (e > maxEnd) maxEnd = e;
+    }
+    for (const alloc of [...activePlan.before, ...activePlan.after]) {
+      if (alloc.startMinute < minStart) minStart = alloc.startMinute;
+      if (alloc.endMinute > maxEnd) maxEnd = alloc.endMinute;
+    }
+
+    const startHr = Math.max(0, Math.floor(minStart / 60) * 60);
+    const endHr = Math.min(1440, Math.max(DEFAULT_END_MIN, Math.ceil(maxEnd / 60) * 60));
+    const cappedEnd = Math.max(startHr + 60, endHr);
+    const ticks: number[] = [];
+    for (let m = startHr; m <= cappedEnd; m += 60) {
+      ticks.push(m);
+    }
+    return {
+      startHorizonMin: startHr,
+      endHorizonMin: cappedEnd,
+      hourTicks: ticks,
+    };
+  }, [permits, activePlan]);
+
+  const totalMin = Math.max(60, endHorizonMin - startHorizonMin);
+
+  const minuteToTrackX = (min: number): number => {
+    const clamped = Math.max(startHorizonMin, Math.min(endHorizonMin, min));
+    return LABEL_COL_W + ((clamped - startHorizonMin) / totalMin) * TRACK_W;
+  };
 
   // Order rows grouped by zone
   const orderedRows = useMemo(() => {
@@ -119,7 +154,6 @@ export function SimopsTimeline({
   };
 
   const svgHeight = HEADER_H + orderedRows.length * ROW_H + 18;
-  const hourTicks = [480, 540, 600, 660, 720, 780, 840, 900, 960];
 
   return (
     <div className="ze-page-section">
@@ -127,7 +161,9 @@ export function SimopsTimeline({
       <section className="ze-card">
         <div className="ze-row-wrap">
           <div className="ze-col">
-            <h3 className="ze-brand-title">Spatial-Temporal SIMOPS Turnaround Scheduler (08:00–16:00)</h3>
+            <h3 className="ze-brand-title">
+              Spatial-Temporal SIMOPS Turnaround Scheduler ({formatUtcMinute(startHorizonMin)}–{formatUtcMinute(endHorizonMin)})
+            </h3>
             <p className="ze-help-text">
               Exact disjunctive precedence branch-and-bound solver enforcing same/adjacent zone hazard matrices and permit prerequisites without moving active work.
             </p>
@@ -182,7 +218,7 @@ export function SimopsTimeline({
         )}
       </section>
 
-      {/* Hourly Zone SVG Gantt (08:00 - 16:00) */}
+      {/* Dynamic Hourly Zone SVG Gantt */}
       <svg
         viewBox={`0 0 ${LABEL_COL_W + TRACK_W + 24} ${svgHeight}`}
         className="ze-gantt-svg"
@@ -323,7 +359,7 @@ export function SimopsTimeline({
                 x={(wasShifted ? ax : bx) + (wasShifted ? aw : bw) / 2}
                 y={y + 26}
                 textAnchor="middle"
-                fill="#FFFFFF"
+                fill="var(--ze-text-inverse)"
                 fontFamily="var(--ze-font-mono)"
                 fontSize="10"
                 fontWeight="700"
@@ -345,29 +381,35 @@ export function SimopsTimeline({
                 : `Detected Spatial-Temporal & Prerequisite Collisions (${simopsPlan.initialConflicts.length})`}
             </span>
           </div>
-          {simopsPlan.initialConflicts.map((c, idx) => (
-            <div key={`${c.permitA}-${c.permitB}-${idx}`} className="ze-row-wrap">
-              <span className="ze-pill" data-tone={previewPlan ? 'verified' : 'danger'}>
-                {c.kind}
-              </span>
-              <button
-                type="button"
-                className="ze-btn ze-btn-sm"
-                onClick={() => void openJiraIssue(c.issueKeyA)}
-              >
-                {c.issueKeyA} ↗
-              </button>
-              <span>×</span>
-              <button
-                type="button"
-                className="ze-btn ze-btn-sm"
-                onClick={() => void openJiraIssue(c.issueKeyB)}
-              >
-                {c.issueKeyB} ↗
-              </button>
-              <span className="ze-mono">{c.reason}</span>
-            </div>
-          ))}
+          {simopsPlan.initialConflicts.map((c, idx) => {
+            const restrictedA = isRestrictedIssueKey(c.issueKeyA);
+            const restrictedB = isRestrictedIssueKey(c.issueKeyB);
+            return (
+              <div key={`${c.permitA}-${c.permitB}-${idx}`} className="ze-row-wrap">
+                <span className="ze-pill" data-tone={previewPlan ? 'verified' : 'danger'}>
+                  {c.kind}
+                </span>
+                <button
+                  type="button"
+                  className="ze-btn ze-btn-sm"
+                  disabled={restrictedA}
+                  onClick={() => void openJiraIssue(c.issueKeyA)}
+                >
+                  {c.issueKeyA}{restrictedA ? '' : ' ↗'}
+                </button>
+                <span>×</span>
+                <button
+                  type="button"
+                  className="ze-btn ze-btn-sm"
+                  disabled={restrictedB}
+                  onClick={() => void openJiraIssue(c.issueKeyB)}
+                >
+                  {c.issueKeyB}{restrictedB ? '' : ' ↗'}
+                </button>
+                <span className="ze-mono">{c.reason}</span>
+              </div>
+            );
+          })}
         </section>
       )}
     </div>

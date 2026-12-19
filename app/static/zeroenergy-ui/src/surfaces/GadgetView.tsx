@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   BootstrapResponse,
+  DriftAlertSummary,
   SiteViewPayload,
 } from '../../../../src/handlers/resolverContract';
 import {
@@ -15,6 +16,7 @@ export interface GadgetViewProps {
   bootstrap: BootstrapResponse;
   editMode: boolean;
   configuredSiteId?: string;
+  gadgetId?: string;
   onRefresh: () => Promise<void>;
 }
 
@@ -22,10 +24,12 @@ export function GadgetView({
   bootstrap,
   editMode,
   configuredSiteId,
+  gadgetId,
   onRefresh,
 }: GadgetViewProps): React.ReactElement {
   const [selectedSiteId, setSelectedSiteId] = useState<string>(configuredSiteId || 'all');
   const [fetchedSite, setFetchedSite] = useState<SiteViewPayload | null>(null);
+  const [allSiteStates, setAllSiteStates] = useState<Record<string, SiteViewPayload>>({});
   const [saving, setSaving] = useState<boolean>(false);
 
   useEffect(() => {
@@ -35,10 +39,34 @@ export function GadgetView({
   }, [editMode, configuredSiteId]);
 
   const loadSelectedFacilityState = useCallback(async () => {
-    if (editMode || !selectedSiteId || selectedSiteId === 'all') {
+    if (editMode) {
       setFetchedSite(null);
       return;
     }
+
+    if (!selectedSiteId || selectedSiteId === 'all') {
+      setFetchedSite(null);
+      const nextMap: Record<string, SiteViewPayload> = {};
+      if (bootstrap.activeSite) {
+        nextMap[bootstrap.activeSite.snapshot.siteId] = bootstrap.activeSite;
+      }
+      const missingIds = bootstrap.sites
+        .map((s) => s.siteId)
+        .filter((id) => !nextMap[id]);
+      if (missingIds.length > 0) {
+        const results = await Promise.all(
+          missingIds.map((id) => callResolver('getSiteState', { siteId: id }, { silent: true })),
+        );
+        for (const res of results) {
+          if (res.ok) {
+            nextMap[res.data.snapshot.siteId] = res.data;
+          }
+        }
+      }
+      setAllSiteStates(nextMap);
+      return;
+    }
+
     if (bootstrap.activeSite?.snapshot.siteId === selectedSiteId) {
       setFetchedSite(bootstrap.activeSite);
       return;
@@ -49,17 +77,24 @@ export function GadgetView({
     } else {
       setFetchedSite(null);
     }
-  }, [editMode, selectedSiteId, bootstrap.activeSite]);
+  }, [editMode, selectedSiteId, bootstrap.activeSite, bootstrap.sites]);
 
   useEffect(() => {
     void loadSelectedFacilityState();
   }, [loadSelectedFacilityState]);
 
-  // Subscribe to JIRA_DASHBOARD_GADGET_REFRESH in View Mode
+  // Subscribe to JIRA_DASHBOARD_GADGET_REFRESH in View Mode, checking payload.gadgetId if supplied (#9 item 3)
   useEffect(() => {
     if (editMode) return undefined;
     let dispose: (() => void) | undefined;
-    void subscribeForgeEvent('JIRA_DASHBOARD_GADGET_REFRESH', () => {
+    void subscribeForgeEvent('JIRA_DASHBOARD_GADGET_REFRESH', (payload) => {
+      const incomingGadgetId =
+        payload && typeof payload === 'object' && 'gadgetId' in payload
+          ? String((payload as { gadgetId?: unknown }).gadgetId ?? '')
+          : '';
+      if (gadgetId && incomingGadgetId && incomingGadgetId !== gadgetId) {
+        return;
+      }
       void onRefresh().then(() => loadSelectedFacilityState());
     }).then((unsub) => {
       dispose = unsub;
@@ -67,7 +102,7 @@ export function GadgetView({
     return () => {
       dispose?.();
     };
-  }, [editMode, onRefresh, loadSelectedFacilityState]);
+  }, [editMode, gadgetId, onRefresh, loadSelectedFacilityState]);
 
   const metrics = useMemo(() => {
     const isSpecificFacility = selectedSiteId !== 'all';
@@ -85,6 +120,21 @@ export function GadgetView({
     const matchedSummary = isSpecificFacility
       ? bootstrap.sites.find((s) => s.siteId === selectedSiteId)
       : undefined;
+
+    // Collect loaded site payloads for both Single-Site and All-Facilities modes
+    const monitoredPayloads: SiteViewPayload[] = [];
+    if (effectiveSite) {
+      monitoredPayloads.push(effectiveSite);
+    } else if (!isSpecificFacility) {
+      const seen = new Set<string>();
+      for (const s of Object.values(allSiteStates)) {
+        seen.add(s.snapshot.siteId);
+        monitoredPayloads.push(s);
+      }
+      if (bootstrap.activeSite && !seen.has(bootstrap.activeSite.snapshot.siteId)) {
+        monitoredPayloads.push(bootstrap.activeSite);
+      }
+    }
 
     let permitCount = 0;
     let verifiedCount = 0;
@@ -117,28 +167,50 @@ export function GadgetView({
       }
     } else {
       for (const s of bootstrap.sites) {
-        permitCount += s.permitCount;
-        verifiedCount += s.verifiedCount;
-        activeLockCount += s.activeLockCount;
-        hazardCount += s.hazardCount;
-        simopsConflictCount += s.simopsConflictCount;
-        activeEventBlocks += s.revision;
+        const loaded = allSiteStates[s.siteId] ?? (bootstrap.activeSite?.snapshot.siteId === s.siteId ? bootstrap.activeSite : undefined);
+        if (loaded) {
+          const evals = Object.values(loaded.permitEvaluations);
+          permitCount += evals.length;
+          verifiedCount += evals.filter((e) => e.zeroEnergyVerified).length;
+          activeLockCount += Object.values(loaded.snapshot.personalLocks).filter((l) => !l.removedAt).length;
+          hazardCount += evals.filter((e) => e.hasActiveHazard).length;
+          simopsConflictCount += loaded.simopsPlan.initialConflicts.length;
+          activeEventBlocks += loaded.eventCount;
+        } else {
+          permitCount += s.permitCount;
+          verifiedCount += s.verifiedCount;
+          activeLockCount += s.activeLockCount;
+          hazardCount += s.hazardCount;
+          simopsConflictCount += s.simopsConflictCount;
+          activeEventBlocks += s.revision;
+        }
       }
-      headHashShort = bootstrap.sites[0]?.headEventHash.slice(0, 8) ?? '';
+      headHashShort =
+        bootstrap.sites.length === 1 ? (bootstrap.sites[0]?.headEventHash.slice(0, 8) ?? '') : '';
     }
 
-    const alertCount = hazardCount + simopsConflictCount;
+    // Collect trapped-residual readouts AND active Jira workflow drift alerts across ALL monitored payloads
+    const unresolvedResidualReadouts: string[] = [];
+    const driftAlerts: Array<DriftAlertSummary & { siteName: string }> = [];
+    const multiSite = !isSpecificFacility && bootstrap.sites.length > 1;
+
+    for (const payload of monitoredPayloads) {
+      const sitePrefix = multiSite ? `[${payload.snapshot.siteId}] ` : '';
+      for (const rid of payload.proofReachability.unresolvedResidualIds) {
+        const spec = payload.snapshot.topology.residuals.find((r) => r.id === rid);
+        unresolvedResidualReadouts.push(
+          spec ? `${sitePrefix}${rid} @ ${spec.nominalReading} ${spec.unit}` : `${sitePrefix}${rid}`,
+        );
+      }
+      for (const alert of payload.activeDriftAlerts ?? []) {
+        driftAlerts.push({ ...alert, siteName: payload.snapshot.topology.name });
+      }
+    }
+
+    const alertCount = hazardCount + simopsConflictCount + driftAlerts.length;
     const pct = permitCount > 0 ? Math.round((verifiedCount / permitCount) * 100) : 0;
     const allPermitsVerified =
       permitCount > 0 && verifiedCount === permitCount && alertCount === 0;
-
-    // Dynamic residual readout from topology.residuals & proofReachability.unresolvedResidualIds (zero hardcoded PSI!)
-    const unresolvedResidualReadouts = effectiveSite
-      ? effectiveSite.proofReachability.unresolvedResidualIds.map((rid) => {
-          const spec = effectiveSite.snapshot.topology.residuals.find((r) => r.id === rid);
-          return spec ? `${rid} @ ${spec.nominalReading} ${spec.unit}` : rid;
-        })
-      : [];
 
     let topAlert: { tone: 'verified' | 'danger' | 'warning'; text: string };
     if (bootstrap.sites.length === 0) {
@@ -150,6 +222,11 @@ export function GadgetView({
       topAlert = {
         tone: 'warning',
         text: `FACILITY ${selectedSiteId} NOT FOUND`,
+      };
+    } else if (driftAlerts.length > 0) {
+      topAlert = {
+        tone: 'danger',
+        text: `JIRA WORKFLOW DRIFT: ${driftAlerts[0].issueKey}${driftAlerts.length > 1 ? ` (+${driftAlerts.length - 1})` : ''}`,
       };
     } else if (effectiveSite && effectiveSite.simopsPlan.initialConflicts.length > 0) {
       const c = effectiveSite.simopsPlan.initialConflicts[0];
@@ -195,12 +272,16 @@ export function GadgetView({
       alertCount,
       activeEventBlocks,
       headHashShort,
+      multiSite,
+      siteCount: bootstrap.sites.length,
       pct,
       allPermitsVerified,
       topAlert,
       scopeLabel,
+      unresolvedResidualReadouts,
+      driftAlerts,
     };
-  }, [bootstrap, selectedSiteId, fetchedSite]);
+  }, [bootstrap, selectedSiteId, fetchedSite, allSiteStates]);
 
   if (editMode) {
     const handleSaveConfig = async (e: React.FormEvent) => {
@@ -210,6 +291,14 @@ export function GadgetView({
         await submitForgeView({ siteId: selectedSiteId });
       } finally {
         setSaving(false);
+      }
+    };
+
+    const handleCancelEdit = async () => {
+      try {
+        await closeForgeView();
+      } catch {
+        await submitForgeView({ siteId: configuredSiteId || 'all' });
       }
     };
 
@@ -251,7 +340,7 @@ export function GadgetView({
             <button
               type="button"
               className="ze-btn"
-              onClick={() => void closeForgeView()}
+              onClick={() => void handleCancelEdit()}
             >
               Cancel
             </button>
@@ -278,6 +367,25 @@ export function GadgetView({
             {metrics.topAlert.text}
           </span>
         </div>
+
+        {/* Active Jira Workflow Drift Alarm Strip (Single-Site & All-Facilities) */}
+        {metrics.driftAlerts.length > 0 && (
+          <div className="ze-card" data-tone="danger" data-testid="gadget-drift-banner">
+            <strong className="ze-mono">
+              ⚠ JIRA WORKFLOW DRIFT ({metrics.driftAlerts.length}): {metrics.driftAlerts[0].issueKey} — {metrics.driftAlerts[0].summary}
+            </strong>
+          </div>
+        )}
+
+        {/* Active Trapped Residual Strip (when not already the top pill, e.g. alongside SIMOPS/Drift) */}
+        {metrics.unresolvedResidualReadouts.length > 0 &&
+          !metrics.topAlert.text.startsWith('TRAPPED RESIDUAL:') && (
+            <div className="ze-card" data-tone="warning" data-testid="gadget-residual-banner">
+              <span className="ze-mono">
+                TRAPPED RESIDUALS: {metrics.unresolvedResidualReadouts.join(', ')}
+              </span>
+            </div>
+          )}
 
         <div className="ze-gadget-layout">
           {/* 110x110 SVG Readiness Gauge */}
@@ -342,9 +450,9 @@ export function GadgetView({
               className="ze-kpi-card"
               data-status={metrics.alertCount > 0 ? 'danger' : 'verified'}
             >
-              <span className="ze-kpi-label">Backfeed / SIMOPS</span>
+              <span className="ze-kpi-label">Backfeed / SIMOPS / Drift</span>
               <span className="ze-kpi-value">{metrics.alertCount} ALERTS</span>
-              <span className="ze-kpi-meta">Active Hazard Holds</span>
+              <span className="ze-kpi-meta">Active Safety Holds</span>
             </div>
 
             <div className="ze-kpi-card" data-status="neutral">
@@ -353,7 +461,9 @@ export function GadgetView({
               <span className="ze-kpi-meta">
                 {metrics.headHashShort
                   ? `Ledger Head Recorded (#${metrics.headHashShort})`
-                  : 'No Ledger Head'}
+                  : metrics.multiSite
+                    ? `Multi-Site Rollup (${metrics.siteCount} sites)`
+                    : 'No Ledger Head'}
               </span>
             </div>
           </div>

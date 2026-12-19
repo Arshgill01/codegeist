@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import type {
   Hazard,
   Id,
   NormalPhase,
+  Permit,
+  TopologyNode,
 } from '../../../../src/domain/zeroenergy/types';
 import type {
   JiraSearchCandidate,
@@ -14,29 +16,9 @@ import {
   openJiraIssue,
   openJiraJql,
 } from '../bridge';
-
-const NATIVE_JQL_CHIPS: Array<{ label: string; jql: string; tone: 'danger' | 'warning' | 'rovo' }> = [
-  {
-    label: 'issue in zeroEnergyBackfeedHazard()',
-    jql: 'issue in zeroEnergyBackfeedHazard()',
-    tone: 'danger',
-  },
-  {
-    label: 'issue in zeroEnergyUnverifiedIsolation()',
-    jql: 'issue in zeroEnergyUnverifiedIsolation()',
-    tone: 'warning',
-  },
-  {
-    label: 'issue in zeroEnergySharingLock("TB-1")',
-    jql: 'issue in zeroEnergySharingLock("TB-1")',
-    tone: 'rovo',
-  },
-  {
-    label: 'zeLockCount >= 2',
-    jql: 'zeLockCount >= 2',
-    tone: 'rovo',
-  },
-];
+const LazyRunbookAndCertificateModal = lazy(() =>
+  import('./RunbookAndCertificateModal').then((m) => ({ default: m.RunbookAndCertificateModal })),
+);
 
 const ALL_HAZARDS: Hazard[] = [
   'LIVE_ELECTRICAL',
@@ -46,50 +28,133 @@ const ALL_HAZARDS: Hazard[] = [
   'OVERHEAD_LIFT',
 ];
 
+const PREFERRED_BIND_KINDS: ReadonlySet<TopologyNode['kind']> = new Set([
+  'PUMP',
+  'EQUIPMENT',
+  'RACK_LOAD',
+  'CDU',
+  'CHILLER',
+  'PDU',
+  'BUS',
+  'TRANSFORMER',
+]);
+
+function pickDefaultBindNodeId(nodes: TopologyNode[]): Id {
+  const nonSourcePreferred = nodes.find(
+    (n) => n.sourcePorts.length === 0 && PREFERRED_BIND_KINDS.has(n.kind),
+  );
+  if (nonSourcePreferred) return nonSourcePreferred.id;
+  const nonSourceAny = nodes.find((n) => n.sourcePorts.length === 0);
+  if (nonSourceAny) return nonSourceAny.id;
+  return nodes[0]?.id ?? '';
+}
+
 export interface PermitsTabProps {
   site: SiteViewPayload;
   onSiteUpdated: (next: SiteViewPayload) => void;
+  onOpenRunbookModal?: (targetNodeId: Id, permitId?: Id) => void;
 }
 
 export function PermitsTab({
   site,
   onSiteUpdated,
+  onOpenRunbookModal,
 }: PermitsTabProps): React.ReactElement {
-  const { snapshot, permitEvaluations, liveJiraIssues } = site;
+  const { snapshot, permitEvaluations, liveJiraIssues, deviceLocks } = site;
   const permits = useMemo(() => Object.values(snapshot.permits), [snapshot.permits]);
+
+  // Dynamically derive top locked device for zeroEnergySharingLock(...) JQL chip — NEVER hardcode "TB-1"!
+  const topLockedDeviceId = useMemo(() => {
+    const lockedSorted = Object.values(deviceLocks)
+      .filter((dl) => dl.lockCount > 0)
+      .sort((a, b) => {
+        if (b.activePermitIds.length !== a.activePermitIds.length) {
+          return b.activePermitIds.length - a.activePermitIds.length;
+        }
+        if (b.lockCount !== a.lockCount) return b.lockCount - a.lockCount;
+        const aIsTie = snapshot.topology.nodes.find((n) => n.id === a.deviceId)?.kind === 'TIE_BREAKER' ? 1 : 0;
+        const bIsTie = snapshot.topology.nodes.find((n) => n.id === b.deviceId)?.kind === 'TIE_BREAKER' ? 1 : 0;
+        if (bIsTie !== aIsTie) return bIsTie - aIsTie;
+        return a.deviceId.localeCompare(b.deviceId);
+      });
+    if (lockedSorted[0]) return lockedSorted[0].deviceId;
+    const firstLockable = snapshot.topology.nodes.find((n) => n.device?.lockable);
+    if (firstLockable) return firstLockable.id;
+    const firstDevice = snapshot.topology.nodes.find((n) => Boolean(n.device));
+    return firstDevice?.id ?? '';
+  }, [deviceLocks, snapshot.topology.nodes]);
+
+  const nativeJqlChips = useMemo(() => {
+    const chips: Array<{ label: string; jql: string; tone: 'danger' | 'warning' | 'rovo' }> = [
+      {
+        label: 'issue in zeroEnergyBackfeedHazard()',
+        jql: 'issue in zeroEnergyBackfeedHazard()',
+        tone: 'danger',
+      },
+      {
+        label: 'issue in zeroEnergyUnverifiedIsolation()',
+        jql: 'issue in zeroEnergyUnverifiedIsolation()',
+        tone: 'warning',
+      },
+    ];
+    if (topLockedDeviceId) {
+      chips.push({
+        label: `issue in zeroEnergySharingLock("${topLockedDeviceId}")`,
+        jql: `issue in zeroEnergySharingLock("${topLockedDeviceId}")`,
+        tone: 'rovo',
+      });
+    }
+    chips.push({
+      label: 'zeLockCount >= 2',
+      jql: 'zeLockCount >= 2',
+      tone: 'rovo',
+    });
+    return chips;
+  }, [topLockedDeviceId]);
 
   const [bindModalOpen, setBindModalOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [candidates, setCandidates] = useState<JiraSearchCandidate[]>([]);
   const [searching, setSearching] = useState<boolean>(false);
   const [bindIssueKey, setBindIssueKey] = useState<string>('');
-  const [bindNodeId, setBindNodeId] = useState<Id>(snapshot.topology.nodes[0]?.id ?? 'P-201');
+  const [bindNodeId, setBindNodeId] = useState<Id>(() =>
+    pickDefaultBindNodeId(snapshot.topology.nodes),
+  );
   const [bindHazards, setBindHazards] = useState<Hazard[]>(['LIVE_ELECTRICAL']);
   const [bindStartHour, setBindStartHour] = useState<number>(12);
   const [bindDurationMin, setBindDurationMin] = useState<number>(60);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [inlineRunbookPermit, setInlineRunbookPermit] = useState<Permit | null>(null);
 
-  // Debounced Jira Issue search inside Bind Modal
+  // Reset bindNodeId whenever facility changes so it always defaults to a valid non-source equipment node
+  useEffect(() => {
+    setBindNodeId(pickDefaultBindNodeId(snapshot.topology.nodes));
+  }, [snapshot.siteId, snapshot.topology.nodes]);
+
+  // Debounced Jira Issue search inside Bind Modal (bindIssueKey deliberately omitted so candidate clicks don't re-fetch!)
   useEffect(() => {
     if (!bindModalOpen) return undefined;
+    let cancelled = false;
     const timer = setTimeout(() => {
       setSearching(true);
       void callResolver('searchJiraIssues', {
         query: searchQuery,
         projectKey: snapshot.projectKey,
       }).then((res) => {
+        if (cancelled) return;
         setSearching(false);
         if (res.ok) {
           setCandidates(res.data);
-          if (!bindIssueKey && res.data[0]) {
-            setBindIssueKey(res.data[0].issueKey);
-          }
+          setBindIssueKey((prev) => prev || res.data[0]?.issueKey || '');
         }
       });
     }, 240);
-    return () => clearTimeout(timer);
-  }, [bindModalOpen, searchQuery, snapshot.projectKey, bindIssueKey]);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [bindModalOpen, searchQuery, snapshot.projectKey]);
 
   const toggleHazard = (hz: Hazard) => {
     setBindHazards((prev) =>
@@ -100,7 +165,7 @@ export function PermitsTab({
   const handleBindSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanKey = bindIssueKey.trim().toUpperCase();
-    if (!cleanKey) return;
+    if (!cleanKey || !bindNodeId) return;
     setBusyKey('bind');
     setErrorText(null);
     try {
@@ -166,7 +231,7 @@ export function PermitsTab({
       <section className="ze-card">
         <div className="ze-row-wrap">
           <div className="ze-col">
-            <h3 className="ze-brand-title">Native Forge JQL Functions & Indexed Entity Properties</h3>
+            <h3 className="ze-brand-title">Native Forge JQL Functions &amp; Indexed Entity Properties</h3>
             <p className="ze-help-text">
               1-click launch into Jira Issue Navigator powered by <code>jira:jqlFunction</code> and <code>com.zeroenergy.permit</code> search aliases.
             </p>
@@ -182,7 +247,7 @@ export function PermitsTab({
         </div>
 
         <div className="ze-row-wrap">
-          {NATIVE_JQL_CHIPS.map((chip) => (
+          {nativeJqlChips.map((chip) => (
             <button
               key={chip.jql}
               type="button"
@@ -208,8 +273,8 @@ export function PermitsTab({
           <thead>
             <tr>
               <th>Jira Permit</th>
-              <th>Summary & Live Status</th>
-              <th>Equipment & Zone</th>
+              <th>Summary &amp; Live Status</th>
+              <th>Equipment &amp; Zone</th>
               <th>Hazards</th>
               <th>OSHA Permit State</th>
               <th>Locks</th>
@@ -295,6 +360,19 @@ export function PermitsTab({
                   </td>
                   <td>
                     <div className="ze-row-wrap">
+                      <button
+                        type="button"
+                        className="ze-btn ze-btn-sm"
+                        onClick={() => {
+                          if (onOpenRunbookModal) {
+                            onOpenRunbookModal(permit.scope.targetNodeId, permit.id);
+                          } else {
+                            setInlineRunbookPermit(permit);
+                          }
+                        }}
+                      >
+                        📋 Tag
+                      </button>
                       {permit.phase === 'ZERO_ENERGY_VERIFIED' && (
                         <button
                           type="button"
@@ -373,7 +451,7 @@ export function PermitsTab({
 
             <div className="ze-form-field">
               <label className="ze-field-label" htmlFor="ze-issue-search">
-                Search Jira Issues (`asUser()` Picker + JQL)
+                Search Jira Issues (<code>asUser()</code> Picker + JQL)
               </label>
               <input
                 id="ze-issue-search"
@@ -381,7 +459,7 @@ export function PermitsTab({
                 className="ze-input"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search by key or summary (e.g. DC-188, capacitor, CDU)…"
+                placeholder="Search by key or summary (e.g. OPS-188, capacitor, pump)…"
               />
             </div>
 
@@ -414,7 +492,7 @@ export function PermitsTab({
                   className="ze-input ze-mono"
                   value={bindIssueKey}
                   onChange={(e) => setBindIssueKey(e.target.value)}
-                  placeholder="DC-188"
+                  placeholder="OPS-188"
                   required
                 />
               </div>
@@ -503,6 +581,26 @@ export function PermitsTab({
             </div>
           </form>
         </div>
+      )}
+
+      {inlineRunbookPermit && (
+        <Suspense
+          fallback={
+            <div className="ze-modal-backdrop">
+              <div className="ze-modal">
+                <div className="ze-skeleton-block" />
+              </div>
+            </div>
+          }
+        >
+          <LazyRunbookAndCertificateModal
+            site={site}
+            targetNodeId={inlineRunbookPermit.scope.targetNodeId}
+            permit={inlineRunbookPermit}
+            initialTab="certificate"
+            onClose={() => setInlineRunbookPermit(null)}
+          />
+        </Suspense>
       )}
     </div>
   );
