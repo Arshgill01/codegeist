@@ -572,7 +572,7 @@ export function TopologyEditor({
             disabled={busy || !topology.verified}
             onClick={() => void handleRebaselinePermits()}
           >
-            🔄 Re-baseline Active Permits
+            Re-baseline Active Permits
           </button>
         </div>
       )}
@@ -650,7 +650,7 @@ export function TopologyEditor({
                   disabled={busy || !topology.verified}
                   onClick={() => void handleRebaselinePermits()}
                 >
-                  🔄 Re-baseline Active Permits
+                  Re-baseline Active Permits
                 </button>
               )}
             </div>

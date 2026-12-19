@@ -82,6 +82,8 @@ export interface DriftAlertSummary {
 }
 
 export interface SiteViewPayload {
+  failedOutboxCount?: number;
+  evaluatedAt?: string;
   snapshot: SiteSnapshot;
   observedReachability: ReachabilityResult;
   proofReachability: ReachabilityResult;
@@ -471,7 +473,7 @@ export type ResolverMethodName = keyof ResolverMethodMap;
 
 export interface ResolverMethodMap {
   getBootstrap: { req: { projectKey?: string; issueKey?: string; siteId?: Id }; res: BootstrapResponse };
-  getSiteState: { req: { siteId: Id }; res: SiteViewPayload };
+  getSiteState: { req: { siteId: Id; includeOutbox?: boolean }; res: SiteViewPayload };
   seedPresetSite: { req: SeedPresetRequest; res: SeedPresetResponse };
   cleanupExampleSite: { req: CleanupSiteRequest; res: CleanupSiteResponse };
   searchJiraIssues: { req: { query: string; projectKey?: string }; res: JiraSearchCandidate[] };

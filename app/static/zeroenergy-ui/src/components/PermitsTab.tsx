@@ -2,7 +2,7 @@ import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import type {
   Hazard,
   Id,
-  NormalPhase,
+
   Permit,
   TopologyNode,
 } from '../../../../src/domain/zeroenergy/types';
@@ -12,7 +12,7 @@ import type {
 } from '../../../../src/handlers/resolverContract';
 import {
   callResolver,
-  makeCommandId,
+
   openJiraIssue,
   openJiraJql,
 } from '../bridge';
@@ -58,9 +58,9 @@ export interface PermitsTabProps {
 export function PermitsTab({
   site,
   onSiteUpdated,
-  onOpenRunbookModal,
+
 }: PermitsTabProps): React.ReactElement {
-  const { snapshot, permitEvaluations, liveJiraIssues, deviceLocks } = site;
+  const { snapshot, deviceLocks } = site;
   const permits = useMemo(() => Object.values(snapshot.permits), [snapshot.permits]);
 
   // Dynamically derive top locked device for zeroEnergySharingLock(...) JQL chip — NEVER hardcode "TB-1"!
@@ -204,231 +204,30 @@ export function PermitsTab({
     }
   };
 
-  const handlePhaseTransition = async (permitId: Id, targetPhase: NormalPhase) => {
-    setBusyKey(`phase-${permitId}`);
-    setErrorText(null);
-    try {
-      const res = await callResolver('transitionPermitPhase', {
-        siteId: snapshot.siteId,
-        permitId,
-        targetPhase,
-        expectedStamp: snapshot.stamp,
-        commandId: makeCommandId('phase'),
-      });
-      if (res.ok) {
-        onSiteUpdated(res.data);
-      } else {
-        setErrorText(res.message);
-      }
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  return (
-    <div className="ze-page-section">
-      {/* Native Forge JQL Chips */}
-      <section className="ze-card">
-        <div className="ze-row-wrap">
-          <div className="ze-col">
-            <h3 className="ze-brand-title">Native Forge JQL Functions &amp; Indexed Entity Properties</h3>
-            <p className="ze-help-text">
-              1-click launch into Jira Issue Navigator powered by <code>jira:jqlFunction</code> and <code>com.zeroenergy.permit</code> search aliases.
-            </p>
-          </div>
-          <button
-            type="button"
-            className="ze-btn"
-            data-variant="primary"
-            onClick={() => setBindModalOpen(true)}
-          >
-            + Bind Existing Jira Ticket
-          </button>
-        </div>
-
-        <div className="ze-row-wrap">
-          {nativeJqlChips.map((chip) => (
-            <button
-              key={chip.jql}
-              type="button"
-              className="ze-btn ze-btn-sm ze-mono"
-              data-variant={chip.tone === 'danger' ? 'danger' : chip.tone === 'warning' ? 'warning' : 'rovo'}
-              onClick={() => void openJiraJql(chip.jql)}
-            >
-              {chip.label} ↗
-            </button>
-          ))}
-        </div>
-      </section>
-
-      {errorText && (
-        <div className="ze-card" data-tone="danger">
-          <span className="ze-mono">{errorText}</span>
-        </div>
-      )}
-
-      {/* Bound Permits Table */}
-      <div className="ze-table-wrap">
-        <table className="ze-table">
-          <thead>
-            <tr>
-              <th>Jira Permit</th>
-              <th>Summary &amp; Live Status</th>
-              <th>Equipment &amp; Zone</th>
-              <th>Hazards</th>
-              <th>OSHA Permit State</th>
-              <th>Locks</th>
-              <th>Zero-Energy</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {permits.map((permit) => {
-              const ev = permitEvaluations[permit.id];
-              const live =
-                liveJiraIssues[permit.jiraIssueId] ?? liveJiraIssues[permit.issueKey];
-              const unavailable = !live || !live.accessible;
-              const isRestrictedLabel = permit.issueKey.startsWith('[Restricted');
-
-              return (
-                <tr key={permit.id}>
-                  <td>
-                    <button
-                      type="button"
-                      className="ze-btn ze-btn-sm ze-mono"
-                      disabled={unavailable || isRestrictedLabel}
-                      onClick={() => void openJiraIssue(permit.issueKey)}
-                    >
-                      {permit.issueKey} {!unavailable && !isRestrictedLabel ? '↗' : ''}
-                    </button>
-                  </td>
-                  <td>
-                    <div className="ze-col">
-                      <span>{permit.summary}</span>
-                      <div className="ze-row-wrap">
-                        {unavailable ? (
-                          <span
-                            className="ze-pill"
-                            data-tone="danger"
-                            data-testid={`permit-unavailable-${permit.id}`}
-                          >
-                            UNAVAILABLE ({live?.errorCode ?? '403/404'})
-                          </span>
-                        ) : (
-                          <span className="ze-pill" data-tone="verified">
-                            Jira: {live.statusName}
-                          </span>
-                        )}
-                        {permit.isExample && <span className="ze-pill">EXAMPLE</span>}
-                      </div>
-                    </div>
-                  </td>
-                  <td className="ze-mono">
-                    {permit.scope.targetNodeId} · {permit.scope.zoneIds.join(', ')}
-                  </td>
-                  <td>
-                    <div className="ze-row-wrap">
-                      {permit.scope.hazards.map((hz) => (
-                        <span key={hz} className="ze-pill" data-tone={hz === 'HOT_WORK' ? 'danger' : 'warning'}>
-                          {hz}
-                        </span>
-                      ))}
-                    </div>
-                  </td>
-                  <td>
-                    <span
-                      className="ze-pill"
-                      data-tone={
-                        ev?.effectiveState === 'BACKFEED_BLOCKED'
-                          ? 'danger'
-                          : ev?.zeroEnergyVerified
-                            ? 'verified'
-                            : 'warning'
-                      }
-                    >
-                      {ev?.effectiveState ?? permit.phase}
-                    </span>
-                  </td>
-                  <td className="ze-mono">🔒 {ev?.lockCount ?? 0}</td>
-                  <td>
-                    <span
-                      className="ze-pill"
-                      data-tone={ev?.zeroEnergyVerified ? 'verified' : 'warning'}
-                    >
-                      {ev?.zeroEnergyVerified ? '0.0 VERIFIED ✓' : 'UNVERIFIED'}
-                    </span>
-                  </td>
-                  <td>
-                    <div className="ze-row-wrap">
-                      <button
-                        type="button"
-                        className="ze-btn ze-btn-sm"
-                        onClick={() => {
-                          if (onOpenRunbookModal) {
-                            onOpenRunbookModal(permit.scope.targetNodeId, permit.id);
-                          } else {
-                            setInlineRunbookPermit(permit);
-                          }
-                        }}
-                      >
-                        📋 Tag
-                      </button>
-                      {permit.phase === 'ZERO_ENERGY_VERIFIED' && (
-                        <button
-                          type="button"
-                          className="ze-btn ze-btn-sm"
-                          data-variant="success"
-                          disabled={busyKey === `phase-${permit.id}`}
-                          onClick={() => void handlePhaseTransition(permit.id, 'WORK_ACTIVE')}
-                        >
-                          Start Work
-                        </button>
-                      )}
-                      {permit.phase === 'WORK_ACTIVE' && (
-                        <button
-                          type="button"
-                          className="ze-btn ze-btn-sm"
-                          data-variant="warning"
-                          disabled={busyKey === `phase-${permit.id}`}
-                          onClick={() =>
-                            void handlePhaseTransition(permit.id, 'CLEARANCE_REQUESTED')
-                          }
-                        >
-                          Request Clearance
-                        </button>
-                      )}
-                      {permit.phase === 'CLEARANCE_REQUESTED' && (
-                        <button
-                          type="button"
-                          className="ze-btn ze-btn-sm"
-                          data-variant="primary"
-                          disabled={
-                            busyKey === `phase-${permit.id}` ||
-                            !ev?.canTransitionTo.RESTORED.allowed
-                          }
-                          title={ev?.canTransitionTo.RESTORED.reasons.join('; ') || 'Mark restored'}
-                          onClick={() => void handlePhaseTransition(permit.id, 'RESTORED')}
-                        >
-                          Mark Restored
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="ze-btn ze-btn-sm"
-                        disabled={busyKey === `unbind-${permit.id}`}
-                        onClick={() => void handleUnbind(permit.id)}
-                      >
-                        Unbind
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-
+  const [failed,setFailed]=useState(0);
+  const [confirm,setConfirm]=useState<string>();
+  useEffect(()=>{
+    let active=true;
+    void callResolver('getSiteState',{siteId:snapshot.siteId,includeOutbox:true}).then(r=>{
+     if(active&&r.ok&&r.data.snapshot.stamp===snapshot.stamp)setFailed(r.data.failedOutboxCount??0);
+    });
+    return ()=>{active=false};
+  },[snapshot.siteId,snapshot.stamp]);
+  return (<div className="ze-page-section"><h2>Permit management</h2>
+   {failed>0&&<button disabled={!!busyKey} onClick={async()=>{
+    setBusyKey('sync');
+    const r=await callResolver('reconcilePendingOutbox',{siteId:snapshot.siteId});
+    if(r.ok){setFailed(r.data.stillFailingCount);setErrorText(r.data.syncedCount+' synced · '+r.data.stillFailingCount+' outstanding')}
+    setBusyKey(null);
+   }}>Re-sync Jira · {failed}</button>}
+   <button className="primary" onClick={()=>setBindModalOpen(true)}>Bind existing Jira ticket</button>
+   {errorText&&<p role="status">{errorText}</p>}
+   {permits.map(p=><div className="ruled" key={p.id}>{p.issueKey.startsWith('[')?'[Restricted Permit]':<>
+   <button className="text" onClick={()=>openJiraIssue(p.issueKey)}>{p.issueKey} · {p.scope.targetNodeId}</button>
+   <p>{p.summary}</p><small>{p.phase} · {p.scope.hazards.join(' · ')}</small>
+   <div className="ze-row-wrap"><button onClick={()=>setInlineRunbookPermit(p)}>Runbook &amp; tag</button>
+   <button disabled={!!busyKey} onClick={()=>confirm===p.id?handleUnbind(p.id):setConfirm(p.id)}>{confirm===p.id?'Confirm unbind':'Unbind'}</button></div></>}</div>)}
+   <details><summary>Jira issue searches</summary>{nativeJqlChips.map(chip=><button key={chip.jql} onClick={()=>openJiraJql(chip.jql)}>{chip.label}</button>)}</details>
       {/* Bind Existing Jira Ticket Modal */}
       {bindModalOpen && (
         <div

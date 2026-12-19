@@ -1,10 +1,9 @@
-import React, { useMemo } from 'react';
 import type { Id, Permit } from '../../../../src/domain/zeroenergy/types';
 import type {
-  BootstrapResponse,
+
   SiteViewPayload,
 } from '../../../../src/handlers/resolverContract';
-import { navigateToStudio, openRovoSafetyOfficer } from '../bridge';
+
 
 export interface IssueContextLozengeView {
   label: string;
@@ -72,130 +71,19 @@ export function resolveFrontendIssueContextLozenge(
   return { label: 'ISOLATING', tone: 'inprogress' };
 }
 
-export interface IssueContextViewProps {
-  bootstrap: BootstrapResponse;
-  issueKey: string;
-}
-
-export function IssueContextView({
-  bootstrap,
-  issueKey,
-}: IssueContextViewProps): React.ReactElement {
-  const site = bootstrap.activeSite;
-  const permit = useMemo(() => {
-    if (!site) return undefined;
-    if (bootstrap.boundPermitForIssue?.permitId) {
-      const p = site.snapshot.permits[bootstrap.boundPermitForIssue.permitId];
-      if (
-        p &&
-        (p.issueKey === issueKey ||
-          !Object.values(site.snapshot.permits).some((x) => x.issueKey === issueKey))
-      ) {
-        return p;
-      }
-    }
-    return Object.values(site.snapshot.permits).find((p) => p.issueKey === issueKey);
-  }, [site, bootstrap.boundPermitForIssue, issueKey]);
-
-  if (!site || !permit) {
-    return (
-      <div className="ze-surface-compact">
-        <div className="ze-context-card">
-          <span className="ze-pill">NOT BOUND</span>
-          <span className="ze-help-text">
-            Issue {issueKey} has no active ZeroEnergy LOTO permit binding.
-          </span>
-          <button
-            type="button"
-            className="ze-btn ze-btn-sm"
-            onClick={() => void navigateToStudio()}
-          >
-            Open Studio ↗
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  const ev = site.permitEvaluations[permit.id];
-  const targetNode = site.snapshot.topology.nodes.find(
-    (n) => n.id === permit.scope.targetNodeId,
-  );
-  const lozenge = resolveFrontendIssueContextLozenge(site, permit);
-  const permitDriftAlert = (site.activeDriftAlerts ?? []).find(
-    (a) => a.permitId === permit.id || a.issueKey === permit.issueKey,
-  );
-
-  return (
-    <div className="ze-surface-compact">
-      <div className="ze-context-card" data-testid="issue-context-card">
-        <div className="ze-row">
-          <span className="ze-mono">{permit.issueKey}</span>
-          <span className="ze-pill" data-tone={lozenge.tone}>
-            {lozenge.label}
-          </span>
-        </div>
-
-        {permitDriftAlert && (
-          <div className="ze-card" data-tone="danger">
-            <span className="ze-help-text ze-mono">
-              ⚠ Drift: {permitDriftAlert.summary}
-            </span>
-          </div>
-        )}
-
-        <div className="ze-kv-list">
-          <span className="ze-kv-key">Equipment</span>
-          <span className="ze-kv-val">
-            {permit.scope.targetNodeId} ({targetNode?.kind ?? 'NODE'})
-          </span>
-
-          <span className="ze-kv-key">Zone</span>
-          <span className="ze-kv-val">{permit.scope.zoneIds.join(', ') || '—'}</span>
-
-          <span className="ze-kv-key">Group Locks</span>
-          <span className="ze-kv-val">🔒 {ev?.lockCount ?? 0} Active</span>
-
-          <span className="ze-kv-key">0.0 Metered</span>
-          <span className="ze-kv-val">
-            {ev?.zeroEnergyVerified ? 'VERIFIED ✓' : `Pending (${ev?.missingMeterIds.join(', ') || 'Bleed'})`}
-          </span>
-
-          <span className="ze-kv-key">Audit Hash</span>
-          <span className="ze-kv-val" title={site.headEventHash}>
-            {site.headEventHash.slice(0, 12)}…
-          </span>
-        </div>
-
-        {ev && ev.blockingReasons.length > 0 && (
-          <div className="ze-card" data-tone="warning">
-            <span className="ze-help-text">{ev.blockingReasons[0]}</span>
-          </div>
-        )}
-
-        <div className="ze-row-wrap">
-          <button
-            type="button"
-            className="ze-btn ze-btn-sm"
-            data-variant="primary"
-            onClick={() => void navigateToStudio(site.snapshot.projectKey)}
-          >
-            Open Studio ↗
-          </button>
-          <button
-            type="button"
-            className="ze-btn ze-btn-sm"
-            data-variant="rovo"
-            onClick={() =>
-              void openRovoSafetyOfficer(
-                `Check zero-energy verification, residual bleed, and shared Group Lockbox locks for ${permit.issueKey} (${permit.scope.targetNodeId}).`,
-              )
-            }
-          >
-            ✦ Ask Rovo
-          </button>
-        </div>
-      </div>
-    </div>
-  );
+import type {BootstrapResponse} from '../../../../src/handlers/resolverContract';
+import {navigateToStudio} from '../bridge';
+import {permitStatus,scopedResiduals,restricted} from '../components/evidence';
+import {checkBleedUnderPressure} from '../../../../src/domain/zeroenergy/runbook';
+export function IssueContextView({bootstrap,issueKey}:{bootstrap:BootstrapResponse;issueKey:string}){
+ const site=bootstrap.activeSite,p=site&&Object.values(site.snapshot.permits).find(v=>v.issueKey===issueKey);
+ if(!site||!p||restricted(p))return <button onClick={()=>navigateToStudio()}>No permit linked · Bind in Studio</button>;
+ const e=site.permitEvaluations[p.id];
+ const status=permitStatus(site,p);
+ const lozenge=resolveFrontendIssueContextLozenge(site,p).label;
+ const vents=scopedResiduals(site,p).filter(r=>e?.unresolvedResidualIds.includes(r.id)).flatMap(r=>r.bleedDeviceIds).filter(id=>site.snapshot.observations[id]?.position==='CLOSED');
+ const vent=vents.length&&!vents.some(id=>checkBleedUnderPressure(site.snapshot,id).blocked)&&!e.missingIsolators.length;
+ return <button className="list-row context" onClick={()=>navigateToStudio(site.snapshot.projectKey)}><b data-rank={status.rank}>{lozenge}</b>
+ <span>{p.scope.targetNodeId} · {status.rank<=2?'Blocked · ':''}{status.label} {status.rank===2?e.unresolvedResidualIds.join(', '):''}</span>
+ <span>Next: {vent&&status.rank===2?'vent '+vents.join(', ')+', then 0.0 at '+e.missingMeterIds.join(', '):status.next}</span></button>
 }

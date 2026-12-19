@@ -632,6 +632,7 @@ export class SafetyCommandService {
       headEventHash: head.eventHash,
       eventCount: head.revision,
       activeDriftAlerts,
+      evaluatedAt: ts,
       residualDecay: residualDecayStatuses(snapshot, Date.parse(ts)),
     });
   }
@@ -712,12 +713,18 @@ export class SafetyCommandService {
     };
   }
 
-  async getSiteState(req: { siteId: Id }): Promise<SiteViewPayload> {
+  async getSiteState(req: { siteId: Id; includeOutbox?: boolean }): Promise<SiteViewPayload> {
     const loaded = await this.store.loadSiteSnapshot(req.siteId);
     if (!loaded) {
       throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
     }
-    return this.buildSiteView(loaded.snapshot, loaded.head);
+    const view = await this.buildSiteView(loaded.snapshot, loaded.head);
+    if (req.includeOutbox) {
+      const listings = await this.store.listOutboxRecords(req.siteId, OUTBOX_RECONCILE_LIMIT);
+      view.failedOutboxCount = listings.filter(({ record }) =>
+        record.status === 'SYNC_FAILED' || record.status === 'SYNC_CONFLICT').length;
+    }
+    return view;
   }
 
   async seedPresetSite(req: SeedPresetRequest): Promise<SeedPresetResponse> {
