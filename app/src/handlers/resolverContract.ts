@@ -250,6 +250,7 @@ export interface ResolveDraftRequest {
   action: 'APPLY' | 'DISMISS';
   expectedStamp: string;
   commandId: Id;
+  confirmedActionCount?: number;
 }
 
 // --- Wave 0 Frozen Moonshot RPC Contracts ---

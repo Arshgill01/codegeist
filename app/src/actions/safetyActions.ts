@@ -377,6 +377,7 @@ export function createSafetyActionHandlers(
       const primaryWitness =
         pickPrimaryWitness(Array.isArray(sim.newlyExposedPermits) ? sim.newlyExposedPermits : []) ??
         pickPrimaryWitness(blockingPermits);
+      const bleedBlowoutHazards = Array.isArray(sim.bleedBlowoutHazards) ? sim.bleedBlowoutHazards : [];
 
       const safeAlternative = sim.safeAlternative;
       const hasFeasibleAlternative =
@@ -398,7 +399,7 @@ export function createSafetyActionHandlers(
         decision: ensureString(sim.decision, 'UNKNOWN'),
         blockingPermitCount: blockingPermits.length,
         blockingIssueKeys,
-        witnessPath: formatWitnessPath(primaryWitness),
+        witnessPath: formatWitnessPath(primaryWitness) || (bleedBlowoutHazards[0]?.witness ?? []).join(' -> '),
         alternativeDeviceId,
         alternativePath,
         snapshotRevision: ensureNumber(sim.snapshotRevision, 0),
@@ -419,6 +420,7 @@ export function createSafetyActionHandlers(
               ? permit.witnesses.map(formatWitnessPath).filter(Boolean)
               : [],
           })),
+          bleedBlowoutHazards,
           safeAlternative: safeAlternative ?? null,
         },
       };
@@ -694,6 +696,9 @@ export function createSafetyActionHandlers(
       }
       const actions = Array.isArray(result.draft?.payload?.actions) ? (result.draft!.payload.actions as SwitchAction[]) : [];
       const executable = result.draft?.payload?.advisoryOnly === false && actions.length > 0;
+      const signOff = actions.length > 1
+        ? `a human must individually attest all ${actions.length} steps (confirmedActionCount = ${actions.length}) when signing off in ZeroEnergy Studio`
+        : 'a human must sign off (Apply) in ZeroEnergy Studio';
       return {
         staged: true,
         draftId: ensureString(result.draft?.id, ''),
@@ -701,7 +706,7 @@ export function createSafetyActionHandlers(
         reason: ensureString(
           result.reason,
           executable
-            ? 'Executable SAFE_RESTORATION draft re-verified by Algorithm C and staged; a human must sign off (Apply) in ZeroEnergy Studio to execute it live.'
+            ? `Executable SAFE_RESTORATION draft re-verified by Algorithm C and staged; ${signOff} to execute it live.`
             : 'Remediation draft staged for human review in ZeroEnergy Studio (no Jira tickets or physical locks modified).',
         ),
         executable,
