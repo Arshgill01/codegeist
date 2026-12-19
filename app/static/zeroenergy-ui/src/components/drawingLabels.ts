@@ -10,12 +10,12 @@ import type {Drawing} from './SchematicCanvas';
 // badges stay the same size even as the world zoom changes.
 type Box={x:number;y:number;w:number;h:number};
 type Placement={x:number;y:number;leader?:Point};
-export type LabelTone='crisis'|'trapped';
-export type LineKind='id'|'role'|'rating'|'crisis'|'trapped';
+export type LabelTone='crisis'|'trapped'|'restored';
+export type LineKind='id'|'role'|'rating'|'crisis'|'trapped'|'restored';
 export type Label=Placement&{lines:string[];kinds:LineKind[];w:number;h:number;tone?:LabelTone;idBelow?:boolean};
 type Scene={
  t:Topology;site:Drawing;z:number;stretch:number;now:number;routes:Route[];taps:Point[];
- lanes:Point[][][];trace:Point[][];comparison:boolean;selected?:string;path?:string[];certificate?:IsolationCertificate;
+ lanes:Point[][][];trace:Point[][];compTrace?:Point[][];comparison:boolean;restoredNodeId?:string;selected?:string;path?:string[];certificate?:IsolationCertificate;
  mono:string;
 };
 
@@ -45,12 +45,20 @@ function obstacle(n:TopologyNode,z:number,angle:number):Box{
  return {x,y,w:(angle%180?b:a)*z+1,h:(angle%180?a:b)*z+1};
 }
 
-function statusFor(n:TopologyNode,{site,z,now}:Scene):StatusInfo|undefined{
+function statusFor(n:TopologyNode,{site,z,now,comparison,restoredNodeId}:Scene):StatusInfo|undefined{
  const {snapshot:s,observedReachability:obs}=site;
  const position=s.observations[n.id]?.position;
  if(n.kind==='RACK_LOAD'){
   const liveCount=obs.energizedPorts.filter(p=>p.nodeId===n.id).length;
   const totalCount=Math.max(1,n.ports.length);
+  if(comparison&&restoredNodeId===n.id){
+   const restoredCount=Math.min(totalCount,Math.max(1,liveCount+1));
+   return {
+    text:`RESTORED · ${restoredCount}/${totalCount} FEEDS`,
+    compact:`RESTORED · ${restoredCount}/${totalCount}`,
+    tone:'restored',
+   };
+  }
   if(liveCount===0){
    return {
     text:`BLACKOUT · 0/${totalCount} FEEDS`,
@@ -140,6 +148,7 @@ export function drawingLabels(scene:Scene){
  const live=new Set(site.observedReachability.energizedEdgeIds);
  for(const {edge,points} of routes)segment(points,live.has(edge.id)?1.25:.75);
  for(const points of trace)segment(points,2);
+ for(const points of scene.compTrace??[])segment(points,2);
  for(const lane of lanes)for(const points of lane)segment(points,1.5);
  for(const [a,b] of taps)busy.push({x:a*z,y:b*z,w:3,h:3});
  const zoneLabels:Map<string,ZoneLabelPlacement>=computeZoneLabelPlacements(t.zones,z,measure);
@@ -225,11 +234,16 @@ export function drawingLabels(scene:Scene){
   if(position&&!position.leader&&!position.x&&position.y<-30)position.leader=[0,position.y+8];
   if(position)badges.set(n.id,position);
  }
+ const compHops=(scene.compTrace??[]).map(points=>{
+  const p=longest(points);
+  busy.push({x:p.x*z,y:p.y*z,w:6,h:6});
+  return p;
+ });
  const hops=trace.map(points=>{
   const p=longest(points),vertical=Math.abs(p.angle)===90;
   const origin={x:p.x*z,y:p.y*z,w:6,h:6};
   busy.push(origin);
-  const location=!scene.comparison?place(origin,10,10,vertical?[[16,0],[-16,0]]:[[0,-16],[0,16]]):undefined;
+  const location=place(origin,10,10,vertical?[[16,0],[-16,0]]:[[0,-16],[0,16]],0,scene.comparison?0:120);
   return {...p,location};
  });
  const labels=new Map<string,Label>(),missing:string[]=[];
@@ -245,7 +259,7 @@ export function drawingLabels(scene:Scene){
   const angle=rotation(t,n);
   const status=statusFor(n,scene);
   const role=equipmentRole(t.id,n);
-  const statusKind:LineKind=status?.tone==='crisis'?'crisis':status?.tone==='trapped'?'trapped':'rating';
+  const statusKind:LineKind=status?.tone==='crisis'?'crisis':status?.tone==='trapped'?'trapped':status?.tone==='restored'?'restored':'rating';
   const rawOptions:Array<{lines:string[];kinds:LineKind[];radius:number}>=[];
 
   if(n.id===scene.selected&&z>=1.25){
@@ -295,13 +309,13 @@ export function drawingLabels(scene:Scene){
   const idSize=z<.9?11:12;
   for(const opt of rawOptions){
    const {lines,kinds,radius}=opt;
-   const w=Math.max(...lines.map((l,i)=>measure(l,i?11:idSize,kinds[i]==='id'?650:kinds[i]==='crisis'||kinds[i]==='trapped'?600:500)))/2+.5;
+   const w=Math.max(...lines.map((l,i)=>measure(l,i?11:idSize,kinds[i]==='id'?650:kinds[i]==='crisis'||kinds[i]==='trapped'||kinds[i]==='restored'?600:500)))/2+.5;
    const h=lines.length*7+.5;
    const candidates=slots(n,origin,w,h,z,stretch,angle);
    const position=place(origin,w,h,candidates,lines.length,radius);
    if(position){
     const idBelow=lines.length>1&&!nearest(origin,position.x,position.y-7*(lines.length-1));
-    const hasStatusLine=kinds.includes('crisis')||kinds.includes('trapped');
+    const hasStatusLine=kinds.includes('crisis')||kinds.includes('trapped')||kinds.includes('restored');
     labels.set(n.id,{...position,lines,kinds,w,h,tone:hasStatusLine?status?.tone:undefined,idBelow});
     break;
    }
@@ -317,5 +331,5 @@ export function drawingLabels(scene:Scene){
   const found=place(origin,halfW,9,[[0,-14],[0,14],[16,0],[-16,0]]);
   return found&&{...found,anchor,tag,w:halfW+1.5};
  });
- return {labels,missing,tags,hops,badges,zoneLabels};
+ return {labels,missing,tags,hops,compHops,badges,zoneLabels};
 }

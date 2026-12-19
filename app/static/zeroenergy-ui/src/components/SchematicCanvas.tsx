@@ -90,9 +90,14 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
   window.addEventListener('keydown',handler);
   return ()=>window.removeEventListener('keydown',handler);
  });
- const selectedPath=comparison?.energizedPathNodeIds??witness?.nodeIds;
- const edges=comparison?.energizedEdgeIds??witness?.physicalEdgeIds;
- const parts=useMemo(()=>selectedPath?orderedRoute(routes,selectedPath,edges).map(p=>comparison?offsetRoute(p,5/z):p):[],[routes,selectedPath,edges,comparison,z]);
+ const witnessNodes=witness?.nodeIds;
+ const witnessEdges=witness?.physicalEdgeIds;
+ const witnessParts=useMemo(()=>witnessNodes?orderedRoute(routes,witnessNodes,witnessEdges):[],[routes,witnessNodes,witnessEdges]);
+ const compNodes=comparison?.energizedPathNodeIds;
+ const compEdges=comparison?.energizedEdgeIds;
+ const compParts=useMemo(()=>compNodes?orderedRoute(routes,compNodes,compEdges).map(p=>offsetRoute(p,5/z)):[],[routes,compNodes,compEdges,z]);
+ const restoredNodeId=compNodes?.at(-1);
+ const selectedPath=useMemo(()=>[...(compNodes??[]),...(witnessNodes??[])],[compNodes,witnessNodes]);
  const lanes=useMemo(()=>proofRoutes(routes,certificate,z),[routes,certificate,z]);
  const [lane,selectLane]=useState<number>();
  useLayoutEffect(()=>selectLane(undefined),[certificate?.proofDigest]);
@@ -104,8 +109,8 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
  const taps=useMemo(()=>junctions.filter(([a,b])=>routes.some(r=>r.points.slice(1).some(([u,v],i)=>{
    const [c,d]=r.points[i];return a>=Math.min(c,u)&&a<=Math.max(c,u)&&b>=Math.min(d,v)&&b<=Math.max(d,v);
  }))),[junctions,routes]);
- const {labels,missing:unplaced,tags,hops,badges,zoneLabels}=useMemo(()=>drawingLabels({t,site,z,stretch,now,routes,taps,lanes,trace:parts,comparison:!!comparison,selected,path:selectedPath,certificate,mono}),
-  [t,site,z,stretch,now,routes,taps,lanes,parts,comparison,selected,selectedPath,certificate,mono]);
+ const {labels,missing:unplaced,tags,hops,compHops,badges,zoneLabels}=useMemo(()=>drawingLabels({t,site,z,stretch,now,routes,taps,lanes,trace:witnessParts,compTrace:compParts,comparison:!!comparison,restoredNodeId,selected,path:selectedPath.length?selectedPath:undefined,certificate,mono}),
+  [t,site,z,stretch,now,routes,taps,lanes,witnessParts,compParts,comparison,restoredNodeId,selected,selectedPath,certificate,mono]);
  useLayoutEffect(()=>{
   const root=svg.current!;
   if(root.closest('[data-motion=reduced]')||matchMedia('(prefers-reduced-motion: reduce)').matches)return;
@@ -120,7 +125,7 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
    return animation;
   });
   return ()=>animations.forEach(animation=>animation.cancel());
- },[parts,reveal]);
+ },[witnessParts,compParts,comparison,reveal]);
  const world='translate('+x+' '+y+') scale('+z+')';
  const current=focus&&t.nodes.some(n=>n.id===focus)?focus:t.nodes[0]?.id;
  const compact=w<560;
@@ -198,12 +203,19 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
    <rect className="label-plate proof-plate" x={tag.x-tag.w} y={tag.y-7.5} width={tag.w*2} height="15" rx="2.5"/>
    <text x={tag.x} y={tag.y+4} fontSize="11">{tag.tag}</text></g>}</g>;
  })}
- {parts.map((points,i)=>{const p=hops[i];return <g className={comparison?'comparison':'witness'} data-from={selectedPath?.[i]} data-to={selectedPath?.[i+1]} key={(selectedPath?.join('/')??'')+i}>
- <path className="trace" d={pathData(points)}/>{!comparison&&<path className="sweep" d={pathData(points)} pathLength="100"/>}
- <g transform={'translate('+p.x+' '+p.y+') scale('+1/z+')'}>
- <path transform={'rotate('+p.angle+')'} d={comparison?'M-3 -3V3M3 -3V3':'M-6 -5L6 0L-6 5Z'} className="arrow"/>
- {p.location&&<><line className="leader" x2={p.location.leader?.[0]} y2={p.location.leader?.[1]}/>
- <g transform={`translate(${p.location.x} ${p.location.y})`}><circle r="9"/><text y="4" fontSize="11">{i+1}</text></g></>}</g></g>})}
+ {witnessParts.map((points,i)=>{const p=hops[i];if(!p)return null;
+  const ghost=!!comparison;
+  return <g className={ghost?(p.location?'witness witness-ghost':'witness-ghost'):'witness'} data-from={witnessNodes?.[i]} data-to={witnessNodes?.[i+1]} key={'w-'+(witnessNodes?.join('/')??'')+i}>
+  <path className="trace" d={pathData(points)}/>{!ghost&&<path className="sweep" d={pathData(points)} pathLength="100"/>}
+  <g transform={'translate('+p.x+' '+p.y+') scale('+1/z+')'}>
+  <path transform={'rotate('+p.angle+')'} d="M-6 -5L6 0L-6 5Z" className="arrow"/>
+  {p.location&&<><line className="leader" x2={p.location.leader?.[0]} y2={p.location.leader?.[1]}/>
+  <g transform={`translate(${p.location.x} ${p.location.y})`}><circle r="9"/><text y="4" fontSize="11">{i+1}</text></g></>}</g></g>;})}
+ {compParts.map((points,i)=>{const p=compHops[i];if(!p)return null;
+  return <g className="comparison" data-from={compNodes?.[i]} data-to={compNodes?.[i+1]} key={'c-'+(compNodes?.join('/')??'')+i}>
+  <path className="trace" d={pathData(points)}/><path className="sweep" d={pathData(points)} pathLength="100"/>
+  <g transform={'translate('+p.x+' '+p.y+') scale('+1/z+')'}>
+  <path transform={'rotate('+p.angle+')'} d="M-6 -5L6 0L-6 5Z" className="arrow"/></g></g>;})}
  {t.nodes.map(n=>{
   const {x,y}=n.layout,o=s.observations[n.id], count=deviceLocks[n.id]?.lockCount??0;
   const held=Object.values(s.equipmentLocks).some(l=>!l.removedAt&&l.deviceId===n.id);
@@ -211,7 +223,9 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
   const active=selected===n.id;
   const label=labels.get(n.id);
   const badge=badges.get(n.id);
-  const traced=selectedPath?.includes(n.id);
+  const onCompPath=compNodes?.includes(n.id);
+  const onWitnessPath=witnessNodes?.includes(n.id);
+  const traceKind=onCompPath?'comparison':onWitnessPath?'witness':undefined;
   const name=equipmentHeading(n)+' · '+(ground(n)?groundStatus(o?.position):human(o?.position??n.kind))+' · '+plural(count,'personal lock');
   const side=26*z+5;
   const bar=pathData(busPoints(n,stretch).map(([a,b])=>[a-x,b-y]));
@@ -219,10 +233,11 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
   const meter=t.meters.find(m=>m.nodeId===n.id);
   const evidence=meter&&s.meters[meter.id]?.at(-1);
   const dc=ground(n)||n.ports.some(p=>p.carrier==='ELECTRICAL_DC')||n.kind==='METER_POINT'&&n.ports[0]?.carrier.startsWith('ELECTRICAL');
-  const isBlackout=n.kind==='RACK_LOAD'&&obs.energizedPorts.filter(p=>p.nodeId===n.id).length===0;
+  const isRestored=!!comparison&&restoredNodeId===n.id&&n.kind==='RACK_LOAD';
+  const isBlackout=!isRestored&&n.kind==='RACK_LOAD'&&obs.energizedPorts.filter(p=>p.nodeId===n.id).length===0;
   const isTrapped=t.residuals.some(r=>r.reservoir.nodeId===n.id&&obs.unresolvedResidualIds.includes(r.id));
-  const crisis=isBlackout?'blackout':isTrapped?'trapped':undefined;
-  return <g key={n.id} data-node={n.id} data-kind={n.kind} data-crisis={crisis} data-proof={cuts?.includes(n.id)?'cut':chosen?.nodeIds.includes(n.id)?'path':undefined} data-trace={traced?(comparison?'comparison':'witness'):undefined} transform={'translate('+x+' '+y+')'} className="equipment" role={preview?undefined:'button'} aria-label={name} tabIndex={preview?undefined:current===n.id?0:-1}
+  const crisis=isRestored?'restored':isBlackout?'blackout':isTrapped?'trapped':undefined;
+  return <g key={n.id} data-node={n.id} data-kind={n.kind} data-crisis={crisis} data-proof={cuts?.includes(n.id)?'cut':chosen?.nodeIds.includes(n.id)?'path':undefined} data-trace={traceKind} transform={'translate('+x+' '+y+')'} className="equipment" role={preview?undefined:'button'} aria-label={name} tabIndex={preview?undefined:current===n.id?0:-1}
     onKeyDown={e=>{
      if(e.key==='Enter'||e.key===' '){e.preventDefault();onSelect?.(n.id);return}
      const direction:Record<string,Point>={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]};
@@ -245,7 +260,7 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
    {label.lines.map((line,j)=>{
     const row=label.idBelow?(j||label.lines.length)-1:j;
     const kind=label.kinds[j];
-    const lineClass=kind==='id'?'tag-id':kind==='crisis'?'rating crisis-text':kind==='trapped'?'rating trapped-text':kind==='role'?'rating role-text':'rating';
+    const lineClass=kind==='id'?'tag-id':kind==='crisis'?'rating crisis-text':kind==='trapped'?'rating trapped-text':kind==='restored'?'rating restored-text':kind==='role'?'rating role-text':'rating';
     return <text className={lineClass} key={j} y={4+14*row-(label.lines.length-1)*7} fontSize={j||z<.9?11:12}>{line}</text>;
    })}
   </g>}
@@ -258,7 +273,7 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
   <b>P{lane+1} · Cut {cuts?.join(', ')}</b> · {chosen.portKeys.join(' → ')}
  </div>}
  {hud&&<div className={'hud '+(hudTone??'')}>{hud}</div>}
- {(missing.length>0 || (selectedPath&&selectedPath.length>1&&!parts.length))?<div className="drawing-warning">Route unavailable {missing.join(', ')}</div>:
+ {(missing.length>0 || ((witnessNodes&&witnessNodes.length>1&&!witnessParts.length)||(compNodes&&compNodes.length>1&&!compParts.length)))?<div className="drawing-warning">Route unavailable {missing.join(', ')}</div>:
   !!unplaced.length&&<div className="drawing-warning">Zoom in to read {unplaced.join(', ')}</div>}
  {!preview&&<div className="tools">{(['fit','zoomOut','zoomIn'] as const).map((name,i)=><button key={name} aria-label={['Fit','Zoom out','Zoom in'][i]} title={['Fit (F)','Zoom out','Zoom in'][i]} onClick={()=>i?zoom(i===2?1.15:1/1.15):setCamera(auto)}><Icon name={name}/></button>)}</div>}
  {!smallPreview&&<div className="title-block">

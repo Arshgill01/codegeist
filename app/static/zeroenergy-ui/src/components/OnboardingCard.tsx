@@ -4,7 +4,7 @@ import {computeAllDeviceLocks} from '../../../../src/domain/zeroenergy/lockbox';
 import {evaluateReachability} from '../../../../src/domain/zeroenergy/reachability';
 import {SchematicCanvas} from './SchematicCanvas';
 import {Mark} from './icons';
-import React, { useState,useMemo } from 'react';
+import React, { useEffect, useState, useMemo } from 'react';
 import type { PresetId } from '../../../../src/domain/zeroenergy/types';
 import type {
   CompatibleProjectInfo,
@@ -92,16 +92,45 @@ export function OnboardingCard({
   onSiteReady,
   onCancel,
 }: OnboardingCardProps): React.ReactElement {
+  const [lazyProjects, setLazyProjects] = useState<CompatibleProjectInfo[] | null>(null);
+  const [lazyNotes, setLazyNotes] = useState<string[] | null>(null);
+  const effectiveProjects = compatibleProjects.length > 0 ? compatibleProjects : (lazyProjects ?? []);
+  const effectiveNotes = compatibleProjects.length > 0 ? filteredProjectNotes : (lazyNotes ?? filteredProjectNotes);
+
   const [selectedProjectKey, setSelectedProjectKey] = useState<string>(
-    compatibleProjects.find(p=>p.key===defaultProjectKey)?.key || compatibleProjects[0]?.key || '',
+    effectiveProjects.find(p=>p.key===defaultProjectKey)?.key || effectiveProjects[0]?.key || '',
   );
   const [blueprint, setBlueprint] = useState<PresetId>('hall-4');
   const [seeding, setSeeding] = useState<boolean>(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
-  const selectedProject = compatibleProjects.find((p) => p.key === selectedProjectKey);
-  const skippedProjectNotes = filteredProjectNotes.filter(isSkippedProjectNote);
-  const activeProjectNotes = filteredProjectNotes.filter((note) => !isSkippedProjectNote(note));
+  useEffect(() => {
+    if (compatibleProjects.length > 0 || lazyProjects !== null) return;
+    let active = true;
+    void (callResolver as (m: string, req: Record<string, unknown>, opt?: { silent?: boolean }) => Promise<{
+      ok: boolean;
+      data?: { compatibleProjects?: CompatibleProjectInfo[]; filteredProjectNotes?: string[] };
+    }>)('listCompatibleProjects', {}, { silent: true }).then((res) => {
+      if (!active) return;
+      if (res.ok && Array.isArray(res.data?.compatibleProjects)) {
+        const list = res.data.compatibleProjects;
+        setLazyProjects(list);
+        setLazyNotes(res.data.filteredProjectNotes ?? []);
+        setSelectedProjectKey((prev) => prev || list.find((p) => p.key === defaultProjectKey)?.key || list[0]?.key || '');
+      } else {
+        setLazyProjects([]);
+      }
+    }).catch(() => {
+      if (active) setLazyProjects([]);
+    });
+    return () => {
+      active = false;
+    };
+  }, [compatibleProjects.length, lazyProjects, defaultProjectKey]);
+
+  const selectedProject = effectiveProjects.find((p) => p.key === selectedProjectKey);
+  const skippedProjectNotes = effectiveNotes.filter(isSkippedProjectNote);
+  const activeProjectNotes = effectiveNotes.filter((note) => !isSkippedProjectNote(note));
 
   const handleLaunch = async (choice:BlueprintChoice) => {
     const cleanProjectKey = selectedProjectKey.trim().toUpperCase();
@@ -227,10 +256,10 @@ export function OnboardingCard({
  ['process-200','Process Unit 200','A failed-open bypass exposes the pump even with the inlet shut.',3],
  ['microgrid-500','Substation 500','Closing the battery tie could backfeed a line crew through the step-up transformer.',3]];
  return <main className="onboard"><aside><div className="ze-row"><Mark/><h2>ZeroEnergy</h2>{onCancel&&<button disabled={seeding} onClick={onCancel}>Back</button>}</div>
- <label>Jira project<select value={selectedProjectKey} onChange={e=>setSelectedProjectKey(e.target.value)}>{compatibleProjects.map(p=><option key={p.key} value={p.key}>{p.key} · {p.name}</option>)}</select></label>
+ <label>Jira project<select value={selectedProjectKey} onChange={e=>setSelectedProjectKey(e.target.value)}>{effectiveProjects.map(p=><option key={p.key} value={p.key}>{p.key} · {p.name}</option>)}</select></label>
  {activeProjectNotes.map((n,i)=><p key={i}>{formatSkippedProjectNote(n)}</p>)}
- {!!skippedProjectNotes.length&&<details open={!compatibleProjects.length}><summary>Skipped projects · {skippedProjectNotes.length}</summary>{skippedProjectNotes.map((n,i)=><p key={i}>{formatSkippedProjectNote(n)}</p>)}</details>}
- {!compatibleProjects.length&&<><p>Choose a Jira project where you can create issues.</p><button onClick={openCreateJiraProject}>Open Jira projects</button></>}
+ {!!skippedProjectNotes.length&&<details open={!effectiveProjects.length}><summary>Skipped projects · {skippedProjectNotes.length}</summary>{skippedProjectNotes.map((n,i)=><p key={i}>{formatSkippedProjectNote(n)}</p>)}</details>}
+ {!effectiveProjects.length&&<><p>Choose a Jira project where you can create issues.</p><button onClick={openCreateJiraProject}>Open Jira projects</button></>}
  <h3>Choose an incident</h3>
  {options.map(([id,label,description,count])=><button key={id} disabled={seeding} className="list-row" aria-pressed={blueprint===id} onClick={()=>setBlueprint(id)}><b><span>{label}</span><small>{count} issues</small></b><span>{description}</span></button>)}
  {selectedProject&&<p>Creates {Object.keys(drawing.snapshot.permits).length} example issues in {selectedProjectKey}.<br/>Remove via More → Reset Demo Site.</p>}

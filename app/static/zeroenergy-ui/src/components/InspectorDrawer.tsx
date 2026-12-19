@@ -61,7 +61,7 @@ function LockboxStrip({site,filterDeviceId,onPreviewMop}:{site:SiteViewPayload;f
  </section>;
 }
 
-export function InspectorDrawer({site,user,update,nodeId,permitId,select,simulate,showProof}:{site:SiteViewPayload;user:CurrentUserInfo;update:(v:SiteViewPayload)=>void;nodeId?:string;permitId?:string;select:(id?:string,p?:string)=>void;simulate:(id:string)=>void;showProof:(c?:IsolationCertificate)=>void}){
+export function InspectorDrawer({site,user,update,nodeId,permitId,select,simulate,restoreLoad,showProof}:{site:SiteViewPayload;user:CurrentUserInfo;update:(v:SiteViewPayload)=>void;nodeId?:string;permitId?:string;select:(id?:string,p?:string)=>void;simulate:(id:string)=>void;restoreLoad?:(id:string)=>void;showProof:(c?:IsolationCertificate)=>void}){
  const s=site.snapshot;
  const record=useRecording(site,update);
  const [previewTarget,setPreviewTarget]=useState<{targetNodeId:string;permit?:Permit}>();
@@ -89,6 +89,16 @@ export function InspectorDrawer({site,user,update,nodeId,permitId,select,simulat
  {!node&&site.activeDriftAlerts?.map(a=><button className="list-row hazard" key={a.eventSequence} onClick={()=>select(a.equipmentId,a.permitId)}>Drift · {a.issueKey} · {prose(a.summary)}</button>)}
  {!node&&<LockboxStrip site={site} onPreviewMop={mopAction}/>}
  {node&&<><p>{ground(node)?'Grounding switch':human(node.kind)}{node.ratedLabel?' · '+units(node.ratedLabel):''}</p>
+ {node.kind==='RACK_LOAD'&&(()=>{
+  const liveFeeds=site.observedReachability.energizedPorts.filter(port=>port.nodeId===node.id).length;
+  const totalFeeds=Math.max(1,node.ports.length);
+  return <>
+   <b className={liveFeeds===0?'hazard':liveFeeds<totalFeeds?'elec':'verified'}>
+    {liveFeeds===0?`BLACKOUT · 0/${totalFeeds} feeds energized`:liveFeeds<totalFeeds?`Degraded · ${liveFeeds}/${totalFeeds} feeds energized`:`Full redundancy · ${liveFeeds}/${totalFeeds} feeds energized`}
+   </b>
+   {liveFeeds<totalFeeds&&restoreLoad&&<button type="button" className="primary" onClick={()=>restoreLoad(node.id)}>Find Safe Power Restoration Route</button>}
+  </>;
+ })()}
  {obs&&<b>{ground(node)?groundStatus(obs.position):human(obs.position)} {obs.fault!=='NONE'?human(obs.fault):''}</b>}
  {node.device&&<><p>{node.device.approvedIsolationDevice?'Approved isolator':node.kind==='BLEED_VALVE'?'Discharge device':'Control only'} · {node.device.procedureId}</p>
  <button className="primary" onClick={()=>simulate(node.id)}>Simulate operating</button>

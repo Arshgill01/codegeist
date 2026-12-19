@@ -108,6 +108,7 @@ export function PermitStepper({site,permit:p,user,update,showProof}:Props) {
  const {busy,write,failure}=record;
  const [modal,setModal]=useState<'handover'|'e3'|'print'>();
  const [barriers,setBarriers]=useState<1|2>(1);
+ const [proofVisible,setProofVisible]=useState(true);
  const [result,setPlan]=useState<IsolationPlan>();
  const [planError,setPlanError]=useState('');
  const plan=result&&result.snapshotRevision===s.revision&&result.topologyHash===s.topologyHash&&result.targetNodeId===p.scope.targetNodeId&&result.minBarriers===barriers?result:undefined;
@@ -143,7 +144,7 @@ export function PermitStepper({site,permit:p,user,update,showProof}:Props) {
   });
   return ()=>{current=false};
  },[step,barriers,s.siteId,s.stamp,p.id]);
- useEffect(()=>{showProof?.(step===0?cert:undefined);return ()=>showProof?.(undefined)},[step,cert,showProof]);
+ useEffect(()=>{showProof?.(proofVisible?cert:undefined);return ()=>showProof?.(undefined)},[proofVisible,cert,showProof]);
  if(!e||restricted(p))return <p>Evidence unavailable</p>;
  const notCleared=p.phase!=='RESTORED';
  const holds=pendingReturnToWorkHolds(s,user.accountId);
@@ -164,7 +165,10 @@ export function PermitStepper({site,permit:p,user,update,showProof}:Props) {
  const evidence=meterChecks(site,p,now);
  const summary=[isolators.join(', ')||'Review scope',plural(e.lockCount,'personal lock'),decay.map(d=>`${d.r.id} · ${d.label}`).join('\n')||'None in scope',e.missingMeterIds.length?e.missingMeterIds.join(', ')+' due':e.zeroEnergyVerified?'Evidence accepted':'Review coverage',p.phase==='WORK_ACTIVE'?'Active':'Jira gate',plural(claims.length,'claim'),p.phase==='RESTORED'?'Recorded':'After clearance'];
  return <section className="stepper">
- <small>OSHA 1910.147(d)–(e) · {p.scope.procedureId}</small>
+ <div className="ze-row stepper-top">
+  <small>OSHA 1910.147(d)–(e) · {p.scope.procedureId}</small>
+  {showProof&&cert&&cert.k!==null&&<button type="button" className="proof-toggle" aria-pressed={proofVisible} onClick={()=>setProofVisible(v=>!v)}>Show Menger Proof Lanes ({cert.k>1?`P1..P${cert.k}`:'P1'})</button>}
+ </div>
  {unacknowledged?.map(h=><p className="hazard" key={h.id}>E3 return-to-work hold · {h.absentHolderDisplayName} · acknowledgement pending</p>)}
  <ReturnHolds {...{site,user,record}}/>
  {failure&&!failure.meterId&&<p className="hazard" role="alert">{prose(failure.error.message)}</p>}

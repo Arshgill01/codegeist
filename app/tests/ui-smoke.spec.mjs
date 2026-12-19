@@ -512,7 +512,7 @@ async function checkDrawing(page,count,context) {
       if(['PV-INV','CB-LOAD'].includes(id)&&b.top>=point.y)errors.push(`${id} not above device`);
       if(['R4','CRIT-LOAD'].includes(id)&&b.top<=point.y)errors.push(`${id} not below device`);
       const status=el.querySelector('.nameplate').textContent;
-      if(id==='R4'&&!/BLACKOUT.*0\/2|0 feeds.*Blackout/i.test(status))errors.push('Missing recorded blackout');
+      if(id==='R4'&&!/BLACKOUT.*0\/2|RESTORED.*1\/2|0 feeds.*Blackout/i.test(status))errors.push('Missing recorded blackout');
       if(id==='PLC-ESTOP'&&!status.includes('Control only'))errors.push('Missing control-only label');
       if(id==='BY'&&!status.includes('Failed open'))errors.push('Missing bypass fault');
       if(el.dataset.kind==='ACCUMULATOR'&&!/TRAPPED|Trapped|Discharging/.test(status))errors.push(`Missing reading at ${id}`);
@@ -664,6 +664,8 @@ async function checkKeyboard(page){
   }
   await press('Escape');
   await page.locator('[aria-label=More]:focus').waitFor();
+  await press('Tab');
+  await focused('.incident-strip .beat-pill');
   await press('Tab');
   await focused('[data-node=UA]');
   await press('ArrowRight');
@@ -883,7 +885,8 @@ async function runSmoke() {
          await page.setViewportSize({width,height});
          await checkDrawing(page,count,`${id} ${width}x${height}`);
          const box=await page.locator('.ze-canvas-stage').boundingBox();
-         assert.equal(box.y,48);
+         const strip=await page.locator('.incident-strip').boundingBox();
+         assert.equal(box.y,48+(strip?.height??0));
          assert.equal(box.width,width<760?width:width-Math.max(300,Math.min(360,width*.25)));
          assert.equal((await page.locator('.time').boundingBox()).height,56);
          assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);

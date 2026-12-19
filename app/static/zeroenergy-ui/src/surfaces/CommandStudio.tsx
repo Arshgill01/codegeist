@@ -66,6 +66,10 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  const [syncNote,setSyncNote]=useState('');
  const [reveal,showReveal]=useState(!!created&&!created.blank);
  const [draftInfo,setDraftInfo]=useState(false);
+ const [missionOpen,setMissionOpen]=useState(true);
+ const [activeBeat,setActiveBeat]=useState<number>();
+ const [beatCursor,setBeatCursor]=useState(0);
+ const [mopHint,setMopHint]=useState(false);
  const [rovo,watch]=useState(0);
  const ledger=useLedger(site);
  const sequence=time&&'sequence'in time?time.sequence:undefined;
@@ -160,7 +164,7 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
   setBusy(false);
  }
  function clear(){
-  setImpact(undefined);setCompare(false);setReview(undefined);setRepair(undefined);setCert(undefined);setArrange(false);setMenu(false);setDraftInfo(false);setPreviewDraft(undefined);
+  setImpact(undefined);setCompare(false);setReview(undefined);setRepair(undefined);setCert(undefined);setArrange(false);setMenu(false);setDraftInfo(false);setPreviewDraft(undefined);setMopHint(false);
  }
  function select(id?:string,p?:string){setNode(id);setPermit(p);sheet(p?2:id?1:0);setReview(undefined);setRepair(undefined)}
  function choose(next:Lens,actions?:SwitchAction[]){
@@ -214,9 +218,9 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  const zones=collision?.kind==='SPATIAL_HAZARD'&&schedule&&schedule.minute>=collision.overlapStartMinute!&&schedule.minute<collision.overlapEndMinute!?collision.zonePair:undefined;
  const blowout=sim.result?.bleedBlowoutHazards?.[0];
  const affected=sim.result?.allBlockingPermits.length??0;
- const hudTone=compare?'focus':bar?bar.breachedPermitIds.length?'hazard':'elec':
+ const hudTone=compare&&alt?'verified':bar?bar.breachedPermitIds.length?'hazard':'elec':
   sim.result?.decision==='BLOCKED'?'hazard':sim.result?.decision==='NO_MODELED_CONFLICT'?'verified':'elec';
- const hud=sandbox&&queue.length?compare&&alt?`Comparison · ${alt.actions[0].deviceId} · ${alt.energizedPathNodeIds.at(-1)}`:
+ const hud=sandbox&&queue.length?compare&&alt?`Safe Restore · Close ${alt.actions[0].deviceId} → ${alt.energizedPathNodeIds.at(-1)} · 0 locks`:
   ['What-if',sim.error?'Unavailable':verdict(sim.result),blowout&&!affected?blowout.bleedDeviceId:queue.at(-1)?.deviceId,
    affected?plural(affected,'permit'):blowout?blowout.carrier.startsWith('ELECTRICAL')?'Bolted ground':'Open bleed':undefined].filter(Boolean).join(' · '):
   bar?`N−1 · ${bar.deviceId} · ${plural(bar.breachedPermitIds.length,'permit')}`:undefined;
@@ -247,6 +251,45 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
   setBusy(false);setRepair(undefined);
  }
  const {clock,start}=horizon(site,simopsPreview);
+ const presetKey=s.topology.id.startsWith('hall-4')?'hall-4':s.topology.id.startsWith('process-200')?'process-200':s.topology.id.startsWith('microgrid-500')?'microgrid-500':undefined;
+ const missionMeta=presetKey==='hall-4'?{
+  summary:'INCIDENT · AI GPU Rack R4 Blackout (0/2 Feeds) · 3 RFCs Locked on Bus A & Pump P-201',
+  beats:['1. Test TB-1 Shortcut (Blocked)','2. Compare & Restore via QB','3. 4-Path Menger Proof & Bleed A4','4. Repair SIMOPS & Audit MOP'],
+  targetLoad:'R4',proofTarget:'P-201',
+ }:presetKey==='process-200'?{
+  summary:'INCIDENT · Failed-Open Bypass BY Exposes Pump P1 · Dual Steam/HC Residuals Trapped',
+  beats:['1. Test Bypass Exposure (Blocked)','2. Inspect Check-Valve & DBB','3. Bleed Steam & HC (AS / AH)','4. Repair SIMOPS & Audit MOP'],
+  targetLoad:'P1',proofTarget:'P1',
+ }:presetKey==='microgrid-500'?{
+  summary:'INCIDENT · SCADA Rack Degraded (1/2 Feeds) · 13.8kV Crew Protected Against BESS Step-Up',
+  beats:['1. Test BESS Tie Shortcut (Blocked)','2. Compare & Restore via CB-AUX','3. Menger Proof & Bleed CAP-DC','4. Repair SIMOPS & Audit MOP'],
+  targetLoad:'CRIT-LOAD',proofTarget:'PV-INV',
+ }:undefined;
+
+ function runBeat(index:number){
+  if(!missionMeta||busy)return;
+  setActiveBeat(index);setBeatCursor(index);
+  if(index===3){
+   clear();setMopHint(true);setPreviewOnArrival(true);setTime({minute:start});expand('schedule');sheet(1);
+   return;
+  }
+  setTime(undefined);setSimopsPreview(undefined);expand(undefined);setPreviewOnArrival(false);clear();
+  if(index===0){
+   setLens('What-if');setNode(missionMeta.targetLoad);setQueue(suggestion(site));setCompare(false);sheet(1);
+  }else if(index===1&&presetKey!=='process-200'){
+   setLens('What-if');setNode(missionMeta.targetLoad);setQueue(suggestion(site));setCompare(true);sheet(1);
+  }else{
+   setLens('Live');
+   const targetPermit=Object.values(s.permits).find(p=>p.scope.targetNodeId===missionMeta.proofTarget)??Object.values(s.permits)[0];
+   if(targetPermit)select(targetPermit.scope.targetNodeId,targetPermit.id);
+  }
+ }
+
+ async function auditMopWithRovo(){
+  const prompt=`Audit the proposed Vendor MOP sequence on ${facility(s.topology)} (siteId ${siteId}, revision ${s.revision}) using audit-proposed-mop-sequence and stage a verified safe remediation draft.`;
+  const result=await openRovoSafetyOfficer(prompt);
+  if(result.opened)watch(Date.now()+60_000);
+ }
  return <main className="ze-studio" data-expanded={expanded} data-motion={motion}>
  <header className="command">
  <Mark/><div className="facility"><select aria-label="Facility" value={siteId} disabled={!!time||busy} onChange={async e=>{setBusy(true);await refresh(e.target.value);setBusy(false)}}>
@@ -265,6 +308,33 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  <button onClick={()=>{setMenu(false);setModal('mcp')}}>MCP Connect</button><button onClick={()=>{setMenu(false);setModal('preferences')}}>Motion / Preferences</button></div>}
  </header>
  <section className="middle">
+ {missionMeta&&missionOpen&&!historical&&!expanded&&<div className="incident-strip" role="toolbar" aria-label="Guided incident beats">
+  <strong className="incident-title">{missionMeta.summary}</strong>
+  <div className="incident-beats">
+   {missionMeta.beats.map((label,idx)=><button key={label} type="button" className="beat-pill" aria-pressed={activeBeat===idx} tabIndex={beatCursor===idx?0:-1}
+    onClick={()=>runBeat(idx)}
+    onKeyDown={e=>{
+     if(!['ArrowLeft','ArrowRight'].includes(e.key))return;
+     e.preventDefault();
+     const total=missionMeta.beats.length+1;
+     const next=(idx+(e.key==='ArrowRight'?1:total-1))%total;
+     setBeatCursor(next);
+     const allBtns=e.currentTarget.closest('.incident-strip')?.querySelectorAll<HTMLButtonElement>('button');
+     allBtns?.[next]?.focus();
+    }}>{label}</button>)}
+  </div>
+  <button type="button" className="incident-dismiss" aria-label="Dismiss incident strip" tabIndex={beatCursor===missionMeta.beats.length?0:-1}
+   onClick={()=>setMissionOpen(false)}
+   onKeyDown={e=>{
+    if(!['ArrowLeft','ArrowRight'].includes(e.key))return;
+    e.preventDefault();
+    const total=missionMeta.beats.length+1;
+    const next=(missionMeta.beats.length+(e.key==='ArrowRight'?1:total-1))%total;
+    setBeatCursor(next);
+    const allBtns=e.currentTarget.closest('.incident-strip')?.querySelectorAll<HTMLButtonElement>('button');
+    allBtns?.[next]?.focus();
+   }}>×</button>
+ </div>}
  {draft&&!time&&!review&&!repair&&<div className="draft"><b>Rovo · {human(draft.remediationType)} {drafts.length>1?'+'+(drafts.length-1):''}</b>
  <button onClick={()=>{
   if(executable){choose('What-if',draftActions);setPreviewDraft(draft)}
@@ -292,6 +362,7 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  {!readOnly&&syncNote&&<p role="status" className="notice">{syncNote}</p>}
  {notice&&<button className="notice" onClick={()=>setNotice('')}>{notice} ×</button>}
  {historical?<>{frameError?<p>{frameError}</p>:replayFrame?<ReplayDetail frame={replayFrame}/>:<h2>Loading #{sequence}…</h2>}</>:schedule?<><small>{simopsPreview?'Preview':'Recorded schedule'} · read-only</small><h2>{clock(schedule.minute)} UTC</h2>
+ {mopHint&&<div className="mop-audit-hint"><b>Vendor MOP Red-Team Ready</b><p>Unstructured 6-step Vendor MOP on {presetKey==='hall-4'?'DC-102 / DC-104':presetKey==='process-200'?'PU-201':'MG-301'} contains sequence hazards. Verify via Rovo or MCP <code>audit-proposed-mop-sequence</code>.</p><button type="button" onClick={()=>void auditMopWithRovo()}>Audit Vendor MOP in Rovo</button></div>}
  {collision&&<><b className="hazard">{collision.issueKeyA} / {collision.issueKeyB}</b><p>{prose(collision.reason)}</p><p>{zones?.join(' · ')}</p></>}
  {conflicts.map((c,i)=><button key={i} className="list-row" onClick={()=>setTime({minute:c.overlapStartMinute??schedule.minute,conflict:c})}>{conflictLabel(c)}</button>)}
  <ScheduleReview key={stamp} previewOnArrival={previewOnArrival} site={site} preview={simopsPreview} setPreview={p=>{setSimopsPreview(p);if(p)expand('schedule')}} review={plan=>inspectSchedule(plan,previewDraft?.remediationType==='SIMOPS_REPAIR'?previewDraft:undefined)}/></>:
@@ -302,11 +373,11 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  review&&review.stamp===stamp?<FieldReview key={review.recorded} site={site} user={b.currentUser} actions={review.actions} draft={review.draft} recorded={review.recorded} update={advance} cancel={()=>setReview(undefined)}/>:
  repair&&repair.stamp===stamp?<><h2>Review schedule</h2>{repair.plan.after.map(a=><p key={a.permitId}>{a.issueKey} · {clock(a.startMinute)}–{clock(a.endMinute)}</p>)}<button disabled={busy} onClick={commit}>Record schedule</button><button onClick={()=>setRepair(undefined)}>Cancel</button></>:
  <>{draftInfo&&draft&&<p>{draft.rationale} · {draft.remediationType==='SAFE_RESTORATION'?'Draft incomplete · request a new plan':'Advisory only'}</p>}
- <InspectorDrawer site={site} user={b.currentUser} update={update} nodeId={node} permitId={permit} select={select} showProof={setCert} simulate={id=>choose('What-if',suggestion(site,id))}/></>}
+ <InspectorDrawer site={site} user={b.currentUser} update={update} nodeId={node} permitId={permit} select={select} showProof={setCert} simulate={id=>choose('What-if',suggestion(site,id))} restoreLoad={loadId=>{choose('What-if',suggestion(site));setNode(loadId)}}/></>}
  </aside></div></section>
  <TimeRail site={replayFrame??site} preview={simopsPreview} {...{ledger,time,change,expanded}} expand={v=>{expand(v);if(v==='schedule'&&!time)void change({minute:start})}}/>
  {modal&&<Dialog title={dialogTitles[modal]} close={()=>{setModal(undefined);requestAnimationFrame(()=>more.current?.focus())}}>
- {modal==='key'?<div className="line-key"><h2>Drawing key</h2><span className="elec">━ Electrical</span><span className="fluid">━ Pressurized</span><span>┄ Inactive</span><span>·· ? Unknown</span><span className="hazard">➝ Hazard witness</span><span className="focus">┄┆ Comparison</span><span className="lock">⟂ Proof cut</span></div>:
+ {modal==='key'?<div className="line-key"><h2>Drawing key</h2><span className="elec">━ Electrical</span><span className="fluid">━ Pressurized</span><span>┄ Inactive</span><span>·· ? Unknown</span><span className="hazard">➝ Hazard witness</span><span className="verified">➝ Safe restoration</span><span className="lock">⟂ Proof cut</span></div>:
  modal==='mcp'?<McpConnect/>:modal==='preferences'?<><h2>Motion / Preferences</h2><label>Motion<select value={motion} onChange={e=>setMotion(e.target.value)}><option value="system">System</option><option value="reduced">Reduced</option></select></label>
  {!inForgeIframe&&<label>Standalone theme<select defaultValue={document.documentElement.getAttribute('data-color-mode')??'auto'} onChange={e=>document.documentElement.setAttribute('data-color-mode',e.target.value)}><option>auto</option><option>dark</option><option>light</option></select></label>}</>:modal==='reset'?<>
  <h2>Reset {facility(s.topology)}?</h2><p>{Object.keys(s.permits).length} tickets. Delete example issues and unbind other tickets. This cannot be undone.</p>
