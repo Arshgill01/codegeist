@@ -100,7 +100,7 @@ export function RunbookAndCertificateModal({site,targetNodeId,permit:p,onClose}:
  <g fontSize="11" textAnchor="middle"><text x="180" y="555" fontWeight="bold">{!complete?'Preview only · incomplete':s.isExample?'EXAMPLE · TRAINING ONLY':'Decision support · 1910.147(c)(5)'}</text>
  <text x="180" y="572">Follow site removal procedures. No remote actuation.</text></g></svg>
  <article className="certificate">
- <h2>{(s.isExample?'Example · ':'')+(valid?'Zero-energy certificate':'Incomplete evidence')}</h2>
+ <h2>{(s.isExample?'Example · ':'')+(valid?'Pre-Window MOP Isolation & Verification Packet':'Incomplete evidence')}</h2>
  <p>{[facility(s.topology),`Rev ${s.revision}`,p?.issueKey,targetNodeId].filter(Boolean).join(' · ')}</p><p>{`Captured ${captured}`}</p>
  <strong>{`Ledger #${site.eventCount} · SHA-256 · ${ledger.status}`}</strong><p><code>{site.headEventHash}</code></p>
  <p>Topology · <code>{s.topologyHash}</code></p>

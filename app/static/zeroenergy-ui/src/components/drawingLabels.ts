@@ -23,6 +23,7 @@ interface StatusInfo{
  text:string;
  compact?:string;
  tone?:LabelTone;
+ mandatory?:boolean;
 }
 
 function textMeasure(family:string){
@@ -57,6 +58,7 @@ function statusFor(n:TopologyNode,{site,z,now,comparison,restoredNodeId}:Scene):
     text:`RESTORED · ${restoredCount}/${totalCount} FEEDS`,
     compact:`RESTORED · ${restoredCount}/${totalCount}`,
     tone:'restored',
+    mandatory:true,
    };
   }
   if(liveCount===0){
@@ -64,13 +66,14 @@ function statusFor(n:TopologyNode,{site,z,now,comparison,restoredNodeId}:Scene):
     text:`BLACKOUT · 0/${totalCount} FEEDS`,
     compact:`BLACKOUT · 0/${totalCount}`,
     tone:'crisis',
+    mandatory:true,
    };
   }
-  return {text:feedStatus(liveCount)};
+  return {text:feedStatus(liveCount),mandatory:true};
  }
- if(position==='FAILED_OPEN')return {text:'Failed open'};
- if(ground(n))return {text:groundStatus(position)};
- if(n.device?.approvedIsolationDevice===false&&n.kind!=='BLEED_VALVE'&&n.kind!=='CHECK_VALVE')return {text:'Control only'};
+ if(position==='FAILED_OPEN')return {text:'Failed open',mandatory:true};
+ if(ground(n))return {text:groundStatus(position),mandatory:true};
+ if(n.device?.approvedIsolationDevice===false&&n.kind!=='BLEED_VALVE'&&n.kind!=='CHECK_VALVE')return {text:'Control only',mandatory:true};
  const residual=s.topology.residuals.find(r=>r.reservoir.nodeId===n.id);
  if(residual&&obs.unresolvedResidualIds.includes(residual.id)){
   const d=decayAt(site,residual,now);
@@ -79,15 +82,17 @@ function statusFor(n:TopologyNode,{site,z,now,comparison,restoredNodeId}:Scene):
     text:units(`${residual.nominalReading} ${residual.unit} TRAPPED`),
     compact:units(`Trapped ${residual.nominalReading} ${residual.unit}`),
     tone:'trapped',
+    mandatory:true,
    };
   }
-  return {text:d.label,tone:'trapped'};
+  return {text:d.label,tone:'trapped',mandatory:true};
  }
  if(z<.9)return undefined;
  const meter=s.topology.meters.find(m=>m.nodeId===n.id);
  const reading=meter&&s.meters[meter.id]?.at(-1);
- const rated=units(reading?`${reading.reading} ${reading.unit}`:n.ratedLabel??'');
- return rated?{text:rated}:undefined;
+ if(reading)return {text:units(`${reading.reading} ${reading.unit}`),mandatory:true};
+ const rated=units(n.ratedLabel??'');
+ return rated?{text:rated,mandatory:false}:undefined;
 }
 
 function slots(n:TopologyNode,b:Box,w:number,h:number,z:number,stretch:number,angle:number):Point[]{
@@ -270,16 +275,21 @@ export function drawingLabels(scene:Scene){
    }
   }
 
-  // Tier 1 & 2: Plain-English equipment role + status (local placement only so neighbor bays stay clear on tight viewports)
-  const localRadius=z>=.64?18:0;
-  if(z>=.36){
+  // Tier 1 & 2: Plain-English equipment role + status (bounded local placement so neighbor bays stay clear on tight viewports)
+  const localRadius=z>=.64?22:0;
+  const minRoleZoom=t.id.startsWith('microgrid-500')?.36:.33;
+  if(z>=minRoleZoom){
    if(status){
     if(z>=.52)rawOptions.push({lines:[n.id,role.full,status.text],kinds:['id','role',statusKind],radius:localRadius});
-    if(status.compact)rawOptions.push({lines:[n.id,role.compact,status.compact],kinds:['id','role',statusKind],radius:0});
-    rawOptions.push({lines:[n.id,role.compact,status.text],kinds:['id','role',statusKind],radius:0});
+    if(status.compact)rawOptions.push({lines:[n.id,role.compact,status.compact],kinds:['id','role',statusKind],radius:localRadius});
+    rawOptions.push({lines:[n.id,role.compact,status.text],kinds:['id','role',statusKind],radius:localRadius});
+    if(!status.mandatory){
+     rawOptions.push({lines:[n.id,role.full],kinds:['id','role'],radius:localRadius});
+     rawOptions.push({lines:[n.id,role.compact],kinds:['id','role'],radius:localRadius});
+    }
    }else{
     if(z>=.48)rawOptions.push({lines:[n.id,role.full],kinds:['id','role'],radius:localRadius});
-    rawOptions.push({lines:[n.id,role.compact],kinds:['id','role'],radius:0});
+    rawOptions.push({lines:[n.id,role.compact],kinds:['id','role'],radius:localRadius});
    }
   }
 

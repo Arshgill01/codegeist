@@ -75,7 +75,6 @@ summary{line-height:20px;padding:6px 0;font-weight:600}
 .ze-col,.ze-grid-2,.ze-grid-3,.ze-page-section,.ze-card{flex-direction:column;align-items:stretch}
 .ze-card,.ruled{border-top:1px solid var(--divider);padding:12px 0}
 .ze-surface-compact{padding:16px;max-width:100%;min-width:0}
-.ze-surface:has(.ze-surface-compact){min-height:100dvh}
 .ze-surface-compact>*,.step-body>*,.simulation>*,.ze-evidence>button,.ze-evidence>section>button{margin-bottom:8px}
 .ze-surface-compact .ze-grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr))}
 .ze-banner,.notice,.drawing-warning{border:1px solid var(--ze-rule);background:var(--ze-raised);padding:8px}
@@ -158,6 +157,8 @@ button.text:hover{text-decoration:underline}
 .step-body>p{font-size:12px;line-height:16px;margin:0 0 6px}
 .stepper>button{margin-top:6px}
 .discharge{margin-top:8px;gap:8px}
+.meter-presets{margin:4px 0 6px}
+.meter-presets button{min-height:26px;padding:2px 7px;font-size:11px}
 .decay{font-variant-numeric:tabular-nums slashed-zero}
 .barrier-choice{display:flex;margin:6px 0 4px}
 .barrier-choice button{flex:auto;border-radius:3px 0 0 3px;font-size:12px}
@@ -292,8 +293,13 @@ button.text:hover{text-decoration:underline}
 @container (width < 380px){.tools{flex-direction:column;bottom:20px}}
 .time{display:flex;flex-direction:column;border-top:1px solid var(--ze-rule);position:relative;z-index:2;background:var(--ze-panel)}
 .axis{display:grid;grid-template-columns:minmax(0,1fr) 64px minmax(0,1fr);flex:none;height:55px;align-items:center;gap:12px;padding:0 12px}
-.axis>div{display:flex;align-items:center;gap:12px;min-width:0}
+.axis>div{display:flex;align-items:center;gap:10px;min-width:0}
 .axis>div>button{flex:none;border:0;font-family:inherit;display:grid;text-align:left;gap:0}
+.axis>div>button.drawer-pill{border:1px solid var(--ze-rule);border-radius:3px;background:var(--ze-raised);padding:2px 7px;min-height:36px}
+.axis>div>button.drawer-pill[data-alert]{border-color:var(--ze-hazard)}
+.axis>div>button.drawer-pill[aria-expanded=true]{border-color:var(--ze-focus);background:var(--ze-panel)}
+.axis>div>button.drawer-pill b{display:flex;align-items:center;gap:4px;font-size:12px;line-height:15px}
+.axis>div>button.drawer-pill .chevron{font-style:normal;font-size:10px;color:var(--ze-focus)}
 .axis>div>button span{font-size:11px;color:var(--ze-muted);font-weight:400}
 .track{position:relative;flex:1;min-width:0;cursor:pointer}
 .track small{display:flex;justify-content:space-between;white-space:nowrap}
@@ -327,6 +333,10 @@ button.text:hover{text-decoration:underline}
 dialog::backdrop{background:rgb(6 12 18 / .58)}
 dialog{color:var(--ze-ink);background:var(--ze-panel);border:1px solid var(--ze-rule);padding:20px;width:480px;max-width:94vw;max-height:90dvh;overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere}
 dialog:has([data-testid=handover-e3-modal],#ze-issue-search){width:700px}
+dialog:has([data-testid=mcp-console]){width:min(760px,94vw)}
+.mcp-pre{margin:6px 0;padding:8px;border:1px solid var(--divider);border-radius:3px;background:var(--ze-sheet);overflow:auto;max-height:180px}
+.mcp-payload{min-height:76px}
+.mcp-client-tabs{margin-top:6px}
 .dialog-close{float:right}
 dialog[open]:has(.record-scroll){display:flex;flex-direction:column;padding:0;width:min(1120px,96vw);max-width:96vw;max-height:94dvh;overflow:hidden}
 .record-actions,.record-controls{padding:10px 16px;display:flex;gap:8px;align-items:center;flex:none}
@@ -354,7 +364,13 @@ th,td{border-bottom:1px solid var(--divider);padding:8px;vertical-align:top}
 .energy-strip small{margin-right:8px}
 .energy-strip svg{vertical-align:middle}
 .energy-strip .lock{margin-left:4px}
-.commands,.panel{max-width:880px;margin:auto}
+.panel{max-width:880px;margin:auto}
+.commands{max-width:1120px;margin:auto}
+.commands-split{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,1fr);gap:14px;align-items:start}
+.commands-simops-top{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr);gap:14px;align-items:start;margin-bottom:12px}
+.commands-canvas{height:380px;border:1px solid var(--ze-rule);border-radius:3px;overflow:hidden;display:grid}
+.commands-canvas-compact{height:216px}
+.commands-pane{min-width:0;max-height:460px;overflow:auto}
 .panel p,.commands p{max-width:65ch}
 .panel :is(input:not([type=checkbox]),select,textarea){max-width:min(360px,100%)}
 .panel .step-head{min-height:40px}
@@ -368,6 +384,15 @@ th,td{border-bottom:1px solid var(--divider);padding:8px;vertical-align:top}
 .context b[data-rank="4"]{color:var(--ze-focus)}
 .context-scope small{font-size:12px;line-height:18px;letter-spacing:0;font-weight:400}
 .context .focus{white-space:nowrap}
+.kpi-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:8px;margin:8px 0 12px}
+.kpi-tile{border:1px solid var(--divider);background:var(--ze-raised);border-radius:3px;padding:8px 10px;display:flex;flex-direction:column;gap:2px}
+.kpi-tile strong{font:700 20px/24px var(--mono)}
+.kpi-tile span{font-size:11px;color:var(--ze-muted)}
+.facility-bars{display:grid;gap:8px;margin-bottom:12px}
+.facility-bar-row{border:1px solid var(--divider);background:var(--ze-panel);border-radius:3px;padding:6px 10px;display:grid;gap:4px}
+.readiness-bar{display:block;width:100%;height:6px;border-radius:2px;overflow:hidden}
+.readiness-bar .bar-track{fill:var(--ze-raised)}
+.readiness-bar .bar-fill{fill:var(--ze-verified)}
 .gadget table{table-layout:fixed}
 .gadget th:first-child{width:36%}
 .gadget th+th{width:32%}
@@ -405,7 +430,7 @@ button[data-variant="warning"]{border-color:var(--ze-elec);color:var(--ze-elec)}
 .rovo span{display:none}
 .ze-evidence{padding:12px}
 }
-@media(width<840px){.lenses button{padding:0 6px}.axis{gap:5px}.axis>div{gap:4px}.track small{font-size:11px}}
+@media(width<840px){.lenses button{padding:0 6px}.axis{gap:5px}.axis>div{gap:4px}.track small{font-size:11px}.commands-split,.commands-simops-top{grid-template-columns:minmax(0,1fr)}.commands-canvas{height:240px}.commands-pane{max-height:none}}
 @media(width<760px){
 .ze-studio-workspace{grid-template-columns:minmax(0,1fr)}
 .lenses,.proof-count{display:none}

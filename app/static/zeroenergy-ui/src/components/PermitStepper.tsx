@@ -63,35 +63,86 @@ function refusal(error:ResolverErrorPayload,m:Meter){
  return prose(error.message);
 }
 
-function MeterForm({site,permitId,m,now,record,decay}:{site:SiteViewPayload;permitId:string;m:Meter;now:number;record:Recording;decay:ReturnType<typeof decayAt>[]}){
+function MeterSection({site,permitId,m,now,record,decay,controls}:{site:SiteViewPayload;permitId:string;m:Meter;now:number;record:Recording;decay:ReturnType<typeof decayAt>[];controls:boolean}){
+ const [instrument,setInstrument]=useState('');
+ const [live,setLive]=useState('');
+ const [pre,setPre]=useState('');
  const [reading,setReading]=useState('');
+ const [post,setPost]=useState('');
  const [confirm,setConfirm]=useState<string>();
  const {id,precision,unit}=m;
  const zero=precision?'0.'+'0'.repeat(precision):'0';
+ const coveredDecay=decay.filter(d=>d.r.meterIds.includes(id));
  const early=reading.trim()===zero&&implausibleZeroResidual(site.snapshot,m,now);
  const until=early&&early.decay.earliestZeroAt;
  const confirming=!!until&&confirm===site.snapshot.stamp;
  const error=record.failure?.meterId===id?record.failure.error:undefined;
- return <form data-meter={id} onInput={()=>{
+ const nominalLive=id==='M-DC'?'800.0':id==='M-13K'?'13800.0':'480.2';
+
+ const prefillValid=()=>{
+  setConfirm(undefined);
+  if(error)record.clearFailure();
+  if(unit==='V'){
+   setInstrument('FLUKE-87V-CAL');
+   setLive(id==='M-DC'?'800V DC Proving Unit':'480V Proving Unit');
+   setPre(nominalLive);
+   setReading(zero);
+   setPost(nominalLive);
+  }else{
+   setInstrument('ASHCROFT-DG25');
+   setReading(zero);
+  }
+ };
+
+ const triggerEarlyPhysicsGuard=()=>{
+  setConfirm(undefined);
+  if(error)record.clearFailure();
+  if(unit==='V'){
+   setInstrument('FLUKE-87V-CAL');
+   setLive(id==='M-DC'?'800V DC Proving Unit':'480V Proving Unit');
+   setPre(nominalLive);
+   setReading(zero);
+   setPost(nominalLive);
+  }else{
+   setInstrument('ASHCROFT-DG25');
+   setReading(zero);
+  }
+  const unopenedBleed=coveredDecay.find(d=>d.since===undefined)?.r.bleedDeviceIds.find(bId=>{
+   const pos=site.snapshot.observations[bId]?.position;
+   return pos==='CLOSED'&&!checkBleedUnderPressure(site.snapshot,bId).blocked;
+  });
+  if(unopenedBleed&&controls){
+   void record.write('toggleBleedValve',{deviceId:unopenedBleed,desiredPosition:'OPEN'});
+  }
+ };
+
+ return <>
+ <div className="ze-row-wrap meter-presets">
+  {coveredDecay.length>0&&<button type="button" disabled={!controls||record.busy} onClick={triggerEarlyPhysicsGuard}>
+   Test Early 0.0 {unit} (Physics Guard)
+  </button>}
+  <button type="button" disabled={!controls||record.busy} onClick={prefillValid}>
+   {unit==='V'?'Prefill Valid 0.0 Live-Dead-Live':`Prefill Valid ${zero} ${unit}`}
+  </button>
+ </div>
+ <form data-meter={id} onInput={()=>{
   setConfirm(undefined);
   if(error)record.clearFailure();
  }} onSubmit={event=>{
   event.preventDefault();
   if(until&&!confirming){setConfirm(site.snapshot.stamp);return}
   setConfirm(undefined);
-  const data=new FormData(event.currentTarget);
-  const field=(k:string)=>String(data.get(k)??'').trim();
-  const liveDeadLiveCheck:LiveDeadLiveCheck|undefined=field('live')?{knownLiveSourceLabel:field('live'),preTestLiveReading:field('pre'),targetDeadReading:reading.trim(),postTestLiveReading:field('post'),unit}:undefined;
-  void record.write('recordMeterEvidence',{permitId,meterId:id,reading:reading.trim(),instrumentId:field('instrument'),liveDeadLiveCheck});
+  const liveDeadLiveCheck:LiveDeadLiveCheck|undefined=live.trim()?{knownLiveSourceLabel:live.trim(),preTestLiveReading:pre.trim(),targetDeadReading:reading.trim(),postTestLiveReading:post.trim(),unit}:undefined;
+  void record.write('recordMeterEvidence',{permitId,meterId:id,reading:reading.trim(),instrumentId:instrument.trim(),liveDeadLiveCheck});
  }}>
- <label>Instrument ID<input required name="instrument"/></label>
- {unit==='V'&&<><small>NFPA 70E · Live-Dead-Live</small><label>Known live source<input name="live" required/></label><label>Before · V<input name="pre" required inputMode="decimal"/></label></>}
- {decay.filter(d=>d.r.meterIds.includes(id)).map(d=><b key={d.r.id} className="decay">{d.r.id} · {d.label}</b>)}
+ <label>Instrument ID<input required name="instrument" value={instrument} onChange={e=>setInstrument(e.target.value)}/></label>
+ {unit==='V'&&<><small>NFPA 70E · Live-Dead-Live</small><label>Known live source<input name="live" required value={live} onChange={e=>setLive(e.target.value)}/></label><label>Before · V<input name="pre" required inputMode="decimal" value={pre} onChange={e=>setPre(e.target.value)}/></label></>}
+ {coveredDecay.map(d=><b key={d.r.id} className="decay">{d.r.id} · {d.label}</b>)}
  <label>Field reading · {unit}<input name="reading" required inputMode="decimal" value={reading} onChange={e=>setReading(e.target.value)}/></label>
- {unit==='V'&&<label>After · V<input name="post" required inputMode="decimal"/></label>}
+ {unit==='V'&&<label>After · V<input name="post" required inputMode="decimal" value={post} onChange={e=>setPost(e.target.value)}/></label>}
  {until&&!error&&<p className="hazard" role="status">Refused until {clockTime(Date.parse(until))} (logged as implausible)</p>}
  {error&&<p className="hazard" role="alert">{refusal(error,m)}</p>}
- <button disabled={record.busy}>{confirming?'Confirm logged refusal':'Record reading'} · {id}</button></form>;
+ <button disabled={record.busy}>{confirming?'Confirm logged refusal':'Record reading'} · {id}</button></form></>;
 }
 
 export function Protection({site,id,user,permit}:{site:SiteViewPayload;id:string;user:CurrentUserInfo;permit?:Permit}) {
@@ -218,7 +269,7 @@ export function PermitStepper({site,permit:p,user,update,showProof}:Props) {
  <details><summary>Freshness · {m?.procedureId}</summary>{latest&&<p>{latest.instrumentId} · {utc(latest.measuredAt)} · {latest.verifiedByName}</p>}
  {Object.entries(checks).map(([label,pass])=><div key={label}>{label} · {typeof pass==='string'?pass:pass?'Verified':'Not verified'}</div>)}
  {e.evidenceSustained&&<p>Proof sustained during active work</p>}</details>
- {m&&notCleared&&<MeterForm {...{site,m,now,record,decay}} permitId={p.id}/>}
+ {m&&notCleared&&<MeterSection {...{site,m,now,record,decay,controls}} permitId={p.id}/>}
  </div>)}
  {p.phase==='ISOLATION_LOCKED'&&transition('ZERO_ENERGY_VERIFIED','Confirm zero energy')}
  </>}

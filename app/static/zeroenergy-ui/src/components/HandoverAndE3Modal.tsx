@@ -243,6 +243,32 @@ export function HandoverAndE3Modal({
               </div>
             )}
 
+            <div className="ze-row-wrap">
+              <small>Quick-pick relief crew:</small>
+              <button
+                type="button"
+                onClick={() => {
+                  setIncomingAccountId('crew-shift-b-elena');
+                  setIncomingDisplayName('Elena Rostova');
+                  setIncomingLockSerial('PAD-SHFT-B1');
+                  setHandoverNotes('Outgoing Shift A isolation verified; Bus A & glycol valves remain locked.');
+                }}
+              >
+                Elena Rostova · Shift B Lead
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIncomingAccountId('crew-shift-b-marcus');
+                  setIncomingDisplayName('Marcus Thorne');
+                  setIncomingLockSerial('PAD-SHFT-B2');
+                  setHandoverNotes('Relief briefing complete; continuing mechanical seal inspection.');
+                }}
+              >
+                Marcus Thorne · Cooling Tech
+              </button>
+            </div>
+
             <div className="ze-grid-2">
               <div className="ze-form-field">
                 <label className="ze-field-label" htmlFor="ze-handover-id">
