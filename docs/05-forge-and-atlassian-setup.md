@@ -9,17 +9,17 @@
   - Forge MCP: `https://mcp.atlassian.com/v1/forge/mcp`
   - Atlassian Design System MCP (`ads-mcp`): `https://mcp.atlassian.com/v1/ads/public/mcp`
 
-### Author Machine & Live Atlassian Snapshot (Dec 16, 2026)
+### Author Machine & Live Atlassian Snapshot (Dec 2026)
 - Local Node LTS: `v24.22.3` (via `$NVM_DIR`, avoiding Homebrew Node `v26.8.2` which falls below `>=26.12.1`).
 - Installed `@forge/cli`: `16.1.0` (bundling `@forge/manifest@13.10.0`; npm registry already publishes `16.2.0` — upgrade before final deploy via `npm install -g @forge/cli@latest` under Node 24).
 - T3 Code project MCP servers registered: `forge` and `ads-mcp`.
 - GitHub CLI (`gh`) authenticated as `Arshgill01` (`origin` → `https://github.com/Arshgill01/codegeist.git`).
 - Forge CLI authenticated (`forge whoami` verified).
 - Atlassian Developer Space: `Codegeist 2026` (`45a5128e-46dc-47ce-a114-b3193639cc4c`).
-- Registered Forge App: `codegeist-2026-starter` (`ari:cloud:ecosystem::app/64d133bf-e1f1-4b5f-ae85-a8a1ee9701b3`).
-  - Developer Console: `https://developer.atlassian.com/console/myapps/64d133bf-e1f1-4b5f-ae85-a8a1ee9701b3/overview`
-  - External MCP endpoint (after enabling per-app tool exposure in Atlassian Admin): `https://mcp.atlassian.com/forge/64d133bf-e1f1-4b5f-ae85-a8a1ee9701b3`
-- Enterprise Demo Site (Rovo-enabled): `https://one-atlas-xgjj.atlassian.net` (`development` v2.1.0 deployed, **Runs on Atlassian** eligible, installed in Jira).
+- Registered Forge App: `ZeroEnergy` (`ari:cloud:ecosystem::app/3cb16b03-18e1-4c7d-b278-2c47a0098622`).
+  - Developer Console: `https://developer.atlassian.com/console/myapps/3cb16b03-18e1-4c7d-b278-2c47a0098622/overview`
+  - External MCP endpoint (after enabling per-app tool exposure in Atlassian Admin): `https://mcp.atlassian.com/forge/3cb16b03-18e1-4c7d-b278-2c47a0098622`
+- Enterprise Demo Site (Rovo-enabled): `https://one-atlas-xgjj.atlassian.net` (**Runs on Atlassian** eligible, zero external egress, 6 minimal OAuth scopes, installed in Jira).
 
 ---
 
@@ -41,7 +41,7 @@ Run **all** commands below from the **repository root** (not inside `app/`):
 ```bash
 npm run forge:check          # verifies supported Node LTS + @forge/cli
 npm run app:ci               # reproducible install from app/package-lock.json
-npm run app:verify           # tsc --noEmit + @forge/manifest validation + @forge/bundler Webpack check
+npm run app:verify           # ui:build + app:test + tsc --noEmit + @forge/manifest + @forge/bundler + ui:smoke
 ```
 
 ### Step 2: Create a Scoped Atlassian API Token & Log In
@@ -92,9 +92,9 @@ Per-installation external MCP exposure is **disabled by default**:
 4. **Known `asUser()` Consent Workaround (Atlassian-confirmed):** Even when OAuth and `tools/list` succeed, remote `tools/call` can fail with an unauthenticated user-consent error (especially with multi-product scopes) ([community thread](https://community.developer.atlassian.com/t/forge-rovo-asuser-tools-always-return-mcp-unauthenticated-user-consent-required-consent-does-not-persist/104088)). Invoke the shared action **once from native Rovo Chat as the same user** to persist consent, then retry external MCP.
 5. Connect MCP Inspector / Claude / Cursor / VS Code to:
    ```text
-   https://mcp.atlassian.com/forge/<app-uuid>
+   https://mcp.atlassian.com/forge/3cb16b03-18e1-4c7d-b278-2c47a0098622
    ```
-   *(where `<app-uuid>` is the UUID after `ari:cloud:ecosystem::app/` in `app/manifest.yml`).*
+   *(App UUID after `ari:cloud:ecosystem::app/` in `app/manifest.yml`; see [`skills/external-mcp-skill/SKILL.md`](../skills/external-mcp-skill/SKILL.md) for Claude Code, Cursor, and Codex snippets).*
 6. **Exit Gate:** Verify a real Jira `tools/call` succeeds end-to-end — not merely OAuth or `tools/list`.
 
 ---
