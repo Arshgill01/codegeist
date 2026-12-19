@@ -213,7 +213,7 @@ button.text:hover{text-decoration:underline}
 .brackets{fill:none;stroke:transparent;stroke-width:2}
 .brackets.selected,.equipment:focus-visible .brackets,.equipment[role=button]:hover .brackets{stroke:var(--ze-focus)}
 .equipment:focus-visible .brackets{stroke-dasharray:3 2}
-.nameplate text,.proof-lane text{stroke:var(--ze-sheet);stroke-width:4;stroke-linejoin:round;paint-order:stroke;letter-spacing:.015em;font-weight:650}
+.nameplate text,.proof-lane text{stroke:var(--ze-sheet);stroke-width:2.5;stroke-linejoin:round;paint-order:stroke;letter-spacing:.015em;font-weight:650}
 .tag-id{font-variant-numeric:normal;font-feature-settings:"zero" 0}
 .nameplate .rating{fill:var(--ze-muted);font-weight:500}
 .leader{stroke:var(--ze-muted);stroke-width:1}
@@ -221,7 +221,12 @@ button.text:hover{text-decoration:underline}
 .equipment[data-trace=comparison] .tag-id{fill:var(--ze-focus)}
 .padlock text,.proof-lane text{fill:var(--ze-lock)}
 .cut-bar{stroke:var(--ze-lock);stroke-width:2}
+.proof-lane{cursor:pointer}
 .proof-lane path{fill:none;stroke:var(--ze-lock);stroke-width:2}
+.proof-lane:is([aria-pressed=true],:focus-visible) path,.equipment[data-proof=cut] .cut-bar{stroke:var(--ze-focus);stroke-width:3}
+.proof-lane[aria-pressed=true] text,.equipment[data-proof] .tag-id{fill:var(--ze-focus)}
+.equipment[data-proof=cut] .tag-id{text-decoration:underline}
+.lane-detail{position:absolute;top:18px;left:24px;right:24px;overflow:auto;white-space:nowrap;font:500 12px/20px var(--mono);color:var(--ze-focus);background:var(--ze-sheet)}
 .witness{color:var(--ze-hazard)}
 .comparison{color:var(--ze-focus)}
 .trace,.sweep{stroke:currentColor;fill:none;stroke-width:3.5}
@@ -259,7 +264,7 @@ button.text:hover{text-decoration:underline}
 .track{position:relative;flex:1;min-width:0;cursor:pointer}
 .track small{display:flex;justify-content:space-between;white-space:nowrap}
 .track svg{width:100%;height:20px;display:block}
-.track input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0}
+.track input{padding:0;border:0;position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0}
 .schedule-track input{inset-inline:14px;width:calc(100% - 28px)}
 .track:focus-within{outline:2px solid var(--ze-focus);outline-offset:3px}
 .now{font:bold 12px var(--mono);letter-spacing:.12em}
@@ -366,7 +371,7 @@ button[data-variant="warning"]{border-color:var(--ze-elec);color:var(--ze-elec)}
 .rovo span{display:none}
 .ze-evidence{padding:12px}
 }
-@media(width<840px){.lenses button{padding:0 6px}.axis{gap:5px}.axis>div{gap:4px}.track small{font-size:10px}}
+@media(width<840px){.lenses button{padding:0 6px}.axis{gap:5px}.axis>div{gap:4px}.track small{font-size:11px}}
 @media(width<760px){
 .ze-studio-workspace{grid-template-columns:minmax(0,1fr)}
 .lenses,.proof-count{display:none}

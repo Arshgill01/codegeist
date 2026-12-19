@@ -2,7 +2,7 @@ import {useMemo,useEffect,useLayoutEffect,useRef,useState,useId} from 'react';
 import type { LayoutCoord, Witness, IsolationCertificate, SafeRestorationSequence, Topology } from '../../../../src/domain/zeroenergy/types';
 import type { SiteViewPayload } from '../../../../src/handlers/resolverContract';
 import {equipmentHeading,facility,human,plural,units,utc} from '../utils/cryptoAndFormat';
-import { SymbolBody } from './scadaSymbols';
+import { ground,groundStatus,SymbolBody } from './scadaSymbols';
 import { Icon } from './icons';
 import {drawingLayout} from './layout';
 import {routeDrawing,orderedRoute,rotation,pathData,busPoints,offsetRoute,proofRoutes,spaceRows,type Point,type Route} from './routing';
@@ -94,6 +94,10 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
  const edges=comparison?.energizedEdgeIds??witness?.physicalEdgeIds;
  const parts=useMemo(()=>selectedPath?orderedRoute(routes,selectedPath,edges).map(p=>comparison?offsetRoute(p,5/z):p):[],[routes,selectedPath,edges,comparison,z]);
  const lanes=useMemo(()=>proofRoutes(routes,certificate,z),[routes,certificate,z]);
+ const [lane,selectLane]=useState<number>();
+ useLayoutEffect(()=>selectLane(undefined),[certificate?.proofDigest]);
+ const chosen=lane===undefined?undefined:certificate?.paths[lane];
+ const cuts=chosen?.deviceIds.filter(id=>certificate?.cutDeviceIds.includes(id));
  const gaps=useMemo(()=>bridgeGaps(routes),[routes]);
  const grid=20*z*(z<.5?2:1);
  const live=new Set(obs.energizedEdgeIds);
@@ -175,7 +179,13 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
  {taps.map(([x,y],i)=><circle key={i} cx={x} cy={y} r={3/z} className="tap"/>)}
  {lanes.map((segments,i)=>{
   const tag=tags[i];
-  return <g key={i} className="proof-lane">
+  const path=certificate!.paths[i];
+  const cut=path.deviceIds.filter(id=>certificate!.cutDeviceIds.includes(id));
+  const toggle=()=>selectLane(lane===i?undefined:i);
+  return <g key={i} className="proof-lane" role="button" tabIndex={0} aria-pressed={lane===i}
+    aria-label={`P${i+1} · ${path.portKeys.join(' → ')} · Cut ${cut.join(', ')}`}
+    onPointerDown={e=>e.stopPropagation()} onClick={toggle}
+    onKeyDown={e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggle()}}}>
   {segments.map((points,k)=><path key={k} d={pathData(points)}/>)}
   {tag&&<g transform={`translate(${tag.anchor.x} ${tag.anchor.y}) scale(${1/z})`}>
    {tag.leader&&<line className="leader" x2={tag.leader[0]} y2={tag.leader[1]}/>}
@@ -195,14 +205,14 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
   const label=labels.get(n.id);
   const badge=badges.get(n.id);
   const traced=selectedPath?.includes(n.id);
-  const name=equipmentHeading(n)+' · '+human(o?.position??n.kind)+' · '+plural(count,'personal lock');
+  const name=equipmentHeading(n)+' · '+(ground(n)?groundStatus(o?.position):human(o?.position??n.kind))+' · '+plural(count,'personal lock');
   const side=26*z+5;
   const bar=pathData(busPoints(n,stretch).map(([a,b])=>[a-x,b-y]));
   const charged=obs.energizedNodeIds.includes(n.id);
   const meter=t.meters.find(m=>m.nodeId===n.id);
   const evidence=meter&&s.meters[meter.id]?.at(-1);
-  const dc=n.ports.some(p=>p.carrier==='ELECTRICAL_DC')||n.kind==='METER_POINT'&&n.ports[0]?.carrier.startsWith('ELECTRICAL');
-  return <g key={n.id} data-node={n.id} data-kind={n.kind} data-trace={traced?(comparison?'comparison':'witness'):undefined} transform={'translate('+x+' '+y+')'} className="equipment" role={preview?undefined:'button'} aria-label={name} tabIndex={preview?undefined:current===n.id?0:-1}
+  const dc=ground(n)||n.ports.some(p=>p.carrier==='ELECTRICAL_DC')||n.kind==='METER_POINT'&&n.ports[0]?.carrier.startsWith('ELECTRICAL');
+  return <g key={n.id} data-node={n.id} data-kind={n.kind} data-proof={cuts?.includes(n.id)?'cut':chosen?.nodeIds.includes(n.id)?'path':undefined} data-trace={traced?(comparison?'comparison':'witness'):undefined} transform={'translate('+x+' '+y+')'} className="equipment" role={preview?undefined:'button'} aria-label={name} tabIndex={preview?undefined:current===n.id?0:-1}
     onKeyDown={e=>{
      if(e.key==='Enter'||e.key===' '){e.preventDefault();onSelect?.(n.id);return}
      const direction:Record<string,Point>={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]};
@@ -231,6 +241,9 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
  </g></g>
  {Array.from({length:6},(_,i)=><g className="ruler" key={i}>{[12,h-4].map(a=><text key={a} x={16+(i+.5)*(w-32)/6} y={a}>{'ABCDEF'[i]}</text>)}{[8,w-8].map(a=><text key={a} x={a} y={20+(i+.5)*(h-32)/6}>{i+1}</text>)}</g>)}
  </svg>
+ {chosen&&lane!==undefined&&<div className="lane-detail" role="status" tabIndex={0}>
+  <b>P{lane+1} · Cut {cuts?.join(', ')}</b> · {chosen.portKeys.join(' → ')}
+ </div>}
  {hud&&<div className={'hud '+(hudTone??'')}>{hud}</div>}
  {(missing.length>0 || (selectedPath&&selectedPath.length>1&&!parts.length))?<div className="drawing-warning">Route unavailable {missing.join(', ')}</div>:
   !!unplaced.length&&<div className="drawing-warning">Zoom in to read {unplaced.join(', ')}</div>}

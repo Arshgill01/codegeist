@@ -4,7 +4,7 @@ import { freshZero,residualBleedOpenedAt } from '../../../../src/domain/zeroener
 import { verifyIsolationCertificate } from '../../../../src/domain/zeroenergy/mengerProof';
 import {proofGraphParams} from '../../../../src/domain/zeroenergy/certification';
 import {portKey} from '../../../../src/domain/zeroenergy/topology';
-import {validateLiveDeadLiveCheck} from '../../../../src/domain/zeroenergy/permit';
+import {permitIsolation,validateLiveDeadLiveCheck} from '../../../../src/domain/zeroenergy/permit';
 import {prose} from '../utils/cryptoAndFormat';
 
 export const restricted=(p:Permit)=>p.issueKey.startsWith('[')||p.coordinatorId==='restricted';
@@ -21,7 +21,10 @@ export function proof(site:SiteViewPayload,c:IsolationCertificate|undefined,expe
   targets:s.topology.nodes.find(n=>n.id===expected.targetNodeId)?.ports.map(p=>`${expected.targetNodeId}.${p.id}`)??[],
  };
  if(c.subject!==scope.subject||c.minBarriers!==scope.barriers||!sameIds(c.targetPorts,scope.targets.sort()))return;
- if('isolators'in expected&&!sameIds(c.cutDeviceIds,[...expected.isolators].sort()))return;
+ if('permit'in expected){
+  const permit=s.permits[expected.permit.id];
+  if(!permit||!sameIds(c.cutDeviceIds,permitIsolation(s,permit).creditedCut))return;
+ }else if(!sameIds(c.cutDeviceIds,[...expected.isolators].sort()))return;
  const graph=proofGraphParams(s);
  if(!sameIds(c.eligibleDeviceIds,graph.eligibleDeviceIds)||!sameIds(c.blockedDeviceIds,graph.blockedDeviceIds??[]))return;
  const check=verifyIsolationCertificate(s.topology,c);

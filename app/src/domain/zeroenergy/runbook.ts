@@ -665,7 +665,9 @@ export function verifyRunbookStepOrder(
             }
             const resDesc = served.map((r) => `${r.id} (${r.nominalReading} ${r.unit})`).join(', ');
             step.intermediateProofStatus = 'VERIFIED_SAFE';
-            step.proofNote = `Bleed-under-pressure guard passed (0 primary paths to reservoir); ${bleedId} opened to dissipate ${resDesc || 'stored energy'}.`;
+            step.proofNote = bleedNode.ports.some(p => p.carrier.startsWith('ELECTRICAL'))
+              ? `Ground engaged at ${bleedId} to dissipate ${resDesc || 'stored energy'} (0 primary paths to reservoir).`
+              : `Bleed-under-pressure guard passed (0 primary paths to reservoir); ${bleedId} opened to dissipate ${resDesc || 'stored energy'}.`;
           }
         }
       }
@@ -818,7 +820,9 @@ export function verifyRunbookStepOrder(
       } else {
         simSnap.observations[bleedId] = { ...obs, position: 'CLOSED', observedAt: simIso() };
         step.intermediateProofStatus = 'VERIFIED_SAFE';
-        step.proofNote = `Closed ${bleedId} prior to re-pressurization/re-energization — prevents open-bleed blowout or fault to ground per OSHA 1910.147(e)(1).`;
+        step.proofNote = bleedNode.ports.some(p => p.carrier.startsWith('ELECTRICAL'))
+          ? `Ground disengaged at ${bleedId} before re-energization to prevent a bolted ground fault per OSHA 1910.147(e)(1).`
+          : `Closed ${bleedId} prior to re-pressurization/re-energization — prevents open-bleed blowout or fault to ground per OSHA 1910.147(e)(1).`;
       }
     } else if (step.category === 'RESTORE_SWITCH') {
       const devId = step.deviceId;
@@ -1125,9 +1129,10 @@ export function composeSwitchingRunbook(
         .filter((r) => r.discharge && r.meterIds.includes(meterId))
         .map((r) => {
           const seconds = Math.ceil((dischargeDurationSeconds(r, meter.precision) ?? 0) * 10) / 10;
+          const action = r.unit === 'V' ? 'ground engagement' : 'opens';
           return r.discharge!.kind === 'EXPONENTIAL'
-            ? `wait ≥ ${seconds} s after ${r.bleedDeviceIds.join('/')} opens for ${r.id} to decay (τ = ${r.discharge!.tauMinSeconds} s) below display resolution`
-            : `wait ≥ ${seconds} s (placard) after ${r.bleedDeviceIds.join('/')} opens before testing ${r.id}`;
+            ? `wait ≥ ${seconds} s after ${r.bleedDeviceIds.join('/')} ${action} for ${r.id} to decay (τ = ${r.discharge!.tauMinSeconds} s) below display resolution`
+            : `wait ≥ ${seconds} s (placard) after ${r.bleedDeviceIds.join('/')} ${action} before testing ${r.id}`;
         });
       const waitNote = decayWaits.length ? ` Physics decay gate: ${decayWaits.join('; ')} — an earlier "${zeroStr}" is refused as EVIDENCE_IMPLAUSIBLE.` : '';
       draftSteps.push({

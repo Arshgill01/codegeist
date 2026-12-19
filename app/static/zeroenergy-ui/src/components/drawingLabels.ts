@@ -2,7 +2,7 @@ import type {IsolationCertificate,Topology,TopologyNode} from '../../../../src/d
 import {feedStatus,units} from '../utils/cryptoAndFormat';
 import {decayAt} from './decay';
 import {busPoints,longest,rotation,type Point,type Route} from './routing';
-import {ground} from './scadaSymbols';
+import {ground,groundStatus} from './scadaSymbols';
 import type {Drawing} from './SchematicCanvas';
 
 // Coordinates here are CSS pixels relative to the drawing origin. Text and
@@ -41,7 +41,7 @@ function statusFor(n:TopologyNode,{site,z,now}:Scene){
  const position=s.observations[n.id]?.position;
  if(n.kind==='RACK_LOAD')return feedStatus(obs.energizedPorts.filter(p=>p.nodeId===n.id).length);
  if(position==='FAILED_OPEN')return 'Failed open';
- if(ground(n))return position?.includes('OPEN')?'Ground engaged':position?.includes('CLOSED')?'Ground disengaged':'Unknown';
+ if(ground(n))return groundStatus(position);
  if(n.device?.approvedIsolationDevice===false&&n.kind!=='BLEED_VALVE'&&n.kind!=='CHECK_VALVE')return 'Control only';
  const residual=s.topology.residuals.find(r=>r.reservoir.nodeId===n.id);
  if(residual&&obs.unresolvedResidualIds.includes(residual.id))return decayAt(site,residual,now).label;
@@ -66,17 +66,18 @@ function slots(n:TopologyNode,b:Box,w:number,h:number,z:number,stretch:number,an
  }
  if(n.id==='R4')candidates.push([Math.min(0,66*z-w-5),32*z*stretch+h+5]);
  if(n.id==='VS'&&angle%180)candidates.push(left);
- if(n.id==='P-201'&&z<.45)candidates.push([w+1.75,dy],[-w-1.75,dy]);
+ if(n.id==='P-201'&&z<.45)candidates.push([b.w+w+1,-2],[-b.w-w-1,-2],[w+1.75,dy],[-w-1.75,dy]);
  if(n.kind==='BUS'&&n.id!=='BB'){
   const [,end]=busPoints(n,stretch);
   const clear=(end[1]-n.layout.y)*z+h+5;
   if(n.id==='MV-LINE')candidates.push([0,clear]);
-  if(n.id==='BUS-480'&&z*stretch<.47)candidates.push([-w-3,-30*z*stretch-h-2]);
+  if(n.id==='BUS-480'&&z*stretch<.47)candidates.push([-w-7,-30*z*stretch-h-2],[-w-7,-26*z*stretch-h-2]);
   candidates.push([-w-8,n.id==='BUS-480'?16:-16],[w+8,-16],[0,clear]);
  }
  if(n.kind==='PDU'||n.kind==='CDU'||n.kind==='CHILLER'||n.id==='AS'||
     n.kind==='UPS'&&(z*stretch<.5||n.transfers.some(t=>t.kind==='CONVERT')))candidates.push(above);
- if(angle%180)candidates.push(right,[b.w+w,0],left);
+ if(angle%180)candidates.push(right,[dx,2],[b.w+w,0],[b.w+w,2],left);
+ if(n.id==='CAP-DC'&&z*stretch<.47)candidates.push([b.w+w+1,4],[b.w+w+1,0]);
  if(n.kind==='METER_POINT'||n.id==='CAP-DC'||n.kind==='PUMP'||ground(n)){
   candidates.push(right,left);
  }
@@ -91,7 +92,8 @@ function slots(n:TopologyNode,b:Box,w:number,h:number,z:number,stretch:number,an
 export function drawingLabels(scene:Scene){
  const {t,site,z,stretch,routes,taps,lanes,trace,certificate}=scene;
  const measure=textMeasure(scene.mono);
- const busy:Box[]=[];
+ const busy:(Box&{gap?:number})[]=[];
+ const conductorGap=4,labelGap=6;
  const centers=new Map<string,Box>();
  const locked=new Set(Object.values(site.snapshot.equipmentLocks).filter(l=>!l.removedAt).map(l=>l.deviceId));
  const bounds=[...t.zones.map(zone=>zone.bounds),...t.nodes.map(n=>({x:n.layout.x-30,y:n.layout.y-30,width:60,height:60}))];
@@ -100,13 +102,19 @@ export function drawingLabels(scene:Scene){
  function segment(points:Point[],radius:number){
   points.slice(1).forEach(([x,y],i)=>{
    const [a,b]=points[i];
-   busy.push({x:(x+a)*z/2,y:(y+b)*z/2,w:Math.abs(x-a)*z/2+radius,h:Math.abs(y-b)*z/2+radius});
+   busy.push({gap:conductorGap,x:(x+a)*z/2,y:(y+b)*z/2,w:Math.abs(x-a)*z/2+radius,h:Math.abs(y-b)*z/2+radius});
   });
  }
- for(const {points} of routes)segment(points,1.5);
+ const live=new Set(site.observedReachability.energizedEdgeIds);
+ for(const {edge,points} of routes)segment(points,live.has(edge.id)?1.25:.75);
  for(const points of trace)segment(points,2);
- for(const lane of lanes)for(const points of lane)segment(points,1);
+ for(const lane of lanes)for(const points of lane)segment(points,1.5);
  for(const [a,b] of taps)busy.push({x:a*z,y:b*z,w:3,h:3});
+ for(const zone of t.zones){
+  const text=zone.bounds.width*z>(zone.id.length+zone.label.length+6)*7?zone.id+'  /  '+units(zone.label):zone.id;
+  const w=(measure(text,11,400)+text.length*.45)/2+1;
+  busy.push({x:zone.bounds.x*z+7+w,y:zone.bounds.y*z-11.5,w,h:7,gap:labelGap});
+ }
  for(const n of t.nodes){
   const angle=rotation(t,n);
   const b=obstacle(n,z,angle),{x,y}=b;
@@ -120,7 +128,7 @@ export function drawingLabels(scene:Scene){
   }
  }
  const clear=(x:number,y:number,w:number,h:number)=>x-w>=left&&x+w<=right&&y-h>=top&&y+h<=bottom&&
-  !busy.some(b=>Math.abs(x-b.x)<w+b.w&&Math.abs(y-b.y)<h+b.h);
+  !busy.some(b=>Math.abs(x-b.x)<w+b.w+(b.gap??0)&&Math.abs(y-b.y)<h+b.h+(b.gap??0));
  function nearest(origin:Box,dx:number,dy:number){
   for(const other of centers.values()){
    if(other===origin)continue;
@@ -158,7 +166,7 @@ export function drawingLabels(scene:Scene){
   }
   if(!pair)return;
   const [x,y]=pair;
-  busy.push({x:origin.x+x,y:origin.y+y,w,h});
+  busy.push({x:origin.x+x,y:origin.y+y,w,h,gap:labelGap});
   return {x,y,leader};
  }
  // A fixed north-east offset can land a lock directly on the next feeder
@@ -174,8 +182,14 @@ export function drawingLabels(scene:Scene){
    [dx,dy],[-dx,dy],[0,dy],[b.w+16,0],[-b.w-16,0],[0,-b.h-10],[0,b.h+10],
   ];
   if(tight)candidates.unshift([stretch>1.3?-dx:0,dy]);
+  if(n.id==='CB-13K'&&z*stretch<.47)candidates.unshift([0,dy]);
   if(n.id==='CB-PV'&&z*stretch<.47)candidates.unshift([0,-39]);
   const position=place(b,13,8,candidates);
+  if(position){
+   const occupied=busy.at(-1)!;
+   occupied.gap=0;
+   busy.push({...occupied,x:occupied.x+7,w:4,gap:labelGap});
+  }
   if(position&&!position.leader&&!position.x&&position.y<-30)position.leader=[0,position.y+8];
   if(position)badges.set(n.id,position);
  }
@@ -207,8 +221,8 @@ export function drawingLabels(scene:Scene){
   if(status)options.push([n.id]);
   const idSize=z<.9?11:12;
   const variants=options.map(lines=>{
-   const w=Math.max(...lines.map((l,i)=>measure(l,i?11:idSize,i?500:650)))/2+2;
-   const h=lines.length*7+2;
+   const w=Math.max(...lines.map((l,i)=>measure(l,i?11:idSize,i?500:650)))/2+.5;
+   const h=lines.length*7+.5;
    return {lines,w,h,candidates:slots(n,origin,w,h,z,stretch,angle)};
   });
   for(const {lines,w,h,candidates} of variants){

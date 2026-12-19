@@ -3,6 +3,7 @@ import type {Permit,IsolationPlan,IsolationCertificate,NormalPhase,LiveDeadLiveC
 import type {CurrentUserInfo,SiteViewPayload,ResolverMethodMap,ResolverErrorPayload} from '../../../../src/handlers/resolverContract';
 import {implausibleZeroResidual} from '../../../../src/domain/zeroenergy/reachability';
 import {activeClaims,requiredDevices,pendingReturnToWorkHolds,validatePersonalLockRelease} from '../../../../src/domain/zeroenergy/lockbox';
+import {ground,groundStatus} from './scadaSymbols';
 import {checkBleedUnderPressure} from '../../../../src/domain/zeroenergy/runbook';
 import {callResolver,makeCommandId} from '../bridge';
 import {human,plural,prose,units,utc} from '../utils/cryptoAndFormat';
@@ -124,6 +125,7 @@ export function PermitStepper({site,permit:p,user,update,showProof}:Props) {
  const active=p.phase==='RESTORED'?6:p.phase==='CLEARANCE_REQUESTED'?claims.length?5:6:p.phase==='WORK_ACTIVE'?4:
   !s.topology.verified||missing.some(r=>!s.observations[r.deviceId]?.position.endsWith(r.requiredPosition))?0:
   !claims.length||missing.length||p.phase==='DRAFT'?1:decay.some(d=>!d.ready)?2:!e?.zeroEnergyVerified||p.phase==='ISOLATION_LOCKED'?3:4;
+ const isGround=(id:string)=>ground(s.topology.nodes.find(n=>n.id===id));
  const step=open??(failure?.meterId?3:active);
  const singleFallback=barriers===2&&plan?.doubleBlockProven===false&&plan.status==='OPTIMAL'&&plan.certificate?.minBarriers===1;
  // A failed DBB search can return a valid one-barrier cut. Verify and label only that weaker claim.
@@ -167,7 +169,7 @@ export function PermitStepper({site,permit:p,user,update,showProof}:Props) {
  <ReturnHolds {...{site,user,record}}/>
  {failure&&!failure.meterId&&<p className="hazard" role="alert">{prose(failure.error.message)}</p>}
  {steps.map((name,i)=><section className="step" key={i} data-current={i===active}>
- <button className="step-head" aria-expanded={step===i} onClick={()=>setOpen(step===i?-1:i)}><span>{i+1}</span><b>{name}</b><small>{summary[i]}</small></button>
+ <button className="step-head" aria-current={i===active?'step':undefined} aria-expanded={step===i} onClick={()=>setOpen(step===i?-1:i)}><span>{i+1}</span><b>{name}</b><small>{summary[i]}</small></button>
  {step===i&&<div className="step-body">
  {i===0&&<>
  <p>Notify workers. Verify shutdown and positions.</p>
@@ -202,8 +204,9 @@ export function PermitStepper({site,permit:p,user,update,showProof}:Props) {
  {until>0&&<small>Earliest test · {utc(Math.ceil(until/1000)*1000)}</small>}
  {r.bleedDeviceIds.map(deviceId=>{
   const guard=checkBleedUnderPressure(s,deviceId);
-  return <div key={deviceId} className="ze-row-wrap discharge">{deviceId} · {human(s.observations[deviceId]?.position??'Unknown')}
-   {since===undefined&&<button disabled={!controls||guard.blocked||!s.topology.verified||!!missing.length||site.proofReachability.status!=='COMPLETE'} onClick={()=>write('toggleBleedValve',{deviceId,desiredPosition:'OPEN'})}>{r.unit==='V'?'Record ground engaged':'Record vent opening'} · {deviceId}</button>}
+  const position=s.observations[deviceId]?.position;
+  return <div key={deviceId} className="ze-row-wrap discharge">{deviceId} · {isGround(deviceId)?groundStatus(position):human(position??'Unknown')}
+   {since===undefined&&<button disabled={!controls||guard.blocked||!s.topology.verified||!!missing.length||site.proofReachability.status!=='COMPLETE'} onClick={()=>write('toggleBleedValve',{deviceId,desiredPosition:'OPEN'})}>{isGround(deviceId)?'Record ground engagement':'Record vent opening'} · {deviceId}</button>}
    {guard.blocked&&<p className="hazard">{prose(guard.reason??'Discharge route blocked')}</p>}</div>
  })}</div>)}</>}
  {i===3&&<>
@@ -229,7 +232,7 @@ export function PermitStepper({site,permit:p,user,update,showProof}:Props) {
  {devices.filter(id=>Object.values(s.equipmentLocks).some(l=>l.deviceId===id&&!l.removedAt)).map(deviceId=><div key={deviceId}>
  <Protection {...{site,id:deviceId,user,permit:p}}/>
  <EquipmentRelease {...{site,user,deviceId,record}}/></div>)}
- {residuals.flatMap(r=>r.bleedDeviceIds).filter(id=>s.observations[id]?.position==='OPEN').map(deviceId=><button key={deviceId} disabled={busy||!['CLEARANCE_REQUESTED','RESTORED'].includes(p.phase)} onClick={()=>write('toggleBleedValve',{deviceId,desiredPosition:'CLOSED'})}>Record discharge route closed · {deviceId}</button>)}
+ {residuals.flatMap(r=>r.bleedDeviceIds).filter(id=>s.observations[id]?.position==='OPEN').map(deviceId=><button key={deviceId} disabled={busy||!['CLEARANCE_REQUESTED','RESTORED'].includes(p.phase)} onClick={()=>write('toggleBleedValve',{deviceId,desiredPosition:'CLOSED'})}>{isGround(deviceId)?'Record ground disengagement':'Record discharge route closed'} · {deviceId}</button>)}
  {p.phase==='CLEARANCE_REQUESTED'&&transition('RESTORED','Record restoration')}</>}
  </div>}</section>)}
  <button onClick={()=>setModal('print')}>Runbook &amp; danger tag</button>

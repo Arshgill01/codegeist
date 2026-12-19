@@ -1,7 +1,7 @@
 import {useState,useEffect,useRef,useLayoutEffect,lazy,Suspense} from 'react';
 import type {BootstrapResponse,SiteViewPayload,ReplayFramePayload} from '../../../../src/handlers/resolverContract';
 import type {SwitchAction,DeviceFaultImpact,IsolationCertificate,SimopsPlan,StagedRemediationDraft} from '../../../../src/domain/zeroenergy/types';
-import {callResolver,makeCommandId,openRovoSafetyOfficer,setStudioReadOnly,inForgeIframe,emitBridgeAlert} from '../bridge';
+import {type StudioView,callResolver,makeCommandId,openRovoSafetyOfficer,setStudioReadOnly,inForgeIframe,emitBridgeAlert} from '../bridge';
 import {facility,human,prose,plural} from '../utils/cryptoAndFormat';
 import {Icon,Mark} from '../components/icons';
 import {Dialog} from '../components/Dialog';
@@ -22,7 +22,7 @@ const lenses=['Live','What-if','Barriers','Topology','Permits'] as const;
 const dialogTitles={reset:'Reset demo site',preferences:'Motion and preferences',mcp:'MCP Connect',dismiss:'Dismiss Rovo draft',key:'Drawing key'};
 type Lens=typeof lenses[number];
 interface Props{
- initialView?:'backfeed'|'simops';
+ initialView?:StudioView;
  bootstrap:BootstrapResponse;scopedProjectKey?:string;onSiteUpdated:(site:SiteViewPayload)=>void;onRefreshBootstrap:(id?:string|null)=>Promise<void>;
 }
 export function CommandStudio(props:Props) {
@@ -45,13 +45,15 @@ export function CommandStudio(props:Props) {
 
 function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:refresh,scopedProjectKey,seed,created,initialView}:Props&{site:SiteViewPayload;seed:()=>void;created?:{blank:boolean}}){
  const s=site.snapshot,{siteId,stamp}=s;
- const [lens,setLens]=useState<Lens>(created?.blank?'Topology':initialView==='backfeed'?'What-if':'Live');
+ const handoff=initialView?.siteId&&initialView.siteId!==siteId?undefined:initialView;
+ const [previewOnArrival,setPreviewOnArrival]=useState(handoff?.preview);
+ const [lens,setLens]=useState<Lens>(created?.blank?'Topology':handoff?.lens==='backfeed'?'What-if':'Live');
  const [node,setNode]=useState<string>(),[permit,setPermit]=useState<string>();
- const [queue,setQueue]=useState<SwitchAction[]>(()=>initialView==='backfeed'?suggestion(site):[]),[compare,setCompare]=useState(false);
+ const [queue,setQueue]=useState<SwitchAction[]>(()=>handoff?.lens==='backfeed'?handoff.actions??suggestion(site):[]),[compare,setCompare]=useState(false);
  const [impact,setImpact]=useState<DeviceFaultImpact>(),[cert,setCert]=useState<IsolationCertificate>();
  const [arrange,setArrange]=useState(false);
- const [time,setTime]=useState<Time>(initialView==='simops'?{minute:horizon(site).start}:undefined);
- const [expanded,expand]=useState<Expanded>(initialView==='simops'?'schedule':undefined);
+ const [time,setTime]=useState<Time>(handoff?.lens==='simops'?{minute:horizon(site).start}:undefined);
+ const [expanded,expand]=useState<Expanded>(handoff?.lens==='simops'?'schedule':undefined);
  const [simopsPreview,setSimopsPreview]=useState<SimopsPlan>();
  const [frame,setFrame]=useState<ReplayFramePayload>(),[frameError,setFrameError]=useState('');
  const [menu,setMenu]=useState(false),[modal,setModal]=useState<keyof typeof dialogTitles>();
@@ -59,7 +61,8 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  const [review,setReview]=useState<{actions:SwitchAction[];draft?:StagedRemediationDraft;stamp:string;recorded:number}>();
  const [previewDraft,setPreviewDraft]=useState<StagedRemediationDraft>();
  const [repair,setRepair]=useState<{plan:SimopsPlan;stamp:string;draft?:StagedRemediationDraft}>();
- const [notice,setNotice]=useState(created?'Created · '+Object.values(s.permits).map(p=>p.issueKey).join(', '):'');
+ const [notice,setNotice]=useState(handoff?.revision!==undefined&&handoff.revision!==s.revision?
+  `Command from r${handoff.revision} · checking current r${s.revision}`:created?'Created · '+Object.values(s.permits).map(p=>p.issueKey).join(', '):'');
  const [syncNote,setSyncNote]=useState('');
  const [reveal,showReveal]=useState(!!created&&!created.blank);
  const [draftInfo,setDraftInfo]=useState(false);
@@ -93,7 +96,7 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
    setQueue([]);setNotice('Facility changed · request a new draft');
   }
   setCompare(false);setImpact(undefined);setCert(undefined);setReview(old=>old?.stamp===stamp?old:undefined);
-  setRepair(undefined);setModal(undefined);setSimopsPreview(undefined);setPreviewDraft(undefined);
+  setPreviewOnArrival(false);setRepair(undefined);setModal(undefined);setSimopsPreview(undefined);setPreviewDraft(undefined);
  },[stamp]);
  useEffect(()=>{
   setFrameError('');
@@ -291,7 +294,7 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  {historical?<>{frameError?<p>{frameError}</p>:replayFrame?<ReplayDetail frame={replayFrame}/>:<h2>Loading #{sequence}…</h2>}</>:schedule?<><small>{simopsPreview?'Preview':'Recorded schedule'} · read-only</small><h2>{clock(schedule.minute)} UTC</h2>
  {collision&&<><b className="hazard">{collision.issueKeyA} / {collision.issueKeyB}</b><p>{prose(collision.reason)}</p><p>{zones?.join(' · ')}</p></>}
  {conflicts.map((c,i)=><button key={i} className="list-row" onClick={()=>setTime({minute:c.overlapStartMinute??schedule.minute,conflict:c})}>{conflictLabel(c)}</button>)}
- <ScheduleReview key={stamp} site={site} preview={simopsPreview} setPreview={p=>{setSimopsPreview(p);if(p)expand('schedule')}} review={plan=>inspectSchedule(plan,previewDraft?.remediationType==='SIMOPS_REPAIR'?previewDraft:undefined)}/></>:
+ <ScheduleReview key={stamp} previewOnArrival={previewOnArrival} site={site} preview={simopsPreview} setPreview={p=>{setSimopsPreview(p);if(p)expand('schedule')}} review={plan=>inspectSchedule(plan,previewDraft?.remediationType==='SIMOPS_REPAIR'?previewDraft:undefined)}/></>:
  sandbox?<SimulationVerdictCard {...sim} {...{site,queue,compare}} setQueue={changeQueue} witness={hazard} draft={!!previewDraft} onCompare={()=>setCompare(!compare)} onReview={actions=>toLive(actions,actions===queue?previewDraft:undefined)}/>:
  lens==='Barriers'?<ResilienceOverlayPanel key={stamp} site={site} impact={impact} select={setImpact}/>:
  lens==='Topology'?<><button aria-pressed={arrange} onClick={()=>setArrange(!arrange)}>{arrange?'Finish arranging':'Arrange layout'}</button><Suspense fallback="Loading topology…"><TopologyEditor site={site} onSiteUpdated={update}/></Suspense></>:

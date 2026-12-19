@@ -118,22 +118,22 @@ export function busPoints(node:TopologyNode,stretch=1):Point[] {
 // space in the dense PV bay. Each pair is [drafting station, compact station].
 const compactPitch:Record<string,{columns:Point[];rows:Point[]}>={
  'hall-4':{
-  columns:[[420,420],[510,490],[650,575],[980,925],[1120,1120],[1186,1194]],
-  rows:[[70,80],[270,280],[330,312],[480,396],[590,544]],
+  columns:[[420,420],[510,490],[650,565],[800,738],[950,910],[980,925],[1120,1120],[1186,1194]],
+  rows:[[70,80],[270,255],[330,312],[480,396],[590,544]],
  },
  'process-200':{
-  columns:[],
+  columns:[[420,398],[510,516]],
   rows:[[90,150],[180,215],[320,310],[460,404],[550,494]],
  },
  'microgrid-500':{
-  columns:[[310,275],[620,480],[720,632],[840,710],[960,802],[1120,1042]],
-  rows:[[100,92],[210,160],[250,200],[340,336],[480,476],[550,518],[580,552]],
+  columns:[[310,267],[470,413],[620,526],[720,630],[840,711],[960,808],[1120,1050]],
+  rows:[[100,94],[210,160],[250,198],[340,348],[480,476],[550,518],[580,552]],
  },
 };
 // A narrow, tall bay needs a clear lane for the capacitor's live decay
 // reading between the switchyard bus and the earthing lead.
-const narrowPvColumns:Point[]=[[310,283],[410,374],[620,504],[720,612],[840,735],[960,960],[1120,1120]];
-const narrowHallColumns:Point[]=[[510,510],[650,620],[980,944],[1120,1120],[1186,1195]];
+const narrowPvColumns:Point[]=[[310,283],[410,374],[620,504],[720,612],[840,735],[960,960],[1120,1140]];
+const narrowHallColumns:Point[]=[[510,510],[650,598],[800,782],[980,944],[1120,1120],[1186,1195]];
 function pitch(stations:Point[]|undefined,end:number){
  if(!stations)return (v:number)=>v;
  const stops:Point[]=[[0,0],...stations,[end,end]];
@@ -156,7 +156,7 @@ export function spaceRows(base:Topology,paths:Route[],stretch:number,z:number,ta
  const col=pitch(narrowPv?narrowPvColumns:narrowHall?narrowHallColumns:compact?.columns,1200);
  const row=pitch(narrowPv?[[100,84],[210,168],[250,208],[340,340]]:compact?.rows,640);
  const yAt=(y:number)=>320+(row(y)-320)*stretch;
- const meterShift=base.id==='microgrid-500'&&(narrowPv||compact)?-70:0;
+ const meterShift=base.id==='microgrid-500'?(compact?-100:narrowPv?-70:0):0;
  const t={...base,nodes:base.nodes.map(n=>({...n,layout:{
    x:col(n.layout.x)+(n.id==='M-480'?meterShift:0),y:yAt(n.layout.y+(narrowPv&&n.id==='M-DC'?60:0)),
   }})),

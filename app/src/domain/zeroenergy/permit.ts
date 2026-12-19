@@ -99,6 +99,20 @@ function workGate(
   };
 }
 
+export function permitIsolation(snapshot: SiteSnapshot, p: Permit) {
+  const t = snapshot.topology;
+  const requirements: IsolationRequirement[] = [...p.isolationRequirements];
+  for (const deviceId of p.scope.mandatoryDeviceIds) {
+    if (!requirements.some(r => r.deviceId === deviceId)) {
+      const device = t.nodes.find(n => n.id === deviceId)?.device;
+      requirements.push({ deviceId, purpose: 'ISOLATE', requiredPosition: device?.isolationPosition ?? 'OPEN' });
+    }
+  }
+  const creditedCut = [...new Set(requirements.filter(r => r.purpose === 'ISOLATE').map(r => r.deviceId))]
+    .filter(id => { const n = t.nodes.find(n => n.id === id); return !!n && secured(snapshot, n, p.id); }).sort();
+  return { requirements, creditedCut };
+}
+
 export function evaluatePermit(
   snapshot: SiteSnapshot,
   permitId: Id,
@@ -112,13 +126,7 @@ export function evaluatePermit(
   const { residuals } = energySources(snapshot, g, now);
   const targets = p.scope.protectedPorts.map(portKey);
   const { witnesses } = paths(snapshot, g, g.primary, targets);
-  const requirements: IsolationRequirement[] = [...p.isolationRequirements];
-  for (const deviceId of p.scope.mandatoryDeviceIds) {
-    if (!requirements.some(r => r.deviceId === deviceId)) {
-      const device = t.nodes.find(n => n.id === deviceId)?.device;
-      requirements.push({ deviceId, purpose: 'ISOLATE', requiredPosition: device?.isolationPosition ?? 'OPEN' });
-    }
-  }
+  const { requirements, creditedCut } = permitIsolation(snapshot, p);
   const missingIsolators = requirements.filter(r => {
     const n = t.nodes.find(n => n.id === r.deviceId);
     const o = snapshot.observations[r.deviceId];
@@ -200,8 +208,6 @@ export function evaluatePermit(
     canTransitionTo[phase] = { allowed: reasons.length === 0, reasons };
   }
   const scopeResolvable = t.verified && targets.length > 0 && targets.every(k => g.refs.has(k));
-  const creditedCut = [...new Set(requirements.filter(r => r.purpose === 'ISOLATE').map(r => r.deviceId))]
-    .filter(id => { const n = t.nodes.find(n => n.id === id); return !!n && secured(snapshot, n, permitId); }).sort();
   const certificate = active && scopeResolvable
     ? certifyIsolation(snapshot, p.scope.protectedPorts, creditedCut, 'permit:' + p.id) : undefined;
   const evaluation: Omit<PermitEvaluation, 'gate'> = {

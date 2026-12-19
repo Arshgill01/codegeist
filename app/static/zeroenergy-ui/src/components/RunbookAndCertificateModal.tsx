@@ -1,4 +1,5 @@
-import {useState,useRef,useEffect,useMemo} from 'react';
+import {useState,useRef,useEffect} from 'react';
+import {useDecayClock} from './decay';
 import type {Permit,SwitchingRunbook} from '../../../../src/domain/zeroenergy/types';
 import type {SiteViewPayload} from '../../../../src/handlers/resolverContract';
 import {activeClaims} from '../../../../src/domain/zeroenergy/lockbox';
@@ -35,7 +36,7 @@ export function RunbookAndCertificateModal({site,targetNodeId,permit:p,onClose}:
  const [response,setBook]=useState<SwitchingRunbook>();
  const book=response?.snapshotRevision===s.revision&&response.topologyHash===s.topologyHash&&response.targetNodeId===targetNodeId?response:undefined;
  const [index,choose]=useState(0);
- const captured=useMemo(()=>utc(Date.now()),[s.stamp]);
+
  const [error,setError]=useState('');
  const tag=useRef<SVGSVGElement>(null),record=useRef<HTMLDivElement>(null);
  const ledger=useLedger(site);
@@ -54,7 +55,9 @@ export function RunbookAndCertificateModal({site,targetNodeId,permit:p,onClose}:
  const item=roster[index]??roster[0];
  const equipment=s.topology.nodes.find(n=>n.id===item?.device.deviceId);
  const ev=p&&site.permitEvaluations[p.id];
- const checks=p?meterChecks(site,p):[];
+ const now=useDecayClock(site,undefined,ev?.gate?.validUntilMs);
+ const captured=new Date(now).toISOString();
+ const checks=p?meterChecks(site,p,now):[];
  const valid=!!ev?.zeroEnergyVerified&&!!p&&!!proof(site,ev.certificate,{permit:p})&&checks.length>0&&checks.every(m=>m.valid)&&ledger.status==='Verified in browser';
  const entries=[
  ['Equipment',units([equipment?.id,equipment?.ratedLabel].filter(Boolean).join(' '))],

@@ -113,15 +113,13 @@ export function ScheduleRows({site,preview,inspect}:{site:SiteViewPayload;previe
  })}
  </div>
 }
-export function ScheduleReview({site,preview,setPreview,review}:{site:SiteViewPayload;preview?:SimopsPlan;setPreview:(p?:SimopsPlan)=>void;review?:(p:SimopsPlan)=>void}){
+export function ScheduleReview({site,preview,setPreview,review,previewOnArrival}:{site:SiteViewPayload;previewOnArrival?:boolean;preview?:SimopsPlan;setPreview:(p?:SimopsPlan)=>void;review?:(p:SimopsPlan)=>void}){
  const [note,setNote]=useState('');
  const current=useRef(0);
  useEffect(()=>()=>{current.current++},[site.snapshot.stamp]);
  const {clock}=horizon(site);
  const changed=preview?.after.filter(row=>site.simopsPlan.before.some(b=>b.permitId===row.permitId&&b.startMinute!==row.startMinute))??[];
- return <section className="schedule-review">
- <button disabled={note==='Checking…'} onClick={async()=>{
-  if(preview){setPreview(undefined);return}
+ async function computePreview(){
   const request=++current.current;
   setNote('Checking…');
   const r=await callResolver('optimizeSimops',{siteId:site.snapshot.siteId,commit:false});
@@ -129,7 +127,10 @@ export function ScheduleReview({site,preview,setPreview,review}:{site:SiteViewPa
   if(!r.ok){setNote(r.message);return}
   if(!feasible(site,r.data.plan,site.snapshot.stamp)){setNote('Repair unavailable · '+human(r.data.plan.status));return}
   setPreview(r.data.plan);setNote('');
- }}>{preview?'Show recorded':'Preview repair'}</button><span role="status">{note}</span>
+ }
+ useEffect(()=>{if(previewOnArrival)void computePreview()},[]);
+ return <section className="schedule-review">
+ <button disabled={note==='Checking…'} onClick={()=>preview?setPreview(undefined):computePreview()}>{preview?'Show recorded':'Preview repair'}</button><span role="status">{note}</span>
  {preview&&<><p>{plural(preview.initialConflicts.length,'conflict')} → 0 · {preview.status==='OPTIMAL'?'Optimal':'Feasible · optimality unproven'} · Finish {finish(preview.after,clock)}</p>
  {changed.map(a=><p key={a.permitId}>{a.issueKey} · {clock(a.proposedStartMinute)} → {clock(a.startMinute)}–{clock(a.endMinute)}</p>)}
  {review&&changed.length>0&&<button onClick={()=>review(preview)}>Review in Live</button>}</>}
