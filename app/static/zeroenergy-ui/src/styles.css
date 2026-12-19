@@ -50,10 +50,12 @@ html[data-color-mode="light"] {
   --ze-dead: var(--ds-border-bold, #758195);
   --ze-dead-casing: rgba(117, 129, 149, 0.16);
 
-  --ze-residual: var(--ds-chart-yellow-bold, #946F00);
+  --ze-residual: var(--ds-text-warning, #7F5F01);
+  --ze-residual-text: var(--ds-text-warning, #7F5F01);
   --ze-residual-stroke: var(--ds-background-warning-bold, #CF9F02);
   --ze-residual-bg: var(--ds-background-warning, #FFF7D6);
   --ze-residual-halo: rgba(207, 159, 2, 0.26);
+  --ze-warning-inverse: var(--ds-text-warning-inverse, #172B4D);
 
   --ze-hazard: var(--ds-chart-red-bold, #C9372C);
   --ze-hazard-bg: var(--ds-background-danger, #FFECEB);
@@ -116,10 +118,12 @@ html[data-color-mode="dark"] {
   --ze-dead: var(--ds-border-bold, #596773);
   --ze-dead-casing: rgba(89, 103, 115, 0.22);
 
-  --ze-residual: var(--ds-chart-yellow-bold, #F5CD47);
+  --ze-residual: var(--ds-text-warning, #F5CD47);
+  --ze-residual-text: var(--ds-text-warning, #F5CD47);
   --ze-residual-stroke: var(--ds-chart-yellow-bold, #F5CD47);
   --ze-residual-bg: rgba(245, 205, 71, 0.15);
   --ze-residual-halo: rgba(245, 205, 71, 0.30);
+  --ze-warning-inverse: var(--ds-text-warning-inverse, #161A1D);
 
   --ze-hazard: var(--ds-chart-red-bold, #F87168);
   --ze-hazard-bg: var(--ds-background-danger, #42221F);
@@ -226,6 +230,7 @@ body,
   .ze-conduit-backfeed,
   .ze-conduit-halo,
   .ze-residual-halo,
+  .ze-resilience-halo,
   .ze-collision-band {
     animation: none !important;
   }
@@ -943,6 +948,25 @@ html[data-motion="reduced"] .ze-node-frame {
   dominant-baseline: central;
 }
 
+/* High-contrast dark ink on bright yellow [B1] bleed pill in both Light & Dark themes (#8 item 13) */
+.ze-callout-pill[data-kind="bleed"] + .ze-callout-text,
+.ze-callout-text[data-kind="bleed"] {
+  fill: var(--ze-warning-inverse);
+}
+
+/* RACK_LOAD A/B indicator contrast across Light & Dark themes (#8 item 13) */
+.ze-rack-feed-text[data-energized="true"] {
+  fill: var(--ze-text-inverse);
+  font-family: var(--ze-font-mono);
+  font-weight: 800;
+}
+
+.ze-rack-feed-text[data-energized="false"] {
+  fill: var(--ze-text);
+  font-family: var(--ze-font-mono);
+  font-weight: 800;
+}
+
 /* Node Symbol Interactive Styling */
 .ze-node-group {
   cursor: pointer;
@@ -1362,8 +1386,8 @@ html[data-motion="reduced"] .ze-node-frame {
 
 .ze-modal {
   width: 100%;
-  max-width: 620px;
-  max-height: 88vh;
+  max-width: 780px;
+  max-height: 90vh;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -1478,4 +1502,323 @@ html[data-motion="reduced"] .ze-node-frame {
 .ze-select[aria-invalid="true"],
 .ze-textarea[aria-invalid="true"] {
   border-color: var(--ze-hazard-border);
+}
+
+/* --- Accessibility Utility --- */
+.ze-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* --- Wave 1C / 1D / Wave 2 Moonshot Surfaces --- */
+.ze-studio-overlay-slot {
+  padding: 10px 16px 0;
+  background: var(--ze-bg-panel);
+  border-bottom: 1px solid var(--ze-border);
+}
+
+/* Moonshot #1: Cryptographic Time-Travel SHA-256 Replay Scrubber */
+.ze-replay-bar {
+  margin-bottom: 10px;
+  gap: 10px;
+}
+
+.ze-replay-controls-row {
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ze-replay-seq-counter {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ze-text);
+}
+
+.ze-replay-transport {
+  gap: 4px;
+}
+
+.ze-replay-slider-wrap {
+  flex: 1 1 200px;
+  min-width: 150px;
+  display: flex;
+  align-items: center;
+}
+
+.ze-replay-slider {
+  width: 100%;
+  accent-color: var(--ze-rovo-bold);
+  cursor: pointer;
+}
+
+.ze-replay-meta-row {
+  padding-top: 6px;
+  border-top: 1px solid var(--ze-border);
+  gap: 6px;
+}
+
+.ze-replay-summary {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ze-text);
+}
+
+.ze-replay-deltas {
+  gap: 6px;
+}
+
+.ze-canvas-stage[data-replay="true"] {
+  box-shadow: inset 0 0 0 2px var(--ze-rovo-border);
+}
+
+.ze-schematic-svg[data-replay-active="true"] {
+  cursor: default;
+}
+
+/* Moonshot #2: Automated N-1 Fault Resilience Heatmap & 2N SLA Panel */
+.ze-resilience-panel {
+  margin-bottom: 10px;
+  gap: 10px;
+}
+
+.ze-resilience-metrics {
+  margin-top: 2px;
+}
+
+.ze-resilience-sla-section {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--ze-bg-subtle);
+  border: 1px solid var(--ze-border);
+}
+
+.ze-resilience-sla-chip {
+  gap: 6px;
+}
+
+.ze-resilience-detail {
+  gap: 6px;
+}
+
+.ze-resilience-mitigation {
+  font-size: 12px;
+  color: var(--ze-text);
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: var(--ze-bg-elevated);
+  border: 1px solid var(--ze-border);
+}
+
+.ze-resilience-list-wrap {
+  gap: 8px;
+}
+
+.ze-resilience-impact-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.ze-resilience-impact-row {
+  padding: 9px 11px;
+  gap: 5px;
+  border-left-width: 3px;
+}
+
+.ze-resilience-impact-row[data-classification="SINGLE_POINT_SAFETY_BREACH"] {
+  border-left-color: var(--ze-hazard);
+}
+
+.ze-resilience-impact-row[data-classification="SPOF_LOAD_BLACKOUT"],
+.ze-resilience-impact-row[data-classification="DEGRADED_REDUNDANCY"] {
+  border-left-color: var(--ze-residual-stroke);
+}
+
+.ze-resilience-impact-row[data-classification="DEFENSE_IN_DEPTH_OK"] {
+  border-left-color: var(--ze-verified);
+}
+
+.ze-resilience-halo {
+  pointer-events: none;
+}
+
+.ze-resilience-halo[data-classification="SINGLE_POINT_SAFETY_BREACH"] {
+  animation: zeHaloPulse 1.15s ease-in-out infinite;
+}
+
+.ze-resilience-tag,
+.ze-load-sla-pill,
+.ze-non-isolating-badge,
+.ze-whatif-step-pill {
+  pointer-events: none;
+}
+
+/* Moonshot #5: Direct On-Canvas Switching, Drag-to-Arrange & Guided Judge Tour */
+.ze-node-group[data-whatif-interactive="true"] {
+  cursor: pointer;
+}
+
+.ze-node-group[data-whatif-interactive="true"]:hover .ze-node-frame {
+  stroke: var(--ze-brand);
+  stroke-width: 2.6;
+}
+
+.ze-node-group[data-arrange-mode="true"] {
+  cursor: grab;
+}
+
+.ze-node-group[data-dragging="true"] {
+  cursor: grabbing;
+}
+
+.ze-node-group[data-dragging="true"] .ze-node-frame {
+  stroke: var(--ze-brand);
+  stroke-width: 2.8;
+}
+
+.ze-schematic-svg[data-arrange-mode="true"] {
+  cursor: crosshair;
+}
+
+.ze-judge-tour {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 16px;
+  background: var(--ze-bg-elevated);
+  border-bottom: 1px solid var(--ze-border);
+}
+
+.ze-judge-tour-bar {
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ze-judge-drills-strip {
+  gap: 6px;
+}
+
+.ze-judge-drill-btn {
+  gap: 6px;
+}
+
+.ze-judge-drill-btn[data-tone="danger"] {
+  border-color: var(--ze-hazard-border);
+}
+
+.ze-judge-drill-btn[data-tone="warning"] {
+  border-color: var(--ze-residual-stroke);
+}
+
+.ze-judge-drill-btn[data-tone="rovo"] {
+  border-color: var(--ze-rovo-border);
+}
+
+.ze-judge-drill-btn[data-tone="verified"] {
+  border-color: var(--ze-verified-border);
+}
+
+.ze-judge-drill-btn[data-tone="fluid"] {
+  border-color: var(--ze-fluid);
+}
+
+/* External MCP Quick-Connect Drawer */
+.ze-mcp-drawer {
+  gap: 10px;
+}
+
+.ze-mcp-code-inline {
+  padding: 3px 7px;
+  border-radius: 4px;
+  background: var(--ze-bg-elevated);
+  border: 1px solid var(--ze-border);
+  font-size: 11px;
+  color: var(--ze-text);
+  word-break: break-all;
+}
+
+.ze-mcp-code-block {
+  display: block;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: var(--ze-bg-elevated);
+  border: 1px solid var(--ze-border);
+  font-size: 11px;
+  color: var(--ze-text);
+  word-break: break-all;
+}
+
+.ze-mcp-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 5px;
+  background: var(--ze-bg-elevated);
+  border: 1px solid var(--ze-border);
+  font-size: 11px;
+  color: var(--ze-text);
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.ze-mcp-tool-list {
+  max-height: 185px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.ze-mcp-tool-row {
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: var(--ze-bg-elevated);
+  border: 1px solid var(--ze-border);
+  font-size: 11px;
+}
+
+/* Secondary Print Support for OSHA Runbook & Lockbox Certificate Modal */
+@media print {
+  .ze-regulatory-bar,
+  .ze-studio-header,
+  .ze-kpi-strip,
+  .ze-mode-tabs,
+  .ze-judge-tour,
+  .ze-studio-overlay-slot,
+  .ze-banner,
+  .ze-canvas-toolbar,
+  .ze-canvas-legend,
+  .ze-btn {
+    display: none !important;
+  }
+
+  .ze-modal-backdrop {
+    position: static;
+    padding: 0;
+    background: #FFFFFF;
+  }
+
+  .ze-modal {
+    max-width: 100%;
+    max-height: none;
+    overflow: visible;
+    border: none;
+    box-shadow: none;
+    background: #FFFFFF;
+    color: #172B4D;
+  }
+
+  .ze-card {
+    break-inside: avoid;
+    border-color: #C1C7D0;
+    background: #FFFFFF;
+    color: #172B4D;
+  }
 }

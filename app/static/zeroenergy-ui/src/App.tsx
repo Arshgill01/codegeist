@@ -31,7 +31,7 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
   const isAutomationSurface = surfaceContext.surface === 'automationConfig';
 
   const loadBootstrap = useCallback(
-    async (explicitSiteId?: Id | null) => {
+    async (explicitSiteId?: Id | null, options?: { preserveAlert?: boolean }) => {
       if (explicitSiteId === null) {
         activeSiteIdRef.current = undefined;
       }
@@ -56,7 +56,9 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
       }
       if (res.ok) {
         activeSiteIdRef.current = res.data.activeSite?.snapshot.siteId;
-        setActiveAlert(null);
+        if (!options?.preserveAlert) {
+          setActiveAlert(null);
+        }
         setBootstrap(res.data);
       }
     },
@@ -92,7 +94,7 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
         setRetryCountdown(alert.retryAfterSeconds);
       }
       if (alert.code === 'STALE_SNAPSHOT') {
-        void loadBootstrap();
+        void loadBootstrap(undefined, { preserveAlert: true });
       } else if (
         alert.code === 'GUARD_BLOCKED' &&
         (alert.details?.eventType === 'METER_LIVE_DETECTED' ||
@@ -234,7 +236,9 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
           {alertBanner}
           <CommandStudio
             bootstrap={bootstrap}
-            scopedProjectKey={surfaceContext.projectKey || 'DC'}
+            scopedProjectKey={
+              surfaceContext.projectKey ?? (surfaceContext.inForgeIframe ? undefined : 'DC')
+            }
             onRefreshBootstrap={loadBootstrap}
             onSiteUpdated={handleSiteUpdated}
           />
@@ -247,7 +251,9 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
           {alertBanner}
           <IssuePanelView
             bootstrap={bootstrap}
-            issueKey={surfaceContext.issueKey || 'DC-102'}
+            issueKey={
+              surfaceContext.issueKey ?? (surfaceContext.inForgeIframe ? '' : 'DC-102')
+            }
             onSiteUpdated={handleSiteUpdated}
           />
         </>
@@ -259,7 +265,9 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
           {alertBanner}
           <IssueContextView
             bootstrap={bootstrap}
-            issueKey={surfaceContext.issueKey || 'DC-102'}
+            issueKey={
+              surfaceContext.issueKey ?? (surfaceContext.inForgeIframe ? '' : 'DC-102')
+            }
           />
         </>
       );
@@ -272,6 +280,7 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
             bootstrap={bootstrap}
             editMode={false}
             configuredSiteId={String(surfaceContext.gadgetConfig?.siteId ?? 'all')}
+            gadgetId={surfaceContext.gadgetId}
             onRefresh={() => loadBootstrap()}
           />
         </>
@@ -285,6 +294,7 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
             bootstrap={bootstrap}
             editMode={true}
             configuredSiteId={String(surfaceContext.gadgetConfig?.siteId ?? 'all')}
+            gadgetId={surfaceContext.gadgetId}
             onRefresh={() => loadBootstrap()}
           />
         </>

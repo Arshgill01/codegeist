@@ -6,7 +6,6 @@ import type {
   ResolverResponse,
 } from '../../../src/handlers/resolverContract';
 import type { Id } from '../../../src/domain/zeroenergy/types';
-import { mockInvoke } from './mockData';
 
 export type ResolvedSurfaceKind =
   | 'global'
@@ -28,6 +27,7 @@ export interface ResolvedSurfaceContext {
   issueId?: string;
   siteId?: Id;
   unboundPreview?: boolean;
+  gadgetId?: string;
   gadgetConfig?: Record<string, unknown>;
   automationConfig?: Record<string, unknown>;
   automationInvalidInputs?: Record<string, string>;
@@ -50,6 +50,15 @@ export const inForgeIframe: boolean =
   Boolean((globalThis as { __bridge?: { callBridge?: unknown } }).__bridge?.callBridge);
 
 let cachedBridgePromise: Promise<BridgeModule> | null = null;
+let cachedMockModulePromise: Promise<typeof import('./mockData')> | null = null;
+
+async function loadMockInvoke(): Promise<(typeof import('./mockData'))['mockInvoke']> {
+  if (!cachedMockModulePromise) {
+    cachedMockModulePromise = import('./mockData');
+  }
+  const mod = await cachedMockModulePromise;
+  return mod.mockInvoke;
+}
 
 async function loadForgeBridge(): Promise<BridgeModule> {
   if (!inForgeIframe) {
@@ -255,15 +264,20 @@ export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
       automationConfig: params.get('actionKey') || 'evaluate-permit-gate',
     };
 
+    const rawSiteId = params.get('siteId');
+    const standaloneSiteId =
+      rawSiteId && rawSiteId !== 'all' ? rawSiteId : undefined;
+
     return {
       surface,
       inForgeIframe: false,
       moduleKey: moduleKeyMap[surface],
       projectKey: surface === 'project' ? params.get('projectKey') || 'DC' : params.get('projectKey') || undefined,
       issueKey: defaultIssue,
-      siteId: params.get('siteId') || undefined,
+      siteId: standaloneSiteId,
       unboundPreview,
-      gadgetConfig: { siteId: params.get('siteId') || 'all' },
+      gadgetId: params.get('gadgetId') || undefined,
+      gadgetConfig: { siteId: rawSiteId || 'all' },
       automationConfig: {
         siteId: 'hall-4',
         equipmentId: 'P-201',
@@ -309,10 +323,26 @@ export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
     moduleKey === 'evaluate-permit-gate' ||
     moduleKey === 'compute-safe-isolation' ||
     moduleKey === 'simulate-switch-action' ||
-    moduleKey === 'optimize-simops-schedule'
+    moduleKey === 'optimize-simops-schedule' ||
+    moduleKey === 'analyze-n1-resilience' ||
+    moduleKey === 'generate-switching-runbook'
   ) {
     surface = 'automationConfig';
   }
+
+  const gadgetConfig = (ext.gadgetConfiguration as Record<string, unknown> | undefined) ?? undefined;
+  const configuredSiteId =
+    typeof gadgetConfig?.siteId === 'string' &&
+    gadgetConfig.siteId.trim() !== '' &&
+    gadgetConfig.siteId !== 'all'
+      ? gadgetConfig.siteId
+      : undefined;
+  const gadgetId =
+    typeof ext.gadgetId === 'string' && ext.gadgetId
+      ? ext.gadgetId
+      : typeof ctx.localId === 'string' && ctx.localId
+        ? ctx.localId
+        : undefined;
 
   return {
     surface,
@@ -321,7 +351,9 @@ export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
     projectKey,
     issueKey,
     issueId,
-    gadgetConfig: (ext.gadgetConfiguration as Record<string, unknown> | undefined) ?? undefined,
+    siteId: configuredSiteId,
+    gadgetId,
+    gadgetConfig,
     automationConfig: autoExt.inputs,
     automationInvalidInputs: autoExt.invalidInputs,
     rawContext: ctx,
@@ -334,6 +366,7 @@ export async function callResolver<M extends ResolverMethodName>(
   options?: { silent?: boolean },
 ): Promise<ResolverResponse<ResolverMethodMap[M]['res']>> {
   if (!inForgeIframe) {
+    const mockInvoke = await loadMockInvoke();
     const res = await mockInvoke(method, req);
     if (!res.ok && !options?.silent) {
       emitBridgeAlert({
