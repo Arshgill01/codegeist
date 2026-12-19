@@ -42,6 +42,53 @@ const ALL_CARRIERS: Carrier[] = [
   'HYDROCARBON',
 ];
 
+const FLUID_NODE_KINDS: ReadonlySet<NodeKind> = new Set<NodeKind>([
+  'VALVE',
+  'BYPASS_VALVE',
+  'CHECK_VALVE',
+  'PUMP',
+  'CHILLER',
+  'CDU',
+  'ACCUMULATOR',
+]);
+
+const ELECTRICAL_ONLY_KINDS: ReadonlySet<NodeKind> = new Set<NodeKind>([
+  'UTILITY_FEED',
+  'GENERATOR',
+  'UPS',
+  'TRANSFORMER',
+  'BUS',
+  'BREAKER',
+  'TIE_BREAKER',
+  'DISCONNECT',
+  'PDU',
+  'RACK_LOAD',
+]);
+
+function isElectricalCarrier(c: Carrier): boolean {
+  return c === 'ELECTRICAL_480V' || c === 'ELECTRICAL_DC';
+}
+
+function chooseValidCarrierForKind(kind: NodeKind, current: Carrier): Carrier {
+  if (FLUID_NODE_KINDS.has(kind)) {
+    return isElectricalCarrier(current) ? 'PRESSURIZED_GLYCOL' : current;
+  }
+  if (ELECTRICAL_ONLY_KINDS.has(kind)) {
+    return isElectricalCarrier(current) ? current : 'ELECTRICAL_480V';
+  }
+  return current;
+}
+
+function detectNetlistFormat(raw: string): 'json' | 'csv' | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{')) return 'json';
+  if (trimmed.startsWith('record,id,payload') || /^(TOPOLOGY|ZONE|NODE|EDGE|RESIDUAL|METER),/m.test(trimmed)) {
+    return 'csv';
+  }
+  return null;
+}
+
 function triggerBlobDownload(filename: string, mimeType: string, content: string): void {
   const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
@@ -51,7 +98,7 @@ function triggerBlobDownload(filename: string, mimeType: string, content: string
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export interface TopologyEditorProps {
@@ -71,8 +118,17 @@ export function TopologyEditor({
     [topology.nodes],
   );
 
+  // Permits whose bound topologyHash has drifted from current snapshot.topologyHash (#7/#8 permabrick fix)
+  const driftedPermits = useMemo(
+    () =>
+      Object.values(snapshot.permits).filter(
+        (p) => p.phase !== 'RESTORED' && p.topologyHash !== snapshot.topologyHash,
+      ),
+    [snapshot.permits, snapshot.topologyHash],
+  );
+
   // Fault injection controls
-  const [faultDeviceId, setFaultDeviceId] = useState<Id>(lockableDevices[0]?.id ?? 'TB-1');
+  const [faultDeviceId, setFaultDeviceId] = useState<Id>(lockableDevices[0]?.id ?? '');
   const [faultMode, setFaultMode] = useState<'NONE' | 'STUCK_CLOSED' | 'STUCK_OPEN' | 'FAILED_OPEN'>('STUCK_CLOSED');
 
   // Visual Add Node controls
@@ -80,7 +136,7 @@ export function TopologyEditor({
   const [newNodeLabel, setNewNodeLabel] = useState<string>('Aux Disconnect AUX-1');
   const [newNodeKind, setNewNodeKind] = useState<NodeKind>('DISCONNECT');
   const [newNodeCarrier, setNewNodeCarrier] = useState<Carrier>('ELECTRICAL_480V');
-  const [newNodeZone, setNewNodeZone] = useState<Id>(topology.zones[0]?.id ?? 'Z-SWGR');
+  const [newNodeZone, setNewNodeZone] = useState<Id>(topology.zones[0]?.id ?? '');
   const [newNodeX, setNewNodeX] = useState<number>(790);
   const [newNodeY, setNewNodeY] = useState<number>(150);
 
@@ -92,7 +148,6 @@ export function TopologyEditor({
   // Netlist CSV / JSON Paste / Import / Export
   const [netlistFormat, setNetlistFormat] = useState<'json' | 'csv'>('json');
   const [netlistText, setNetlistText] = useState<string>(() => JSON.stringify(topology, null, 2));
-  const [markImportVerified, setMarkImportVerified] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<{ tone: 'success' | 'danger' | 'warning'; text: string } | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
 
@@ -116,36 +171,72 @@ export function TopologyEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [snapshot.siteId]);
 
+  const handleSelectNodeKind = (kind: NodeKind) => {
+    setNewNodeKind(kind);
+    setNewNodeCarrier((prev) => chooseValidCarrierForKind(kind, prev));
+  };
+
+  const handleNetlistTextChange = (nextText: string) => {
+    setNetlistText(nextText);
+    const detected = detectNetlistFormat(nextText);
+    if (detected && detected !== netlistFormat) {
+      setNetlistFormat(detected);
+    }
+  };
+
   const validationPreview = useMemo(() => {
     const trimmed = netlistText.trim();
-    if (!trimmed) return { valid: false, summary: 'Paste or upload a JSON or RFC 4180 CSV netlist to validate.' };
-    if (netlistFormat === 'json' || trimmed.startsWith('{')) {
+    if (!trimmed) {
+      return {
+        valid: false,
+        effectiveFormat: netlistFormat,
+        summary: 'Paste or upload a JSON or RFC 4180 CSV netlist to validate.',
+      };
+    }
+    const effectiveFormat = detectNetlistFormat(trimmed) ?? netlistFormat;
+    if (effectiveFormat === 'json') {
       try {
         const parsed = JSON.parse(trimmed) as Partial<Topology>;
         if (parsed.schemaVersion !== 1 || !Array.isArray(parsed.nodes) || !Array.isArray(parsed.edges)) {
-          return { valid: false, summary: 'Invalid JSON schema: requires schemaVersion=1, nodes[], and edges[].' };
+          return {
+            valid: false,
+            effectiveFormat,
+            summary: 'Invalid JSON schema: requires schemaVersion=1, nodes[], and edges[].',
+          };
         }
         return {
           valid: true,
+          effectiveFormat,
           summary: `Valid JSON v1 netlist: "${parsed.name ?? parsed.id}" · ${parsed.nodes.length} nodes · ${parsed.edges.length} conduits · ${parsed.zones?.length ?? 0} zones.`,
         };
       } catch (err) {
-        return { valid: false, summary: `JSON syntax error: ${err instanceof Error ? err.message : 'Malformed JSON'}` };
+        return {
+          valid: false,
+          effectiveFormat,
+          summary: `JSON syntax error: ${err instanceof Error ? err.message : 'Malformed JSON'}`,
+        };
       }
     }
-    const lines = trimmed.split(/\r?\n/).filter(Boolean);
-    if (!lines[0]?.startsWith('record,id,payload')) {
-      return { valid: false, summary: 'Invalid CSV header: first line must be "record,id,payload".' };
+
+    const lines = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    if (!lines[0]?.trim().startsWith('record,id,payload')) {
+      return {
+        valid: false,
+        effectiveFormat,
+        summary: 'Invalid CSV header: first line must be "record,id,payload".',
+      };
     }
     const nodeRows = lines.filter((l) => l.startsWith('NODE,')).length;
     const edgeRows = lines.filter((l) => l.startsWith('EDGE,')).length;
     return {
       valid: true,
+      effectiveFormat,
       summary: `Valid RFC 4180 CSV netlist: ${lines.length - 1} records (${nodeRows} NODE, ${edgeRows} EDGE).`,
     };
   }, [netlistText, netlistFormat]);
 
   const handleInjectFault = async () => {
+    if (!faultDeviceId) return;
     setBusy(true);
     setStatusMessage(null);
     try {
@@ -207,6 +298,30 @@ export function TopologyEditor({
     }
   };
 
+  const handleRebaselinePermits = async () => {
+    setBusy(true);
+    setStatusMessage(null);
+    try {
+      const res = await callResolver('reverifyPermitsForTopology', {
+        siteId: snapshot.siteId,
+        rationale: `Safety reviewer re-baselined active permits against verified topology revision ${topology.revision}.`,
+        expectedStamp: snapshot.stamp,
+        commandId: makeCommandId('rebaseline'),
+      });
+      if (res.ok) {
+        onSiteUpdated(res.data);
+        setStatusMessage({
+          tone: 'success',
+          text: `Re-baselined active permits to topology revision ${res.data.snapshot.topology.revision} (${res.data.snapshot.topologyHash.slice(0, 12)}…) and committed TOPOLOGY_REBASELINED audit block ✓`,
+        });
+      } else {
+        setStatusMessage({ tone: 'danger', text: res.message });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleAddVisualNode = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanId = newNodeId.trim();
@@ -216,6 +331,7 @@ export function TopologyEditor({
       return;
     }
 
+    const safeCarrier = chooseValidCarrierForKind(newNodeKind, newNodeCarrier);
     const isSwitchKind =
       newNodeKind === 'BREAKER' ||
       newNodeKind === 'TIE_BREAKER' ||
@@ -223,24 +339,29 @@ export function TopologyEditor({
       newNodeKind === 'VALVE' ||
       newNodeKind === 'BYPASS_VALVE' ||
       newNodeKind === 'BLEED_VALVE';
+    const isSourceKind =
+      newNodeKind === 'UTILITY_FEED' ||
+      newNodeKind === 'GENERATOR' ||
+      newNodeKind === 'UPS';
+    const isCheckKind = newNodeKind === 'CHECK_VALVE';
 
     const addedNode: TopologyNode = {
       id: cleanId,
       label: newNodeLabel.trim() || cleanId,
-      ratedLabel: newNodeCarrier.replace('ELECTRICAL_', '').replace('PRESSURIZED_', ''),
+      ratedLabel: safeCarrier.replace('ELECTRICAL_', '').replace('PRESSURIZED_', ''),
       kind: newNodeKind,
       zoneIds: newNodeZone ? [newNodeZone] : [],
       ports: [
-        { id: 'in', carrier: newNodeCarrier },
-        { id: 'out', carrier: newNodeCarrier },
+        { id: 'in', carrier: safeCarrier },
+        { id: 'out', carrier: safeCarrier },
       ],
       transfers: [
         {
           id: `tr-${cleanId}`,
           from: 'in',
           to: 'out',
-          direction: 'BOTH',
-          kind: isSwitchKind ? 'SWITCH' : 'PASS',
+          direction: isCheckKind ? 'FORWARD' : 'BOTH',
+          kind: isSwitchKind ? 'SWITCH' : isCheckKind ? 'CHECK' : 'PASS',
         },
       ],
       ...(isSwitchKind
@@ -254,9 +375,8 @@ export function TopologyEditor({
             },
           }
         : {}),
-      sourcePorts:
-        newNodeKind === 'UTILITY_FEED' || newNodeKind === 'GENERATOR' ? ['out'] : [],
-      criticality: 1,
+      sourcePorts: isSourceKind ? ['out'] : [],
+      criticality: newNodeKind === 'RACK_LOAD' || newNodeKind === 'PDU' || newNodeKind === 'PUMP' ? 2 : 1,
       layout: { x: Number(newNodeX) || 500, y: Number(newNodeY) || 250 },
     };
 
@@ -277,7 +397,10 @@ export function TopologyEditor({
       if (res.ok) {
         onSiteUpdated(res.data);
         setNetlistText(JSON.stringify(res.data.snapshot.topology, null, 2));
-        setStatusMessage({ tone: 'success', text: `Added ${newNodeKind} node "${cleanId}" to schematic.` });
+        setStatusMessage({
+          tone: 'success',
+          text: `Added ${newNodeKind} node "${cleanId}" (${safeCarrier}) to schematic. Click "Re-baseline Active Permits" if active permits show topology revision drift.`,
+        });
       } else {
         setStatusMessage({ tone: 'danger', text: res.message });
       }
@@ -373,25 +496,23 @@ export function TopologyEditor({
 
   const handleImportNetlist = async () => {
     const trimmed = netlistText.trim();
-    if (!trimmed) return;
-    const isJson = trimmed.startsWith('{');
+    if (!trimmed || !validationPreview.valid) return;
+    const isJson = validationPreview.effectiveFormat === 'json';
     setBusy(true);
     setStatusMessage(null);
     try {
       const res = await callResolver('updateTopology', {
         siteId: snapshot.siteId,
         ...(isJson ? { jsonText: trimmed } : { csvText: trimmed }),
-        markVerified: markImportVerified,
+        markVerified: false,
         expectedStamp: snapshot.stamp,
         commandId: makeCommandId('import-top'),
       });
       if (res.ok) {
         onSiteUpdated(res.data);
         setStatusMessage({
-          tone: res.data.snapshot.topology.verified ? 'success' : 'warning',
-          text: res.data.snapshot.topology.verified
-            ? 'Imported netlist and marked verified.'
-            : 'Imported netlist in fail-closed UNVERIFIED review state. Review and click "Mark Topology Verified" when ready.',
+          tone: 'warning',
+          text: 'Imported netlist in fail-closed UNVERIFIED review state. Review topology and click "Mark Topology Verified", then re-baseline active permits when ready.',
         });
       } else {
         setStatusMessage({ tone: 'danger', text: res.message });
@@ -407,7 +528,8 @@ export function TopologyEditor({
     const reader = new FileReader();
     reader.onload = () => {
       const content = typeof reader.result === 'string' ? reader.result : '';
-      setNetlistFormat(file.name.endsWith('.csv') ? 'csv' : 'json');
+      const detected = detectNetlistFormat(content) ?? (file.name.endsWith('.csv') ? 'csv' : 'json');
+      setNetlistFormat(detected);
       setNetlistText(content);
     };
     reader.readAsText(file);
@@ -419,7 +541,7 @@ export function TopologyEditor({
       {!topology.verified && (
         <div className="ze-banner" data-tone="warning">
           <span>
-            UNVERIFIED TOPOLOGY HOLD: Imported or edited topology starts unverified (`UNKNOWN_UNVERIFIED`) until reviewed by a safety engineer.
+            UNVERIFIED TOPOLOGY HOLD: Imported or edited topology starts unverified (<code>UNKNOWN_UNVERIFIED</code>) until reviewed by a safety engineer.
           </span>
           <button
             type="button"
@@ -429,6 +551,28 @@ export function TopologyEditor({
             onClick={() => void handleToggleVerified(true)}
           >
             ✓ Mark Topology Verified
+          </button>
+        </div>
+      )}
+
+      {/* Topology Revision Drift vs. Active Permits Re-Baseline Banner */}
+      {driftedPermits.length > 0 && (
+        <div className="ze-banner" data-tone="warning" data-testid="permit-rebaseline-banner">
+          <span className="ze-mono">
+            TOPOLOGY REVISION DRIFT: {driftedPermits.length} active permit(s) ({driftedPermits.map((p) => p.issueKey).join(', ')}) reference an earlier topology hash.
+            {!topology.verified
+              ? ' Mark topology verified first, then re-baseline permits.'
+              : ' Re-baseline after verifying isolation boundaries remain intact.'}
+          </span>
+          <button
+            type="button"
+            className="ze-btn ze-btn-sm"
+            data-variant="primary"
+            data-testid="rebaseline-permits-btn"
+            disabled={busy || !topology.verified}
+            onClick={() => void handleRebaselinePermits()}
+          >
+            🔄 Re-baseline Active Permits
           </button>
         </div>
       )}
@@ -447,7 +591,7 @@ export function TopologyEditor({
             <span className="ze-pill" data-tone="danger">DEMO / PROOF TEST</span>
           </div>
           <p className="ze-help-text">
-            Inject physical device faults (e.g. <code>TB-1 = STUCK_CLOSED</code> or <code>BY = FAILED_OPEN</code>) to verify real-time graph re-evaluation and fail-closed <code>CANNOT_ISOLATE</code> proofs.
+            Inject physical device faults (e.g. <code>STUCK_CLOSED</code> or <code>FAILED_OPEN</code>) to verify real-time graph re-evaluation and fail-closed <code>CANNOT_ISOLATE</code> proofs.
           </p>
           <div className="ze-row-wrap">
             <select
@@ -479,31 +623,44 @@ export function TopologyEditor({
               type="button"
               className="ze-btn"
               data-variant={faultMode === 'NONE' ? 'success' : 'danger'}
-              disabled={busy}
+              disabled={busy || !faultDeviceId}
               onClick={() => void handleInjectFault()}
             >
               {faultMode === 'NONE' ? 'Restore Healthy Device' : 'Inject Fault'}
             </button>
           </div>
-          <div className="ze-row">
+          <div className="ze-row-wrap">
             <span className="ze-mono">
               Review Status: {topology.verified ? 'VERIFIED ✓' : 'UNVERIFIED'} (rev {topology.revision})
             </span>
-            <button
-              type="button"
-              className="ze-btn ze-btn-sm"
-              disabled={busy}
-              onClick={() => void handleToggleVerified(!topology.verified)}
-            >
-              {topology.verified ? 'Set Unverified Hold' : '✓ Mark Topology Verified'}
-            </button>
+            <div className="ze-row-wrap">
+              <button
+                type="button"
+                className="ze-btn ze-btn-sm"
+                disabled={busy}
+                onClick={() => void handleToggleVerified(!topology.verified)}
+              >
+                {topology.verified ? 'Set Unverified Hold' : '✓ Mark Topology Verified'}
+              </button>
+              {driftedPermits.length > 0 && (
+                <button
+                  type="button"
+                  className="ze-btn ze-btn-sm"
+                  data-variant="primary"
+                  disabled={busy || !topology.verified}
+                  onClick={() => void handleRebaselinePermits()}
+                >
+                  🔄 Re-baseline Active Permits
+                </button>
+              )}
+            </div>
           </div>
         </section>
 
         {/* Visual Node & Conduit Builder */}
         <section className="ze-card">
           <div className="ze-card-title">
-            <span>Visual Node & Port-Conduit Builder</span>
+            <span>Visual Node &amp; Port-Conduit Builder</span>
             <ScadaSymbolPreview kind={newNodeKind} />
           </div>
           <form className="ze-col" onSubmit={(e) => void handleAddVisualNode(e)}>
@@ -527,7 +684,7 @@ export function TopologyEditor({
                 className="ze-select"
                 aria-label="Equipment symbol kind"
                 value={newNodeKind}
-                onChange={(e) => setNewNodeKind(e.target.value as NodeKind)}
+                onChange={(e) => handleSelectNodeKind(e.target.value as NodeKind)}
               >
                 {ALL_NODE_KINDS.map((k) => (
                   <option key={k} value={k}>
@@ -634,7 +791,7 @@ export function TopologyEditor({
               key={kind}
               type="button"
               className="ze-btn ze-btn-sm"
-              onClick={() => setNewNodeKind(kind)}
+              onClick={() => handleSelectNodeKind(kind)}
             >
               <ScadaSymbolPreview kind={kind} />
               <span className="ze-mono">{kind}</span>
@@ -646,7 +803,7 @@ export function TopologyEditor({
       {/* CSV / JSON Netlist Importer & Exporter */}
       <section className="ze-card">
         <div className="ze-card-title">
-          <span>CSV / JSON Netlist Importer & Exporter</span>
+          <span>CSV / JSON Netlist Importer &amp; Exporter</span>
           <div className="ze-row-wrap">
             <button
               type="button"
@@ -668,20 +825,32 @@ export function TopologyEditor({
         </div>
 
         <div className="ze-row-wrap">
+          {/* Explicit JSON / CSV Format Switcher */}
+          <div className="ze-row-wrap" role="group" aria-label="Netlist format selector">
+            <button
+              type="button"
+              className="ze-btn ze-btn-sm"
+              data-variant={netlistFormat === 'json' ? 'primary' : 'default'}
+              onClick={() => setNetlistFormat('json')}
+            >
+              JSON
+            </button>
+            <button
+              type="button"
+              className="ze-btn ze-btn-sm"
+              data-variant={netlistFormat === 'csv' ? 'primary' : 'default'}
+              onClick={() => setNetlistFormat('csv')}
+            >
+              CSV
+            </button>
+          </div>
+
           <input
             type="file"
             accept=".json,.csv,text/csv,application/json"
             aria-label="Upload JSON or CSV netlist file"
             onChange={handleFileUpload}
           />
-          <label className="ze-row-wrap">
-            <input
-              type="checkbox"
-              checked={markImportVerified}
-              onChange={(e) => setMarkImportVerified(e.target.checked)}
-            />
-            <span>Mark imported netlist verified immediately</span>
-          </label>
           <button
             type="button"
             className="ze-btn"
@@ -689,9 +858,13 @@ export function TopologyEditor({
             disabled={busy || !validationPreview.valid}
             onClick={() => void handleImportNetlist()}
           >
-            Validate & Commit Netlist
+            Validate &amp; Commit Netlist
           </button>
         </div>
+
+        <p className="ze-help-text">
+          Imported topologies begin unverified (<code>UNKNOWN_UNVERIFIED</code>); review and click <strong>Mark Topology Verified</strong> after commit.
+        </p>
 
         <div className="ze-card" data-tone={validationPreview.valid ? 'success' : 'warning'}>
           <span className="ze-mono">{validationPreview.summary}</span>
@@ -701,7 +874,7 @@ export function TopologyEditor({
           className="ze-textarea"
           aria-label="Netlist JSON or CSV payload"
           value={netlistText}
-          onChange={(e) => setNetlistText(e.target.value)}
+          onChange={(e) => handleNetlistTextChange(e.target.value)}
           rows={10}
         />
       </section>

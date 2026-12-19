@@ -12,7 +12,9 @@ export type AutomationActionKey =
   | 'evaluate-permit-gate'
   | 'compute-safe-isolation'
   | 'simulate-switch-action'
-  | 'optimize-simops-schedule';
+  | 'optimize-simops-schedule'
+  | 'analyze-n1-resilience'
+  | 'generate-switching-runbook';
 
 export interface AutomationFieldState {
   siteId: string;
@@ -22,6 +24,7 @@ export interface AutomationFieldState {
   deviceId: string;
   desiredPosition: string;
   restoreTargetNodeId: string;
+  mode?: string;
 }
 
 const VALID_ACTION_KEYS: ReadonlySet<string> = new Set<AutomationActionKey>([
@@ -29,40 +32,69 @@ const VALID_ACTION_KEYS: ReadonlySet<string> = new Set<AutomationActionKey>([
   'compute-safe-isolation',
   'simulate-switch-action',
   'optimize-simops-schedule',
+  'analyze-n1-resilience',
+  'generate-switching-runbook',
 ]);
 
+/**
+ * Exact Forge Automation smart values derived from `{{camelCase(actionVerb + outputDomain + entityName).output}}`
+ * matching app/manifest.yml `automation:actionProvider` declarations 1-to-1.
+ */
 const SMART_VALUES_BY_ACTION: Record<AutomationActionKey, string[]> = {
   'evaluate-permit-gate': [
-    '{{zeroenergyGate.gateDecision}}',
-    '{{zeroenergyGate.permitState}}',
-    '{{zeroenergyGate.lockCount}}',
-    '{{zeroenergyGate.backfeedCount}}',
-    '{{zeroenergyGate.blockingReason}}',
-    '{{zeroenergyGate.witnessPath}}',
-    '{{zeroenergyGate.auditHash}}',
+    '{{getZeroenergyPermitGate.gateDecision}}',
+    '{{getZeroenergyPermitGate.permitState}}',
+    '{{getZeroenergyPermitGate.lockCount}}',
+    '{{getZeroenergyPermitGate.backfeedCount}}',
+    '{{getZeroenergyPermitGate.blockingReason}}',
+    '{{getZeroenergyPermitGate.witnessPath}}',
+    '{{getZeroenergyPermitGate.auditHash}}',
+    '{{getZeroenergyPermitGate.snapshotRevision}}',
   ],
   'simulate-switch-action': [
-    '{{zeroenergySimulation.decision}}',
-    '{{zeroenergySimulation.blockingPermitCount}}',
-    '{{zeroenergySimulation.blockingIssueKeys}}',
-    '{{zeroenergySimulation.witnessPath}}',
-    '{{zeroenergySimulation.alternativeDeviceId}}',
-    '{{zeroenergySimulation.alternativePath}}',
+    '{{getZeroenergySimulation.decision}}',
+    '{{getZeroenergySimulation.blockingPermitCount}}',
+    '{{getZeroenergySimulation.blockingIssueKeys}}',
+    '{{getZeroenergySimulation.witnessPath}}',
+    '{{getZeroenergySimulation.alternativeDeviceId}}',
+    '{{getZeroenergySimulation.alternativePath}}',
+    '{{getZeroenergySimulation.snapshotRevision}}',
   ],
   'compute-safe-isolation': [
-    '{{zeroenergyIsolation.status}}',
-    '{{zeroenergyIsolation.isolatorIds}}',
-    '{{zeroenergyIsolation.bleedDeviceIds}}',
-    '{{zeroenergyIsolation.requiredMeterIds}}',
-    '{{zeroenergyIsolation.affectedLoadIds}}',
-    '{{zeroenergyIsolation.optimalityProven}}',
+    '{{getZeroenergyIsolation.status}}',
+    '{{getZeroenergyIsolation.isolatorIds}}',
+    '{{getZeroenergyIsolation.bleedDeviceIds}}',
+    '{{getZeroenergyIsolation.requiredMeterIds}}',
+    '{{getZeroenergyIsolation.affectedLoadIds}}',
+    '{{getZeroenergyIsolation.optimalityProven}}',
+    '{{getZeroenergyIsolation.snapshotRevision}}',
   ],
   'optimize-simops-schedule': [
-    '{{zeroenergySimops.status}}',
-    '{{zeroenergySimops.initialConflictCount}}',
-    '{{zeroenergySimops.repairedConflictCount}}',
-    '{{zeroenergySimops.optimalMakespanMinutes}}',
-    '{{zeroenergySimops.summary}}',
+    '{{getZeroenergySimopsPlan.status}}',
+    '{{getZeroenergySimopsPlan.initialConflictCount}}',
+    '{{getZeroenergySimopsPlan.repairedConflictCount}}',
+    '{{getZeroenergySimopsPlan.optimalMakespanMinutes}}',
+    '{{getZeroenergySimopsPlan.summary}}',
+  ],
+  'analyze-n1-resilience': [
+    '{{getZeroenergyResilience.status}}',
+    '{{getZeroenergyResilience.criticalSpofDeviceIds}}',
+    '{{getZeroenergyResilience.breachedPermitCount}}',
+    '{{getZeroenergyResilience.blackoutLoadIds}}',
+    '{{getZeroenergyResilience.worstWitnessPath}}',
+    '{{getZeroenergyResilience.tier2nStatus}}',
+    '{{getZeroenergyResilience.evaluatedFaultCount}}',
+    '{{getZeroenergyResilience.snapshotRevision}}',
+  ],
+  'generate-switching-runbook': [
+    '{{getZeroenergyRunbook.status}}',
+    '{{getZeroenergyRunbook.stepCount}}',
+    '{{getZeroenergyRunbook.orderedSteps}}',
+    '{{getZeroenergyRunbook.isolatorIds}}',
+    '{{getZeroenergyRunbook.bleedDeviceIds}}',
+    '{{getZeroenergyRunbook.requiredMeterIds}}',
+    '{{getZeroenergyRunbook.blockingReason}}',
+    '{{getZeroenergyRunbook.snapshotRevision}}',
   ],
 };
 
@@ -81,6 +113,7 @@ export function buildDeclaredInputsPayload(
   const deviceId = fields.deviceId.trim();
   const desiredPosition = fields.desiredPosition.trim();
   const restoreTargetNodeId = fields.restoreTargetNodeId.trim();
+  const mode = (fields.mode ?? '').trim();
 
   switch (actionKey) {
     case 'evaluate-permit-gate':
@@ -101,8 +134,15 @@ export function buildDeclaredInputsPayload(
         ...(restoreTargetNodeId ? { restoreTargetNodeId } : {}),
       };
     case 'optimize-simops-schedule':
+    case 'analyze-n1-resilience':
       return {
         ...(siteId ? { siteId } : {}),
+      };
+    case 'generate-switching-runbook':
+      return {
+        equipmentId,
+        ...(siteId ? { siteId } : {}),
+        ...(mode ? { mode } : {}),
       };
   }
 }
@@ -160,7 +200,8 @@ export function resolveAutomationInitialValues(params: {
     equipmentId: readStr('equipmentId', 'P-201'),
     deviceId: readStr('deviceId', 'TB-1'),
     desiredPosition: readStr('desiredPosition', 'CLOSED') || 'CLOSED',
-    restoreTargetNodeId: readStr('restoreTargetNodeId', 'R4'),
+    restoreTargetNodeId: readStr('restoreTargetNodeId', ''),
+    mode: readStr('mode', 'BOTH'),
   };
 
   const invalidInputs: Record<string, string> = {
@@ -206,7 +247,7 @@ export function AutomationConfig({
     initialResolved.invalidInputs,
   );
   const [isValidating, setIsValidating] = useState<boolean>(false);
-  const [savedToast, setSavedToast] = useState<boolean>(false);
+  const [syncedFromEdit, setSyncedFromEdit] = useState<boolean>(false);
 
   const currentPayload = useMemo(
     () => buildDeclaredInputsPayload(actionKey, fields),
@@ -215,12 +256,7 @@ export function AutomationConfig({
   const latestPayloadRef = useRef<Record<string, unknown>>(currentPayload);
   latestPayloadRef.current = currentPayload;
 
-  // Submit initial valid configuration on mount so Jira Automation enables Next/Save immediately
-  useEffect(() => {
-    void submitForgeView(latestPayloadRef.current, { silentStandaloneAlert: true });
-  }, []);
-
-  // Subscribe to official Jira Automation Custom UI host events
+  // Subscribe to official Jira Automation Custom UI host events (no eager mount view.submit!)
   useEffect(() => {
     let unsubSubmit: (() => void) | undefined;
     let unsubValidate: (() => void) | undefined;
@@ -252,7 +288,7 @@ export function AutomationConfig({
 
   const handleActionChange = (nextAction: AutomationActionKey) => {
     setActionKey(nextAction);
-    setSavedToast(false);
+    setSyncedFromEdit(true);
     const nextPayload = buildDeclaredInputsPayload(nextAction, fields);
     latestPayloadRef.current = nextPayload;
     void submitForgeView(nextPayload, { silentStandaloneAlert: true });
@@ -267,7 +303,7 @@ export function AutomationConfig({
       [fieldKey]: nextValue,
     };
     setFields(nextFields);
-    setSavedToast(false);
+    setSyncedFromEdit(true);
     if (fieldErrors[fieldKey]) {
       setFieldErrors((prev) => {
         const copy = { ...prev };
@@ -280,22 +316,14 @@ export function AutomationConfig({
     void submitForgeView(nextPayload, { silentStandaloneAlert: true });
   };
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (isValidating) return;
-    await submitForgeView(buildDeclaredInputsPayload(actionKey, fields));
-    setSavedToast(true);
-  };
-
   const nodes = bootstrap?.activeSite?.snapshot.topology.nodes ?? [];
   const knownSites = bootstrap?.sites ?? [];
   const actionLockedByHost = inForgeIframe && VALID_ACTION_KEYS.has(moduleKey);
 
   return (
     <div className="ze-surface-compact">
-      <form
+      <div
         className="ze-card"
-        onSubmit={(e) => void handleSave(e)}
         data-testid="automation-config-form"
         data-validating={isValidating ? 'true' : 'false'}
       >
@@ -303,7 +331,7 @@ export function AutomationConfig({
           <div>
             <h3 className="ze-brand-title">ZeroEnergy Jira Automation Action Configuration</h3>
             <p className="ze-help-text">
-              Deterministic OSHA 29 CFR 1910.147 safety guard &amp; graph solver action for Jira Automation rules.
+              Deterministic OSHA 29 CFR 1910.147 safety guard, N-1 resilience, runbook &amp; graph solver action for Jira Automation rules.
             </p>
           </div>
           <div className="ze-row-wrap">
@@ -332,6 +360,8 @@ export function AutomationConfig({
               <option value="simulate-switch-action">Simulate Switch Action &amp; Safe Restoration</option>
               <option value="compute-safe-isolation">Compute Safe Isolation Cut-Set</option>
               <option value="optimize-simops-schedule">Detect &amp; Repair SIMOPS Schedule Collisions</option>
+              <option value="analyze-n1-resilience">Analyze N-1 Fault Resilience &amp; 2N SLA</option>
+              <option value="generate-switching-runbook">Generate OSHA LOTO Switching Runbook</option>
             </select>
           </div>
 
@@ -349,7 +379,7 @@ export function AutomationConfig({
                 disabled={isValidating}
                 aria-invalid={Boolean(fieldErrors.siteId)}
                 onChange={(e) => updateField('siteId', e.target.value)}
-                placeholder="Defaults to active site (e.g. hall-4)"
+                placeholder="Defaults to active site (e.g. hall-4, process-200, microgrid-500)"
               />
               {knownSites.length > 0 && (
                 <datalist id="ze-auto-site-hints">
@@ -423,36 +453,63 @@ export function AutomationConfig({
           </div>
         )}
 
-        {actionKey === 'compute-safe-isolation' && (
-          <div className="ze-form-field">
-            <label className="ze-field-label" htmlFor="ze-auto-equip">
-              Target Equipment Node ID
-            </label>
-            <input
-              id="ze-auto-equip"
-              type="text"
-              list={nodes.length > 0 ? 'ze-auto-node-hints' : undefined}
-              className="ze-input ze-mono"
-              value={fields.equipmentId}
-              disabled={isValidating}
-              aria-invalid={Boolean(fieldErrors.equipmentId)}
-              onChange={(e) => updateField('equipmentId', e.target.value)}
-              placeholder="P-201"
-              required
-            />
-            {nodes.length > 0 && (
-              <datalist id="ze-auto-node-hints">
-                {nodes.map((n) => (
-                  <option key={n.id} value={n.id}>
-                    {n.label}
-                  </option>
-                ))}
-              </datalist>
-            )}
-            {fieldErrors.equipmentId && (
-              <p className="ze-field-error" role="alert" data-testid="field-error-equipmentId">
-                {fieldErrors.equipmentId}
-              </p>
+        {(actionKey === 'compute-safe-isolation' || actionKey === 'generate-switching-runbook') && (
+          <div className={actionKey === 'generate-switching-runbook' ? 'ze-grid-2' : 'ze-col'}>
+            <div className="ze-form-field">
+              <label className="ze-field-label" htmlFor="ze-auto-equip">
+                Target Equipment Node ID
+              </label>
+              <input
+                id="ze-auto-equip"
+                type="text"
+                list={nodes.length > 0 ? 'ze-auto-node-hints' : undefined}
+                className="ze-input ze-mono"
+                value={fields.equipmentId}
+                disabled={isValidating}
+                aria-invalid={Boolean(fieldErrors.equipmentId)}
+                onChange={(e) => updateField('equipmentId', e.target.value)}
+                placeholder="P-201, P1, MV-LINE"
+                required
+              />
+              {nodes.length > 0 && (
+                <datalist id="ze-auto-node-hints">
+                  {nodes.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      {n.label}
+                    </option>
+                  ))}
+                </datalist>
+              )}
+              {fieldErrors.equipmentId && (
+                <p className="ze-field-error" role="alert" data-testid="field-error-equipmentId">
+                  {fieldErrors.equipmentId}
+                </p>
+              )}
+            </div>
+
+            {actionKey === 'generate-switching-runbook' && (
+              <div className="ze-form-field">
+                <label className="ze-field-label" htmlFor="ze-auto-mode">
+                  Runbook Sequence Mode (Optional)
+                </label>
+                <select
+                  id="ze-auto-mode"
+                  className="ze-select"
+                  value={fields.mode ?? 'BOTH'}
+                  disabled={isValidating}
+                  aria-invalid={Boolean(fieldErrors.mode)}
+                  onChange={(e) => updateField('mode', e.target.value)}
+                >
+                  <option value="BOTH">BOTH (Isolation + Reverse Restoration)</option>
+                  <option value="ISOLATE">ISOLATE (1910.147(d) Only)</option>
+                  <option value="RESTORE">RESTORE (1910.147(e) Only)</option>
+                </select>
+                {fieldErrors.mode && (
+                  <p className="ze-field-error" role="alert" data-testid="field-error-mode">
+                    {fieldErrors.mode}
+                  </p>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -516,7 +573,7 @@ export function AutomationConfig({
                 disabled={isValidating}
                 aria-invalid={Boolean(fieldErrors.restoreTargetNodeId)}
                 onChange={(e) => updateField('restoreTargetNodeId', e.target.value)}
-                placeholder="R4"
+                placeholder="Optional load ID (e.g. R4)"
               />
               {fieldErrors.restoreTargetNodeId && (
                 <p
@@ -545,30 +602,21 @@ export function AutomationConfig({
             ))}
           </div>
           <p className="ze-help-text">
-            Also inspect cross-action witnesses via <code>{'{{zeroenergyGate.gateDecision}}'}</code> and <code>{'{{zeroenergySimulation.witnessPath}}'}</code> in downstream Compare conditions.
+            Use exact Forge smart values such as <code>{'{{getZeroenergyPermitGate.gateDecision}}'}</code>, <code>{'{{getZeroenergySimulation.witnessPath}}'}</code>, and <code>{'{{getZeroenergyResilience.criticalSpofDeviceIds}}'}</code> in downstream Compare conditions.
           </p>
         </div>
 
         <div className="ze-row">
-          {savedToast ? (
+          <span className="ze-help-text">
+            Syncs declared manifest inputs via Forge <code>view.submit(...)</code> on edit and on Jira Automation <code>AUTOMATION_ACTION_SUBMIT</code>.
+          </span>
+          {syncedFromEdit && (
             <span className="ze-pill" data-tone="verified">
-              CONFIGURATION SUBMITTED ✓
-            </span>
-          ) : (
-            <span className="ze-help-text">
-              Auto-syncs declared manifest inputs via Forge <code>view.submit(...)</code> on every edit.
+              INPUTS SYNCED ✓
             </span>
           )}
-          <button
-            type="submit"
-            className="ze-btn"
-            data-variant="primary"
-            disabled={isValidating}
-          >
-            Save Action Configuration
-          </button>
         </div>
-      </form>
+      </div>
     </div>
   );
 }

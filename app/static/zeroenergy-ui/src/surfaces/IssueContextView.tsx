@@ -12,13 +12,12 @@ export interface IssueContextLozengeView {
 }
 
 /**
- * Matches backend SafetyCommandService.resolveIssueContextStatus 1-to-1:
+ * Matches backend SafetyCommandService.resolveIssueContextStatus 1-to-1 (canonical 5-tier precedence):
  * 1. BACKFEED_BLOCKED / backfeedCount > 0 -> Crimson BACKFEED HAZARD ('removed')
- * 2. UNKNOWN_UNVERIFIED / unverified topology -> Amber UNVERIFIED ('moved')
- * 3. ZERO_ENERGY_VERIFIED / WORK_ACTIVE with zeroEnergyVerified && shared lockCount >= 2 -> Purple SHARED LOCK (N) ('new')
- * 4. zeroEnergyVerified -> Emerald ZERO ENERGY ✓ ('success')
- * 5. ISOLATION_LOCKED / CLEARANCE_REQUESTED -> Blue ISOLATING ('inprogress')
- * 6. Otherwise (e.g. DRAFT / unverified) -> Amber UNVERIFIED ('moved')
+ * 2. zeroEnergyVerified && effectiveLockCount >= 2 -> Purple SHARED LOCK (N) ('new')
+ * 3. zeroEnergyVerified -> Emerald ZERO ENERGY ✓ ('success')
+ * 4. !ev || !topology.verified || UNKNOWN_UNVERIFIED || (ISOLATION_LOCKED && missingIsolators.length === 0) -> Amber UNVERIFIED ('moved')
+ * 5. Default (DRAFT, CLEARANCE_REQUESTED, or missingIsolators.length > 0) -> Blue ISOLATING ('inprogress')
  */
 export function resolveFrontendIssueContextLozenge(
   site: SiteViewPayload,
@@ -49,11 +48,7 @@ export function resolveFrontendIssueContextLozenge(
   }
   const effectiveLockCount = Math.max(maxSharedLockCount, ev.lockCount);
 
-  if (
-    (ev.effectiveState === 'ZERO_ENERGY_VERIFIED' || ev.effectiveState === 'WORK_ACTIVE') &&
-    ev.zeroEnergyVerified &&
-    effectiveLockCount >= 2
-  ) {
+  if (ev.zeroEnergyVerified && effectiveLockCount >= 2) {
     return { label: `SHARED LOCK (${effectiveLockCount})`, tone: 'new' };
   }
 
@@ -61,14 +56,11 @@ export function resolveFrontendIssueContextLozenge(
     return { label: 'ZERO ENERGY ✓', tone: 'success' };
   }
 
-  if (
-    ev.effectiveState === 'ISOLATION_LOCKED' ||
-    ev.effectiveState === 'CLEARANCE_REQUESTED'
-  ) {
-    return { label: 'ISOLATING', tone: 'inprogress' };
+  if (ev.effectiveState === 'ISOLATION_LOCKED' && ev.missingIsolators.length === 0) {
+    return { label: 'UNVERIFIED', tone: 'moved' };
   }
 
-  return { label: 'UNVERIFIED', tone: 'moved' };
+  return { label: 'ISOLATING', tone: 'inprogress' };
 }
 
 export interface IssueContextViewProps {
@@ -85,7 +77,11 @@ export function IssueContextView({
     if (!site) return undefined;
     if (bootstrap.boundPermitForIssue?.permitId) {
       const p = site.snapshot.permits[bootstrap.boundPermitForIssue.permitId];
-      if (p && (p.issueKey === issueKey || !Object.values(site.snapshot.permits).some((x) => x.issueKey === issueKey))) {
+      if (
+        p &&
+        (p.issueKey === issueKey ||
+          !Object.values(site.snapshot.permits).some((x) => x.issueKey === issueKey))
+      ) {
         return p;
       }
     }
@@ -117,6 +113,9 @@ export function IssueContextView({
     (n) => n.id === permit.scope.targetNodeId,
   );
   const lozenge = resolveFrontendIssueContextLozenge(site, permit);
+  const permitDriftAlert = (site.activeDriftAlerts ?? []).find(
+    (a) => a.permitId === permit.id || a.issueKey === permit.issueKey,
+  );
 
   return (
     <div className="ze-surface-compact">
@@ -127,6 +126,14 @@ export function IssueContextView({
             {lozenge.label}
           </span>
         </div>
+
+        {permitDriftAlert && (
+          <div className="ze-card" data-tone="danger">
+            <span className="ze-help-text ze-mono">
+              ⚠ Drift: {permitDriftAlert.summary}
+            </span>
+          </div>
+        )}
 
         <div className="ze-kv-list">
           <span className="ze-kv-key">Equipment</span>

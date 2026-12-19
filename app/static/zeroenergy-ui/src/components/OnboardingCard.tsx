@@ -1,9 +1,15 @@
 import React, { useState } from 'react';
+import type { PresetId } from '../../../../src/domain/zeroenergy/types';
 import type {
   CompatibleProjectInfo,
   SiteViewPayload,
 } from '../../../../src/handlers/resolverContract';
-import { callResolver, makeCommandId } from '../bridge';
+import {
+  callResolver,
+  emitBridgeAlert,
+  inForgeIframe,
+  makeCommandId,
+} from '../bridge';
 
 export interface OnboardingCardProps {
   compatibleProjects: CompatibleProjectInfo[];
@@ -13,7 +19,7 @@ export interface OnboardingCardProps {
   onCancel?: () => void;
 }
 
-type BlueprintChoice = 'hall-4' | 'process-200' | 'custom-blank';
+type BlueprintChoice = PresetId | 'custom-blank';
 
 let lastCustomSiteMs = 0;
 
@@ -24,6 +30,25 @@ export function makeCustomFacilitySiteId(projectKey: string, nowMs = Date.now())
   return `custom-${slug}-${effectiveMs.toString(36)}`;
 }
 
+async function openCreateJiraProject(): Promise<void> {
+  if (!inForgeIframe) {
+    emitBridgeAlert({
+      code: 'INFO',
+      message: 'Forge router.open("/jira/projects") invoked in standalone preview.',
+    });
+    return;
+  }
+  try {
+    const bridge = await import('@forge/bridge');
+    await bridge.router.open('/jira/projects');
+  } catch {
+    emitBridgeAlert({
+      code: 'INFO',
+      message: 'Navigate to Jira Projects (/jira/projects) to create a compatible project.',
+    });
+  }
+}
+
 export function OnboardingCard({
   compatibleProjects,
   filteredProjectNotes,
@@ -32,7 +57,7 @@ export function OnboardingCard({
   onCancel,
 }: OnboardingCardProps): React.ReactElement {
   const [selectedProjectKey, setSelectedProjectKey] = useState<string>(
-    defaultProjectKey || compatibleProjects[0]?.key || 'DC',
+    defaultProjectKey || compatibleProjects[0]?.key || '',
   );
   const [blueprint, setBlueprint] = useState<BlueprintChoice>('hall-4');
   const [seeding, setSeeding] = useState<boolean>(false);
@@ -42,6 +67,9 @@ export function OnboardingCard({
   const selectedProject = compatibleProjects.find((p) => p.key === selectedProjectKey);
 
   const handleLaunch = async () => {
+    const cleanProjectKey = selectedProjectKey.trim().toUpperCase();
+    if (!cleanProjectKey) return;
+
     setSeeding(true);
     setProgressStep(25);
     setStatusNote('Validating project issue schema & initializing atomic CAS facility head…');
@@ -49,11 +77,11 @@ export function OnboardingCard({
     try {
       if (blueprint === 'custom-blank') {
         setProgressStep(65);
-        const customSiteId = makeCustomFacilitySiteId(selectedProjectKey);
+        const customSiteId = makeCustomFacilitySiteId(cleanProjectKey);
         const blankTopology = {
           schemaVersion: 1 as const,
           id: customSiteId,
-          name: `${selectedProjectKey} — Custom Facility Netlist`,
+          name: `${cleanProjectKey} — Custom Facility Netlist`,
           revision: 1,
           verified: false,
           nodes: [
@@ -117,7 +145,7 @@ export function OnboardingCard({
 
         const res = await callResolver('updateTopology', {
           siteId: blankTopology.id,
-          projectKey: selectedProjectKey,
+          projectKey: cleanProjectKey,
           topology: blankTopology,
           markVerified: false,
           commandId: makeCommandId('blank-canvas'),
@@ -135,11 +163,13 @@ export function OnboardingCard({
       setStatusNote(
         blueprint === 'hall-4'
           ? 'Creating 4 real Jira permits in parallel with inline com.zeroenergy.permit entity properties (<6s budget)…'
-          : 'Creating Process Unit 200 Jira permits in parallel with inline com.zeroenergy.permit entity properties…',
+          : blueprint === 'microgrid-500'
+            ? 'Creating 3 Substation 500 Microgrid BESS/PV Jira permits with 800V DC discharge & 13.8kV step-up backfeed model…'
+            : 'Creating Process Unit 200 Jira permits in parallel with inline com.zeroenergy.permit entity properties…',
       );
       const res = await callResolver('seedPresetSite', {
         presetId: blueprint,
-        projectKey: selectedProjectKey,
+        projectKey: cleanProjectKey,
         issueTypeId: selectedProject?.issueTypeId,
       });
       setProgressStep(100);
@@ -178,8 +208,8 @@ export function OnboardingCard({
           <label className="ze-field-label" htmlFor="ze-onboard-project">
             1. Target Jira Project for Maintenance Permits
           </label>
-          <div className="ze-row-wrap">
-            {compatibleProjects.length > 0 ? (
+          {compatibleProjects.length > 0 ? (
+            <div className="ze-row-wrap">
               <select
                 id="ze-onboard-project"
                 className="ze-select"
@@ -192,22 +222,45 @@ export function OnboardingCard({
                   </option>
                 ))}
               </select>
-            ) : (
-              <input
-                id="ze-onboard-project"
-                type="text"
-                className="ze-input ze-mono"
-                value={selectedProjectKey}
-                onChange={(e) => setSelectedProjectKey(e.target.value.toUpperCase())}
-                placeholder="PROJECT KEY"
-              />
-            )}
-            {selectedProject && (
-              <span className="ze-pill" data-tone="verified">
-                {selectedProject.style.toUpperCase()} · {selectedProject.issueTypeName}
-              </span>
-            )}
-          </div>
+              {selectedProject && (
+                <span className="ze-pill" data-tone="verified">
+                  {selectedProject.style.toUpperCase()} · {selectedProject.issueTypeName}
+                </span>
+              )}
+            </div>
+          ) : (
+            <div className="ze-card" data-tone="warning" data-testid="empty-projects-guidance">
+              <div className="ze-row-wrap">
+                <div className="ze-col">
+                  <strong className="ze-mono">No compatible Jira projects found on this site</strong>
+                  <span className="ze-help-text">
+                    Create a company-managed or team-managed Jira project with create-issue permission first, then refresh Studio.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="ze-btn"
+                  data-variant="primary"
+                  onClick={() => void openCreateJiraProject()}
+                >
+                  Create a Jira project ↗
+                </button>
+              </div>
+              <div className="ze-row-wrap">
+                <label className="ze-help-text" htmlFor="ze-onboard-project">
+                  Or enter an existing project key manually:
+                </label>
+                <input
+                  id="ze-onboard-project"
+                  type="text"
+                  className="ze-input ze-mono"
+                  value={selectedProjectKey}
+                  onChange={(e) => setSelectedProjectKey(e.target.value.toUpperCase())}
+                  placeholder="PROJECT KEY"
+                />
+              </div>
+            </div>
+          )}
           {filteredProjectNotes.map((note) => (
             <p key={note} className="ze-help-text">
               {note}
@@ -215,9 +268,9 @@ export function OnboardingCard({
           ))}
         </div>
 
-        {/* Step 2: 3 Facility Blueprint Cards */}
+        {/* Step 2: 4 Facility Blueprint Cards */}
         <div className="ze-field-label">2. Choose Facility Blueprint</div>
-        <div className="ze-grid-3">
+        <div className="ze-grid-2">
           <button
             type="button"
             className="ze-blueprint-card"
@@ -249,7 +302,26 @@ export function OnboardingCard({
               </div>
               <strong>Process Unit 200 — Steam-Jacketed Hydrocarbon Pump Loop</strong>
               <span className="ze-help-text">
-                Multi-carrier 480V + Steam + Hydrocarbon loop featuring FAILED_OPEN bypass valve BY and reverse-leakage check valve CV proof divergence.
+                Multi-carrier 480V + Steam + Hydrocarbon loop featuring FAILED_OPEN bypass valve BY, dual bleeds BS/BH, and reverse-leakage check valve CV proof divergence.
+              </span>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            className="ze-blueprint-card"
+            data-selected={blueprint === 'microgrid-500' ? 'true' : 'false'}
+            data-testid="blueprint-microgrid-500"
+            onClick={() => setBlueprint('microgrid-500')}
+          >
+            <div className="ze-col">
+              <div className="ze-row">
+                <span className="ze-pill" data-tone="elec">UTILITY MICROGRID</span>
+                <span className="ze-mono">22N / 3 PERMITS</span>
+              </div>
+              <strong>Substation 500 — Utility Microgrid BESS &amp; Solar PV (480V→13.8kV Step-Up Backfeed)</strong>
+              <span className="ze-help-text">
+                Cross-carrier 800V DC→480V AC CONVERT inverter &amp; bidirectional 480V→13.8kV step-up transformer backfeed, 800V DC capacitor discharge (GND-DC), and unapproved PLC-ESTOP trap.
               </span>
             </div>
           </button>
@@ -297,10 +369,12 @@ export function OnboardingCard({
             {seeding
               ? 'Provisioning Facility…'
               : blueprint === 'hall-4'
-                ? `Seed Hall 4 in ${selectedProjectKey} (4 Live Jira Permits)`
+                ? `Seed Hall 4 in ${selectedProjectKey || 'Project'} (4 Live Jira Permits)`
                 : blueprint === 'process-200'
-                  ? `Seed Process Unit 200 in ${selectedProjectKey}`
-                  : 'Open Custom Netlist Canvas'}
+                  ? `Seed Process Unit 200 in ${selectedProjectKey || 'Project'}`
+                  : blueprint === 'microgrid-500'
+                    ? `Seed Substation 500 in ${selectedProjectKey || 'Project'} (3 Live Jira Permits)`
+                    : 'Open Custom Netlist Canvas'}
           </button>
           <span className="ze-help-text">
             1-click cleanup deletes only unmodified <code>[ZeroEnergy Example]</code> issues; user-owned tickets are never deleted.

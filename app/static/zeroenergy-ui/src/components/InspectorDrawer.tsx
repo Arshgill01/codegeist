@@ -1,9 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import type {
   Id,
   IsolationPlan,
+  LiveDeadLiveCheck,
   Permit,
   SimulationResult,
+  StagedRemediationDraft,
+  SwitchAction,
 } from '../../../../src/domain/zeroenergy/types';
 import type {
   CurrentUserInfo,
@@ -15,8 +18,15 @@ import {
   openJiraIssue,
   openRovoSafetyOfficer,
 } from '../bridge';
-import { isExactZeroReading } from '../mockData';
+import { isExactZeroReading } from '../utils/cryptoAndFormat';
 import { selectPrimarySimulationWitness } from './SchematicCanvas';
+
+const LazyRunbookAndCertificateModal = lazy(() =>
+  import('./RunbookAndCertificateModal').then((m) => ({ default: m.RunbookAndCertificateModal })),
+);
+const LazyHandoverAndE3Modal = lazy(() =>
+  import('./HandoverAndE3Modal').then((m) => ({ default: m.HandoverAndE3Modal })),
+);
 
 export interface InspectorDrawerProps {
   site: SiteViewPayload;
@@ -28,6 +38,21 @@ export interface InspectorDrawerProps {
   simulation: SimulationResult | null;
   onSimulationChange: (sim: SimulationResult | null) => void;
   onSiteUpdated: (next: SiteViewPayload) => void;
+  queuedActions?: SwitchAction[];
+  onQueuedActionsChange?: (actions: SwitchAction[]) => void;
+  onOpenRunbookModal?: (targetNodeId: Id, permitId?: Id) => void;
+  onOpenHandoverModal?: (permitId: Id, tab?: 'handover' | 'e3') => void;
+}
+
+function draftApplyLabel(type: StagedRemediationDraft['remediationType']): string {
+  switch (type) {
+    case 'SAFE_RESTORATION':
+      return 'Apply Safe Switch';
+    case 'SIMOPS_REPAIR':
+      return 'Commit SIMOPS Schedule';
+    case 'ISOLATION_CHECKLIST':
+      return 'Acknowledge Checklist';
+  }
 }
 
 export function InspectorDrawer({
@@ -40,6 +65,10 @@ export function InspectorDrawer({
   simulation,
   onSimulationChange,
   onSiteUpdated,
+  queuedActions,
+  onQueuedActionsChange,
+  onOpenRunbookModal,
+  onOpenHandoverModal,
 }: InspectorDrawerProps): React.ReactElement {
   const { snapshot, deviceLocks, permitEvaluations, stagedDrafts } = site;
   const selectedNode =
@@ -51,14 +80,83 @@ export function InspectorDrawer({
     [snapshot.topology.nodes],
   );
 
-  const [simDeviceId, setSimDeviceId] = useState<Id>('TB-1');
+  // Dynamic critical load nodes eligible for Service Goal restoration search
+  const candidateLoadNodes = useMemo(
+    () =>
+      snapshot.topology.nodes.filter(
+        (n) =>
+          (n.kind === 'RACK_LOAD' ||
+            n.kind === 'PDU' ||
+            n.kind === 'PUMP' ||
+            n.kind === 'EQUIPMENT') &&
+          n.criticality > 0,
+      ),
+    [snapshot.topology.nodes],
+  );
+
+  const defaultSimDeviceId = useMemo(() => {
+    const lockedSorted = Object.values(deviceLocks)
+      .filter((dl) => dl.lockCount > 0)
+      .sort((a, b) => {
+        if (b.activePermitIds.length !== a.activePermitIds.length) {
+          return b.activePermitIds.length - a.activePermitIds.length;
+        }
+        if (b.lockCount !== a.lockCount) return b.lockCount - a.lockCount;
+        const kindA = snapshot.topology.nodes.find((n) => n.id === a.deviceId)?.kind === 'TIE_BREAKER' ? 1 : 0;
+        const kindB = snapshot.topology.nodes.find((n) => n.id === b.deviceId)?.kind === 'TIE_BREAKER' ? 1 : 0;
+        return kindB - kindA;
+      });
+    return lockedSorted[0]?.deviceId ?? switchableDevices[0]?.id ?? '';
+  }, [deviceLocks, snapshot.topology.nodes, switchableDevices]);
+
+  const defaultLoadNodeId = useMemo(
+    () =>
+      candidateLoadNodes.find((n) => n.kind === 'RACK_LOAD')?.id ??
+      candidateLoadNodes[0]?.id ??
+      '',
+    [candidateLoadNodes],
+  );
+
+  const [simDeviceId, setSimDeviceId] = useState<Id>(defaultSimDeviceId);
   const [simDesiredPos, setSimDesiredPos] = useState<'CLOSED' | 'OPEN'>('CLOSED');
-  const [restoreRackGoal, setRestoreRackGoal] = useState<boolean>(true);
+  const [restoreLoadGoal, setRestoreLoadGoal] = useState<boolean>(true);
+  const [serviceGoalNodeId, setServiceGoalNodeId] = useState<Id>(defaultLoadNodeId);
+  const [internalQueuedActions, setInternalQueuedActions] = useState<SwitchAction[]>([]);
   const [meterReadingInput, setMeterReadingInput] = useState<string>('0.0');
   const [instrumentInput, setInstrumentInput] = useState<string>('FLUKE-87V-CAL');
-  const [selectedMeterId, setSelectedMeterId] = useState<Id>('ME');
+  const [selectedMeterId, setSelectedMeterId] = useState<Id>('');
+  const [includeLiveDeadLive, setIncludeLiveDeadLive] = useState<boolean>(true);
+  const [ldlSourceLabel, setLdlSourceLabel] = useState<string>('Known Live Reference Bus');
+  const [ldlPreLive, setLdlPreLive] = useState<string>('480.0');
+  const [ldlPostLive, setLdlPostLive] = useState<string>('480.0');
   const [meterFeedback, setMeterFeedback] = useState<{ tone: 'danger' | 'success'; text: string } | null>(null);
+  const [switchFeedback, setSwitchFeedback] = useState<{ tone: 'danger' | 'success'; text: string } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [inlineRunbookOpen, setInlineRunbookOpen] = useState<boolean>(false);
+  const [inlineHandoverTab, setInlineHandoverTab] = useState<'handover' | 'e3' | null>(null);
+
+  const activeQueue = queuedActions ?? internalQueuedActions;
+  const updateQueue = (next: SwitchAction[]) => {
+    if (onQueuedActionsChange) {
+      onQueuedActionsChange(next);
+    } else {
+      setInternalQueuedActions(next);
+    }
+  };
+
+  // Reset facility-scoped defaults when switching sites
+  useEffect(() => {
+    setServiceGoalNodeId(defaultLoadNodeId);
+    if (!switchableDevices.some((d) => d.id === simDeviceId)) {
+      setSimDeviceId(defaultSimDeviceId);
+    }
+    setSwitchFeedback(null);
+    setMeterFeedback(null);
+    if (!onQueuedActionsChange) {
+      setInternalQueuedActions([]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [snapshot.siteId, defaultLoadNodeId, defaultSimDeviceId]);
 
   // Sync simulator device when user clicks a switchable breaker/valve on canvas
   useEffect(() => {
@@ -66,12 +164,14 @@ export function InspectorDrawer({
       setSimDeviceId(selectedNode.id);
       const obs = snapshot.observations[selectedNode.id];
       const currentlyOpen =
-        obs?.position === 'OPEN' || obs?.position === 'LOCKED_OPEN';
+        obs?.position === 'OPEN' ||
+        obs?.position === 'LOCKED_OPEN' ||
+        obs?.position === 'FAILED_OPEN';
       setSimDesiredPos(currentlyOpen ? 'CLOSED' : 'OPEN');
-    } else if (!switchableDevices.some((d) => d.id === simDeviceId) && switchableDevices[0]) {
-      setSimDeviceId(switchableDevices[0].id);
+    } else if (!switchableDevices.some((d) => d.id === simDeviceId) && defaultSimDeviceId) {
+      setSimDeviceId(defaultSimDeviceId);
     }
-  }, [selectedNode, snapshot.observations, switchableDevices, simDeviceId]);
+  }, [selectedNode, snapshot.observations, switchableDevices, simDeviceId, defaultSimDeviceId]);
 
   // Match permit strictly by targetNodeId, requiredMeterIds covering a selected meter node, or active claims on selectedNode.id
   const nodeMeter = useMemo(
@@ -100,7 +200,24 @@ export function InspectorDrawer({
       if (meterMatch) return meterMatch;
     }
 
-    // 3. Active lock claims on selectedNode.id (prefer current operator's active claim if multiple share device)
+    // 3. Selected node is a bleed valve or accumulator linked to a permit's residualIds
+    const matchingResidualIds = new Set<Id>(
+      snapshot.topology.residuals
+        .filter(
+          (r) =>
+            r.reservoir.nodeId === selectedNode.id ||
+            r.bleedDeviceIds.includes(selectedNode.id),
+        )
+        .map((r) => r.id),
+    );
+    if (matchingResidualIds.size > 0) {
+      const resMatch = allPermits.find((p) =>
+        p.scope.residualIds.some((rid) => matchingResidualIds.has(rid)),
+      );
+      if (resMatch) return resMatch;
+    }
+
+    // 4. Active lock claims on selectedNode.id (prefer current operator's active claim if multiple share device)
     const activeClaimPermitIds = new Set<Id>(deviceLocks[selectedNode.id]?.activePermitIds ?? []);
     const operatorClaimPermitIds = new Set<Id>();
     for (const claim of Object.values(snapshot.claims)) {
@@ -121,6 +238,7 @@ export function InspectorDrawer({
     selectedNode,
     nodeMeter,
     snapshot.permits,
+    snapshot.topology.residuals,
     snapshot.claims,
     snapshot.equipmentLocks,
     deviceLocks,
@@ -137,16 +255,79 @@ export function InspectorDrawer({
     [snapshot.topology.meters, allowedMeterIds],
   );
 
+  const effectiveMeterId =
+    selectedMeterId && allowedMeterIds.includes(selectedMeterId)
+      ? selectedMeterId
+      : nodeMeter && allowedMeterIds.includes(nodeMeter.id)
+        ? nodeMeter.id
+        : (allowedMeterIds[0] ?? '');
+
   // Sync meter selection strictly within activePermit.scope.requiredMeterIds
   useEffect(() => {
-    if (nodeMeter && allowedMeterIds.includes(nodeMeter.id)) {
-      setSelectedMeterId(nodeMeter.id);
-    } else if (allowedMeterIds.length > 0 && !allowedMeterIds.includes(selectedMeterId)) {
-      setSelectedMeterId(allowedMeterIds[0]);
-    } else if (allowedMeterIds.length === 0 && selectedMeterId !== '') {
-      setSelectedMeterId('');
+    if (selectedMeterId !== effectiveMeterId) {
+      setSelectedMeterId(effectiveMeterId);
     }
-  }, [nodeMeter, allowedMeterIds, selectedMeterId]);
+  }, [selectedMeterId, effectiveMeterId]);
+
+  const selectedMeter = useMemo(
+    () => allowedMeters.find((m) => m.id === effectiveMeterId),
+    [allowedMeters, effectiveMeterId],
+  );
+
+  // Adjust default Live-Dead-Live reference reading for DC vs 480V electrical meters
+  useEffect(() => {
+    if (!selectedMeter || selectedMeter.unit !== 'V') return;
+    const isDc =
+      selectedMeter.id.toUpperCase().includes('DC') ||
+      selectedMeter.label.toUpperCase().includes('DC') ||
+      selectedMeter.label.includes('800');
+    setLdlPreLive(isDc ? '800.0' : '480.0');
+    setLdlPostLive(isDc ? '800.0' : '480.0');
+    setLdlSourceLabel(isDc ? '800V DC Known Live Reference' : '480V AC Known Live Bus');
+  }, [selectedMeter]);
+
+  // All bleed/discharge devices relevant to the active permit or selected node (NEVER hardcoded bleedDevices[0])
+  const relevantBleedDevices = useMemo(() => {
+    const bleedIdSet = new Set<Id>();
+    if (selectedNode?.kind === 'BLEED_VALVE') {
+      bleedIdSet.add(selectedNode.id);
+    }
+    if (selectedNode?.kind === 'ACCUMULATOR') {
+      for (const res of snapshot.topology.residuals) {
+        if (res.reservoir.nodeId === selectedNode.id) {
+          for (const bid of res.bleedDeviceIds) bleedIdSet.add(bid);
+        }
+      }
+    }
+    if (activePermit) {
+      for (const rid of activePermit.scope.residualIds) {
+        const res = snapshot.topology.residuals.find((r) => r.id === rid);
+        if (res) {
+          for (const bid of res.bleedDeviceIds) bleedIdSet.add(bid);
+        }
+      }
+      for (const req of activePermit.isolationRequirements) {
+        if (req.purpose === 'DISSIPATE') {
+          bleedIdSet.add(req.deviceId);
+        }
+      }
+    } else if (bleedIdSet.size === 0) {
+      // Unpermitted node: expose bleeds for any currently unresolved site residuals
+      for (const rid of site.proofReachability.unresolvedResidualIds) {
+        const res = snapshot.topology.residuals.find((r) => r.id === rid);
+        if (res) {
+          for (const bid of res.bleedDeviceIds) bleedIdSet.add(bid);
+        }
+      }
+    }
+    return snapshot.topology.nodes.filter((n) => bleedIdSet.has(n.id));
+  }, [
+    selectedNode,
+    activePermit,
+    snapshot.topology.residuals,
+    snapshot.topology.nodes,
+    site.proofReachability.unresolvedResidualIds,
+  ]);
 
   const handleComputeMinCut = async () => {
     if (!selectedNode) return;
@@ -164,22 +345,78 @@ export function InspectorDrawer({
     }
   };
 
-  const handleRunSimulation = async (overrideDevice?: Id, overridePos?: 'OPEN' | 'CLOSED') => {
-    const dev = overrideDevice ?? simDeviceId;
-    const pos = overridePos ?? simDesiredPos;
+  const buildServiceGoal = () => {
+    if (!restoreLoadGoal || !serviceGoalNodeId) return undefined;
+    if (!candidateLoadNodes.some((n) => n.id === serviceGoalNodeId)) return undefined;
+    return { targetNodeId: serviceGoalNodeId, minEnergizedPorts: 1 };
+  };
+
+  const handleRunSimulation = async (overrideActions?: SwitchAction[]) => {
+    const actions: SwitchAction[] =
+      overrideActions && overrideActions.length > 0
+        ? overrideActions
+        : simDeviceId
+          ? [{ deviceId: simDeviceId, desiredPosition: simDesiredPos }]
+          : [];
+    if (actions.length === 0) return;
+
     setBusyKey('sim');
+    setSwitchFeedback(null);
     try {
-      const hasR4 = snapshot.topology.nodes.some((n) => n.id === 'R4');
       const res = await callResolver('simulateSwitch', {
         siteId: snapshot.siteId,
-        actions: [{ deviceId: dev, desiredPosition: pos }],
-        serviceGoal:
-          restoreRackGoal && hasR4
-            ? { targetNodeId: 'R4', minEnergizedPorts: 1 }
-            : undefined,
+        actions,
+        serviceGoal: buildServiceGoal(),
       });
       if (res.ok) {
         onSimulationChange(res.data);
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleQueueStep = () => {
+    if (!simDeviceId) return;
+    const filtered = activeQueue.filter((a) => a.deviceId !== simDeviceId);
+    updateQueue([...filtered, { deviceId: simDeviceId, desiredPosition: simDesiredPos }]);
+  };
+
+  const handleRemoveQueuedStep = (deviceId: Id) => {
+    updateQueue(activeQueue.filter((a) => a.deviceId !== deviceId));
+  };
+
+  const handleExecuteSafeActions = async (actionsToExecute: SwitchAction[]) => {
+    if (actionsToExecute.length === 0) return;
+    setBusyKey('exec-switch');
+    setSwitchFeedback(null);
+    try {
+      let currentStamp = snapshot.stamp;
+      let latestSite: SiteViewPayload | null = null;
+      for (const act of actionsToExecute) {
+        const res = await callResolver('operateUnlockedDevice', {
+          siteId: snapshot.siteId,
+          deviceId: act.deviceId,
+          desiredPosition: act.desiredPosition,
+          expectedStamp: currentStamp,
+          commandId: makeCommandId(`switch-${act.deviceId.toLowerCase()}`),
+        });
+        if (!res.ok) {
+          setSwitchFeedback({ tone: 'danger', text: res.message });
+          if (latestSite) onSiteUpdated(latestSite);
+          return;
+        }
+        latestSite = res.data;
+        currentStamp = res.data.snapshot.stamp;
+      }
+      if (latestSite) {
+        onSiteUpdated(latestSite);
+        onSimulationChange(null);
+        updateQueue([]);
+        setSwitchFeedback({
+          tone: 'success',
+          text: `Executed safe switch sequence: ${actionsToExecute.map((a) => `${a.deviceId}→${a.desiredPosition}`).join(', ')} ✓`,
+        });
       }
     } finally {
       setBusyKey(null);
@@ -226,31 +463,28 @@ export function InspectorDrawer({
     }
   };
 
-  const bleedDevices = useMemo(
-    () => snapshot.topology.nodes.filter((n) => n.kind === 'BLEED_VALVE'),
-    [snapshot.topology.nodes],
-  );
-  const activeBleedDevice =
-    selectedNode?.kind === 'BLEED_VALVE'
-      ? selectedNode
-      : bleedDevices[0];
-  const bleedObs = activeBleedDevice ? snapshot.observations[activeBleedDevice.id] : undefined;
-  const isBleedOpen = bleedObs?.position === 'OPEN' || bleedObs?.position === 'LOCKED_OPEN';
-
-  const handleToggleBleed = async () => {
-    if (!activeBleedDevice) return;
-    setBusyKey('bleed');
+  const handleToggleBleed = async (bleedDeviceId: Id, currentlyOpen: boolean) => {
+    setBusyKey(`bleed-${bleedDeviceId}`);
     setMeterFeedback(null);
     try {
       const res = await callResolver('toggleBleedValve', {
         siteId: snapshot.siteId,
-        deviceId: activeBleedDevice.id,
-        desiredPosition: isBleedOpen ? 'CLOSED' : 'OPEN',
+        deviceId: bleedDeviceId,
+        desiredPosition: currentlyOpen ? 'CLOSED' : 'OPEN',
         expectedStamp: snapshot.stamp,
-        commandId: makeCommandId('bleed'),
+        commandId: makeCommandId(`bleed-${bleedDeviceId.toLowerCase()}`),
       });
       if (res.ok) {
         onSiteUpdated(res.data);
+        setMeterFeedback({
+          tone: 'success',
+          text: `${bleedDeviceId} set to ${currentlyOpen ? 'CLOSED' : 'OPEN (VENTING)'} ✓`,
+        });
+      } else {
+        setMeterFeedback({
+          tone: 'danger',
+          text: res.message,
+        });
       }
     } finally {
       setBusyKey(null);
@@ -259,16 +493,29 @@ export function InspectorDrawer({
 
   const handleRecordMeter = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activePermit || !selectedMeterId || !allowedMeterIds.includes(selectedMeterId)) return;
+    if (!activePermit || !effectiveMeterId || !allowedMeterIds.includes(effectiveMeterId)) return;
     setBusyKey('meter');
     setMeterFeedback(null);
     try {
+      const readingTrimmed = meterReadingInput.trim();
+      const liveDeadLiveCheck: LiveDeadLiveCheck | undefined =
+        selectedMeter?.unit === 'V' && includeLiveDeadLive
+          ? {
+              knownLiveSourceLabel: ldlSourceLabel.trim() || 'Known Live Reference',
+              preTestLiveReading: ldlPreLive.trim() || '480.0',
+              targetDeadReading: readingTrimmed,
+              postTestLiveReading: ldlPostLive.trim() || '480.0',
+              unit: 'V',
+            }
+          : undefined;
+
       const res = await callResolver('recordMeterEvidence', {
         siteId: snapshot.siteId,
         permitId: activePermit.id,
-        meterId: selectedMeterId,
-        reading: meterReadingInput.trim(),
+        meterId: effectiveMeterId,
+        reading: readingTrimmed,
         instrumentId: instrumentInput.trim() || 'FLUKE-87V-CAL',
+        ...(liveDeadLiveCheck ? { liveDeadLiveCheck } : {}),
         expectedStamp: snapshot.stamp,
         commandId: makeCommandId('meter'),
       });
@@ -276,7 +523,7 @@ export function InspectorDrawer({
         onSiteUpdated(res.data);
         setMeterFeedback({
           tone: 'success',
-          text: `Verified exact ${meterReadingInput.trim()} zero-energy reading on ${selectedMeterId}.`,
+          text: `Verified exact ${readingTrimmed} zero-energy reading on ${effectiveMeterId}${liveDeadLiveCheck ? ' with NFPA 70E Live-Dead-Live proof' : ''}.`,
         });
       } else {
         const isLiveEnergy =
@@ -325,9 +572,13 @@ export function InspectorDrawer({
   };
 
   const handleAskRovo = () => {
+    const selectedGoalNode = candidateLoadNodes.find((n) => n.id === serviceGoalNodeId);
+    const goalPhrase = selectedGoalNode
+      ? ` to restore service to ${selectedGoalNode.label} (${selectedGoalNode.id})`
+      : '';
     const prompt = simulation && simulation.decision === 'BLOCKED'
-      ? `Simulate closing ${simDeviceId} on site ${snapshot.siteId} (revision ${snapshot.revision}) and find a verified conflict-free switching sequence to restore power to Rack R4 without exposing ${simulation.allBlockingPermits.map((b) => b.issueKey).join(', ')}.`
-      : `Inspect OSHA 1910.147 isolation, bleed valves, zero-energy meters, and Group Lockbox contention for equipment ${selectedNode?.id ?? 'P-201'}${activePermit ? ` (permit ${activePermit.issueKey})` : ''} on site ${snapshot.siteId}.`;
+      ? `Simulate ${simulation.requestedActions.map((a) => `${a.deviceId}→${a.desiredPosition}`).join(', ') || `${simDeviceId}→${simDesiredPos}`} on site ${snapshot.siteId} (revision ${snapshot.revision}) and find a verified conflict-free switching sequence${goalPhrase} without exposing ${simulation.allBlockingPermits.map((b) => b.issueKey).join(', ')}.`
+      : `Inspect OSHA 1910.147 isolation, bleed valves, zero-energy meters, and Group Lockbox contention for equipment ${selectedNode?.id ?? snapshot.topology.nodes[0]?.id ?? 'equipment'}${activePermit ? ` (permit ${activePermit.issueKey})` : ''} on site ${snapshot.siteId}.`;
     void openRovoSafetyOfficer(prompt);
   };
 
@@ -338,15 +589,23 @@ export function InspectorDrawer({
       ? deviceLocks[activePermit.scope.mandatoryDeviceIds[0]]
       : undefined);
 
-  const userHoldsPersonalLockOnPermit = useMemo(() => {
+  // Scope personal lock check to selected isolator when a device is selected, or permit-wide otherwise (#8 item 16)
+  const userHoldsPersonalLockOnScope = useMemo(() => {
     if (!activePermit) return false;
-    return Object.values(snapshot.claims).some(
-      (c) =>
-        c.permitId === activePermit.id &&
-        c.workerAccountId === currentUser.accountId &&
-        !c.releasedAt,
-    );
-  }, [snapshot.claims, activePermit, currentUser.accountId]);
+    const targetDeviceId = selectedNode?.device ? selectedNode.id : undefined;
+    return Object.values(snapshot.claims).some((c) => {
+      if (
+        c.permitId !== activePermit.id ||
+        c.workerAccountId !== currentUser.accountId ||
+        Boolean(c.releasedAt)
+      ) {
+        return false;
+      }
+      if (!targetDeviceId) return true;
+      const eq = snapshot.equipmentLocks[c.equipmentLockId];
+      return Boolean(eq && !eq.removedAt && eq.deviceId === targetDeviceId);
+    });
+  }, [snapshot.claims, snapshot.equipmentLocks, activePermit, currentUser.accountId, selectedNode]);
 
   const pendingDrafts = stagedDrafts.filter((d) => d.status === 'PENDING');
   const relatedEval = activePermit ? permitEvaluations[activePermit.id] : undefined;
@@ -355,14 +614,59 @@ export function InspectorDrawer({
     () => selectPrimarySimulationWitness(simulation, selectedNode?.id),
     [simulation, selectedNode?.id],
   );
-  const trappedResidualBadgeText = useMemo(() => {
-    const unresolved = site.proofReachability.unresolvedResidualIds;
-    if (unresolved.length === 0) return 'BLED ✓';
-    const firstSpec = snapshot.topology.residuals.find((r) => r.id === unresolved[0]);
-    return firstSpec
-      ? `${firstSpec.nominalReading} ${firstSpec.unit} TRAPPED`
-      : `${unresolved.length} RESIDUAL TRAPPED`;
-  }, [site.proofReachability.unresolvedResidualIds, snapshot.topology.residuals]);
+
+  // Relevant unresolved residual badge (scoped to active permit when available)
+  const relevantUnresolvedResiduals = useMemo(() => {
+    const unresolved = new Set(site.proofReachability.unresolvedResidualIds);
+    const scopedIds = activePermit
+      ? activePermit.scope.residualIds.filter((rid) => unresolved.has(rid))
+      : site.proofReachability.unresolvedResidualIds;
+    return scopedIds.map((rid) => {
+      const spec = snapshot.topology.residuals.find((r) => r.id === rid);
+      return spec ? `${spec.id} (${spec.nominalReading} ${spec.unit})` : rid;
+    });
+  }, [activePermit, site.proofReachability.unresolvedResidualIds, snapshot.topology.residuals]);
+
+  const trappedResidualBadgeText =
+    relevantUnresolvedResiduals.length === 0
+      ? 'BLED ✓'
+      : `${relevantUnresolvedResiduals.join(', ')} TRAPPED`;
+
+  // Safe execution eligibility (strictly when NO_MODELED_CONFLICT and zero locks on all target devices)
+  const canExecuteSimulatedActions = Boolean(
+    simulation &&
+      simulation.decision === 'NO_MODELED_CONFLICT' &&
+      simulation.requestedActions.length > 0 &&
+      simulation.requestedActions.every((a) => (deviceLocks[a.deviceId]?.lockCount ?? 0) === 0),
+  );
+
+  const canExecuteSafeAlternative = Boolean(
+    simulation?.safeAlternative &&
+      (simulation.safeAlternative.status === 'OPTIMAL' ||
+        simulation.safeAlternative.status === 'FEASIBLE_UNPROVEN') &&
+      simulation.safeAlternative.actions.length > 0 &&
+      simulation.safeAlternative.actions.every(
+        (a) => (deviceLocks[a.deviceId]?.lockCount ?? 0) === 0,
+      ),
+  );
+
+  const triggerOpenRunbook = () => {
+    if (!selectedNode) return;
+    if (onOpenRunbookModal) {
+      onOpenRunbookModal(selectedNode.id, activePermit?.id);
+    } else {
+      setInlineRunbookOpen(true);
+    }
+  };
+
+  const triggerOpenHandover = (tab: 'handover' | 'e3' = 'handover') => {
+    if (!activePermit) return;
+    if (onOpenHandoverModal) {
+      onOpenHandoverModal(activePermit.id, tab);
+    } else {
+      setInlineHandoverTab(tab);
+    }
+  };
 
   return (
     <aside className="ze-inspector" aria-label="Equipment and Group Lockbox Inspector">
@@ -409,6 +713,12 @@ export function InspectorDrawer({
                 </span>
               </>
             )}
+            {selectedNode.device && !selectedNode.device.approvedIsolationDevice && (
+              <>
+                <span className="ze-kv-key">OSHA 1910.147(b)</span>
+                <span className="ze-kv-val">NON-ISOLATING CONTROL CIRCUIT</span>
+              </>
+            )}
           </div>
           <div className="ze-row-wrap">
             <button
@@ -422,11 +732,19 @@ export function InspectorDrawer({
             </button>
             <button
               type="button"
-              className="ze-btn"
+              className="ze-btn ze-btn-sm"
+              data-testid="open-runbook-modal-btn"
+              onClick={triggerOpenRunbook}
+            >
+              📋 Runbook &amp; Tag/Cert
+            </button>
+            <button
+              type="button"
+              className="ze-btn ze-btn-sm"
               data-variant="rovo"
               onClick={handleAskRovo}
             >
-              ✦ Ask Rovo Safety Officer
+              ✦ Ask Rovo
             </button>
           </div>
 
@@ -477,18 +795,27 @@ export function InspectorDrawer({
         </section>
       )}
 
-      {/* 2. What-If Counterfactual Switch Simulator */}
+      {/* 2. Multi-Step What-If Counterfactual Switch Simulator + Safe Switch Execution */}
       <section className="ze-card">
         <div className="ze-card-title">
           <span>🧪 What-If Switch Simulator</span>
-          <span className="ze-pill" data-tone="warning">READ-ONLY CLONE</span>
+          <span className="ze-pill" data-tone="warning">MULTI-STEP SANDBOX</span>
         </div>
         <div className="ze-row-wrap">
           <select
             className="ze-select"
             aria-label="Switch device to simulate"
             value={simDeviceId}
-            onChange={(e) => setSimDeviceId(e.target.value)}
+            onChange={(e) => {
+              const nextId = e.target.value;
+              setSimDeviceId(nextId);
+              const obs = snapshot.observations[nextId];
+              const isOpen =
+                obs?.position === 'OPEN' ||
+                obs?.position === 'LOCKED_OPEN' ||
+                obs?.position === 'FAILED_OPEN';
+              setSimDesiredPos(isOpen ? 'CLOSED' : 'OPEN');
+            }}
           >
             {switchableDevices.map((d) => (
               <option key={d.id} value={d.id}>
@@ -507,24 +834,96 @@ export function InspectorDrawer({
           </select>
           <button
             type="button"
-            className="ze-btn"
+            className="ze-btn ze-btn-sm"
             data-variant="warning"
-            disabled={busyKey === 'sim'}
+            disabled={busyKey === 'sim' || !simDeviceId}
             onClick={() => void handleRunSimulation()}
           >
             {busyKey === 'sim' ? 'Simulating…' : 'Simulate'}
           </button>
+          <button
+            type="button"
+            className="ze-btn ze-btn-sm"
+            disabled={!simDeviceId}
+            onClick={handleQueueStep}
+          >
+            + Queue Step
+          </button>
         </div>
 
-        {snapshot.topology.nodes.some((n) => n.id === 'R4') && (
-          <label className="ze-row-wrap">
-            <input
-              type="checkbox"
-              checked={restoreRackGoal}
-              onChange={(e) => setRestoreRackGoal(e.target.checked)}
-            />
-            <span>Service Goal: Find safe restoration sequence for <strong>Rack R4</strong></span>
-          </label>
+        {/* Multi-Step Switch Action Queue */}
+        {activeQueue.length > 0 && (
+          <div className="ze-card" data-testid="whatif-queue-box">
+            <div className="ze-row">
+              <span className="ze-field-label">Queued Switch Sequence ({activeQueue.length})</span>
+              <div className="ze-row-wrap">
+                <button
+                  type="button"
+                  className="ze-btn ze-btn-sm"
+                  data-variant="warning"
+                  disabled={busyKey === 'sim'}
+                  onClick={() => void handleRunSimulation(activeQueue)}
+                >
+                  Simulate Queue ({activeQueue.length})
+                </button>
+                <button
+                  type="button"
+                  className="ze-btn ze-btn-sm"
+                  onClick={() => updateQueue([])}
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+            <div className="ze-row-wrap">
+              {activeQueue.map((act, idx) => (
+                <span key={`${act.deviceId}-${idx}`} className="ze-pill" data-tone="warning">
+                  {idx + 1}. {act.deviceId}→{act.desiredPosition}
+                  <button
+                    type="button"
+                    className="ze-btn ze-btn-sm"
+                    aria-label={`Remove queued step ${act.deviceId}`}
+                    onClick={() => handleRemoveQueuedStep(act.deviceId)}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Dynamic Service Goal Load Selector (All critical loads on active site) */}
+        {candidateLoadNodes.length > 0 && (
+          <div className="ze-row-wrap">
+            <label className="ze-row-wrap">
+              <input
+                type="checkbox"
+                checked={restoreLoadGoal}
+                onChange={(e) => setRestoreLoadGoal(e.target.checked)}
+              />
+              <span>Service Goal: Restore</span>
+            </label>
+            <select
+              className="ze-select"
+              aria-label="Service goal target load node"
+              value={serviceGoalNodeId}
+              disabled={!restoreLoadGoal}
+              onChange={(e) => setServiceGoalNodeId(e.target.value)}
+            >
+              {candidateLoadNodes.map((loadNode) => (
+                <option key={loadNode.id} value={loadNode.id}>
+                  {loadNode.id} — {loadNode.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {switchFeedback && (
+          <div className="ze-card" data-tone={switchFeedback.tone}>
+            <span className="ze-mono">{switchFeedback.text}</span>
+          </div>
         )}
 
         {simulation && (
@@ -557,9 +956,25 @@ export function InspectorDrawer({
             </div>
 
             {simulation.decision === 'NO_MODELED_CONFLICT' && (
-              <p className="ze-help-text">
-                No modeled backfeed or lockbox conflict in digital-twin snapshot rev {simulation.snapshotRevision}; physical field LOTO verification is still required before actuation.
-              </p>
+              <div className="ze-col">
+                <p className="ze-help-text">
+                  No modeled backfeed or lockbox conflict in digital-twin snapshot rev {simulation.snapshotRevision}; physical field LOTO verification is still required before actuation.
+                </p>
+                {canExecuteSimulatedActions && (
+                  <button
+                    type="button"
+                    className="ze-btn ze-btn-sm"
+                    data-variant="success"
+                    data-testid="execute-safe-switch-btn"
+                    disabled={busyKey === 'exec-switch'}
+                    onClick={() => void handleExecuteSafeActions(simulation.requestedActions)}
+                  >
+                    {busyKey === 'exec-switch'
+                      ? 'Executing Safe Switch…'
+                      : `⚡ Execute Safe Switch (${simulation.requestedActions.map((a) => `${a.deviceId}→${a.desiredPosition}`).join(', ')})`}
+                  </button>
+                )}
+              </div>
             )}
 
             {simulation.decision === 'UNKNOWN' && (
@@ -574,7 +989,7 @@ export function InspectorDrawer({
                   <div className="ze-mono" data-testid="witness-path-text">
                     Witness ({primarySimWitness.physicalHops} hops):{' '}
                     {primarySimWitness.nodeIds
-                      .map((nid, idx) => (idx === 0 ? nid : `${['①', '②', '③', '④'][idx - 1] ?? '→'}→ ${nid}`))
+                      .map((nid, idx) => (idx === 0 ? nid : `${['①', '②', '③', '④', '⑤'][idx - 1] ?? '→'}→ ${nid}`))
                       .join(' ')}
                   </div>
                 )}
@@ -615,6 +1030,22 @@ export function InspectorDrawer({
                     </div>
                   )}
                   <p className="ze-help-text">{simulation.safeAlternative.summary}</p>
+                  {canExecuteSafeAlternative && (
+                    <button
+                      type="button"
+                      className="ze-btn ze-btn-sm"
+                      data-variant="success"
+                      data-testid="execute-safe-alternative-btn"
+                      disabled={busyKey === 'exec-switch'}
+                      onClick={() =>
+                        void handleExecuteSafeActions(simulation.safeAlternative?.actions ?? [])
+                      }
+                    >
+                      {busyKey === 'exec-switch'
+                        ? 'Executing Safe Alternative…'
+                        : `⚡ Execute Safe Switch (${simulation.safeAlternative.actions.map((a) => `${a.deviceId}→${a.desiredPosition}`).join(', ')})`}
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div
@@ -637,7 +1068,7 @@ export function InspectorDrawer({
         )}
       </section>
 
-      {/* 3. Group Lockbox & Personal Padlocks */}
+      {/* 3. Group Lockbox, Shift Handover & E3 Exception */}
       <section className="ze-card">
         <div className="ze-card-title">
           <span>Group Lockbox (1910.147(f)(3))</span>
@@ -728,60 +1159,97 @@ export function InspectorDrawer({
                 Mark Restored
               </button>
             )}
-            {!userHoldsPersonalLockOnPermit ? (
+            {!userHoldsPersonalLockOnScope ? (
               <button
                 type="button"
-                className="ze-btn"
+                className="ze-btn ze-btn-sm"
                 data-variant="primary"
                 disabled={busyKey === 'affix'}
                 onClick={() => void handlePersonalLockMutation('affix')}
               >
-                🔒 Affix My Padlock ({activePermit.issueKey})
+                🔒 Affix My Padlock ({selectedNode?.device ? selectedNode.id : activePermit.issueKey})
               </button>
             ) : (
               <button
                 type="button"
-                className="ze-btn"
+                className="ze-btn ze-btn-sm"
                 data-variant="danger"
                 disabled={busyKey === 'release'}
                 onClick={() => void handlePersonalLockMutation('release')}
               >
-                🔓 Release My Padlock Only
+                🔓 Release My Padlock{selectedNode?.device ? ` (${selectedNode.id})` : ' Only'}
               </button>
             )}
+            <button
+              type="button"
+              className="ze-btn ze-btn-sm"
+              data-testid="open-handover-e3-btn"
+              onClick={() => triggerOpenHandover('handover')}
+            >
+              🔁 Handover / E3
+            </button>
           </div>
         )}
         <p className="ze-help-text">
-          OSHA 1910.147(e)(3): Workers can only affix or release their own personal lock. Coworker locks remain enforced.
+          OSHA 1910.147(e)(3) &amp; (f)(4): Workers can only release their own personal lock. Use Handover for zero-gap shift relief or E3 for absent-worker supervisor removal.
         </p>
       </section>
 
-      {/* 4. Stored Residual Bleed & Canonical 0.0 Meter Verification */}
+      {/* 4. Stored Residual Bleed & Canonical 0.0 + Live-Dead-Live Meter Verification */}
       <section className="ze-card">
         <div className="ze-card-title">
-          <span>Bleed & Zero-Energy Test (0.0)</span>
+          <span>Bleed &amp; Zero-Energy Test (0.0)</span>
           <span
             className="ze-pill"
-            data-tone={site.proofReachability.unresolvedResidualIds.length === 0 ? 'verified' : 'warning'}
+            data-tone={relevantUnresolvedResiduals.length === 0 ? 'verified' : 'warning'}
           >
             {trappedResidualBadgeText}
           </span>
         </div>
 
-        {activeBleedDevice && (
-          <div className="ze-row">
-            <span className="ze-mono">
-              {activeBleedDevice.id}: {isBleedOpen ? 'OPEN (VENTING)' : 'CLOSED'}
-            </span>
-            <button
-              type="button"
-              className="ze-btn ze-btn-sm"
-              data-variant={isBleedOpen ? 'default' : 'warning'}
-              disabled={busyKey === 'bleed'}
-              onClick={() => void handleToggleBleed()}
-            >
-              {isBleedOpen ? `Close ${activeBleedDevice.id}` : `Vent Bleed Valve ${activeBleedDevice.id}`}
-            </button>
+        {/* Render ALL relevant bleed / discharge devices (e.g. BOTH BS & BH on Process 200 PU-201, GND-DC on Substation 500) */}
+        {relevantBleedDevices.length > 0 && (
+          <div className="ze-col" data-testid="inspector-bleed-list">
+            {relevantBleedDevices.map((bleedDev) => {
+              const obs = snapshot.observations[bleedDev.id];
+              const isOpen = obs?.position === 'OPEN' || obs?.position === 'LOCKED_OPEN';
+              const linkedResidual = snapshot.topology.residuals.find((r) =>
+                r.bleedDeviceIds.includes(bleedDev.id),
+              );
+              const isElecDischarge = linkedResidual?.unit === 'V';
+              const isUnresolved = linkedResidual
+                ? site.proofReachability.unresolvedResidualIds.includes(linkedResidual.id)
+                : false;
+
+              return (
+                <div key={bleedDev.id} className="ze-row">
+                  <span className="ze-mono">
+                    {bleedDev.id}:{' '}
+                    {isOpen
+                      ? isElecDischarge
+                        ? 'OPEN (DISCHARGING)'
+                        : 'OPEN (VENTING)'
+                      : 'CLOSED'}
+                    {linkedResidual
+                      ? ` · ${linkedResidual.id} (${isUnresolved ? `${linkedResidual.nominalReading} ${linkedResidual.unit}` : '0.0 ✓'})`
+                      : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="ze-btn ze-btn-sm"
+                    data-variant={isOpen ? 'default' : 'warning'}
+                    disabled={busyKey === `bleed-${bleedDev.id}`}
+                    onClick={() => void handleToggleBleed(bleedDev.id, isOpen)}
+                  >
+                    {isOpen
+                      ? `Close ${bleedDev.id}`
+                      : isElecDischarge
+                        ? `Discharge ${bleedDev.id}`
+                        : `Vent Bleed Valve ${bleedDev.id}`}
+                  </button>
+                </div>
+              );
+            })}
           </div>
         )}
 
@@ -791,7 +1259,7 @@ export function InspectorDrawer({
               <select
                 className="ze-select"
                 aria-label="Target meter point"
-                value={selectedMeterId}
+                value={effectiveMeterId}
                 onChange={(e) => setSelectedMeterId(e.target.value)}
               >
                 {allowedMeters.map((m) => {
@@ -824,7 +1292,7 @@ export function InspectorDrawer({
                 type="submit"
                 className="ze-btn ze-btn-sm"
                 data-variant="success"
-                disabled={busyKey === 'meter' || !selectedMeterId}
+                disabled={busyKey === 'meter' || !effectiveMeterId}
               >
                 Verify 0.0
               </button>
@@ -853,6 +1321,55 @@ export function InspectorDrawer({
                 Test Live &quot;12.4&quot;
               </button>
             </div>
+
+            {/* NFPA 70E 120.5(7) Live-Dead-Live 3-Point Meter Check for electrical (V) meters */}
+            {selectedMeter?.unit === 'V' && (
+              <div className="ze-card" data-testid="live-dead-live-box">
+                <label className="ze-row-wrap">
+                  <input
+                    type="checkbox"
+                    checked={includeLiveDeadLive}
+                    onChange={(e) => setIncludeLiveDeadLive(e.target.checked)}
+                  />
+                  <span className="ze-mono">
+                    <strong>NFPA 70E Live-Dead-Live 3-Point Check</strong>
+                  </span>
+                </label>
+                {includeLiveDeadLive && (
+                  <div className="ze-col">
+                    <span className="ze-help-text ze-mono">
+                      1. Known Live ({ldlPreLive} V) → 2. Target Dead ({meterReadingInput || '0.0'} V) → 3. Known Live Re-Verified ({ldlPostLive} V)
+                    </span>
+                    <div className="ze-row-wrap">
+                      <input
+                        type="text"
+                        className="ze-input ze-mono"
+                        aria-label="Known live reference source"
+                        value={ldlSourceLabel}
+                        onChange={(e) => setLdlSourceLabel(e.target.value)}
+                        placeholder="Known Live Bus"
+                      />
+                      <input
+                        type="text"
+                        className="ze-input ze-mono"
+                        aria-label="Pre-test live voltage reading"
+                        value={ldlPreLive}
+                        onChange={(e) => setLdlPreLive(e.target.value)}
+                        size={6}
+                      />
+                      <input
+                        type="text"
+                        className="ze-input ze-mono"
+                        aria-label="Post-test live voltage reading"
+                        value={ldlPostLive}
+                        onChange={(e) => setLdlPostLive(e.target.value)}
+                        size={6}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </form>
         ) : (
           <p className="ze-help-text" data-testid="no-meter-permit-note">
@@ -890,7 +1407,7 @@ export function InspectorDrawer({
                   disabled={busyKey === `draft-${draft.id}`}
                   onClick={() => void handleResolveDraft(draft.id, 'APPLY')}
                 >
-                  Review & Acknowledge
+                  {draftApplyLabel(draft.remediationType)}
                 </button>
                 <button
                   type="button"
@@ -904,6 +1421,47 @@ export function InspectorDrawer({
             </div>
           ))}
         </section>
+      )}
+
+      {/* Inline Fallback Modals when parent does not lift modal state */}
+      {inlineRunbookOpen && selectedNode && (
+        <Suspense
+          fallback={
+            <div className="ze-modal-backdrop">
+              <div className="ze-modal">
+                <div className="ze-skeleton-block" />
+              </div>
+            </div>
+          }
+        >
+          <LazyRunbookAndCertificateModal
+            site={site}
+            targetNodeId={selectedNode.id}
+            permit={activePermit}
+            onClose={() => setInlineRunbookOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      {inlineHandoverTab && activePermit && (
+        <Suspense
+          fallback={
+            <div className="ze-modal-backdrop">
+              <div className="ze-modal">
+                <div className="ze-skeleton-block" />
+              </div>
+            </div>
+          }
+        >
+          <LazyHandoverAndE3Modal
+            site={site}
+            permit={activePermit}
+            currentUser={currentUser}
+            initialTab={inlineHandoverTab}
+            onSiteUpdated={onSiteUpdated}
+            onClose={() => setInlineHandoverTab(null)}
+          />
+        </Suspense>
       )}
     </aside>
   );
