@@ -1,4 +1,5 @@
 import type {
+  AuditEventDelta,
   AuditEventRecord,
   DeviceLockSummary,
   Hazard,
@@ -12,6 +13,7 @@ import type {
   PresetId,
   ReachabilityResult,
   ReplayFrame,
+  ResidualDecayStatus,
   ResilienceReport,
   RunbookMode,
   ServiceGoal,
@@ -91,6 +93,8 @@ export interface SiteViewPayload {
   headEventHash: string;
   eventCount: number;
   activeDriftAlerts?: DriftAlertSummary[];
+  /** Live physics decay countdown for every modeled stored-energy residual (evaluated at view time). */
+  residualDecay?: ResidualDecayStatus[];
 }
 
 export interface BootstrapResponse {
@@ -154,6 +158,8 @@ export interface UnbindJiraIssueRequest {
 export interface ComputeMinCutRequest {
   siteId: Id;
   equipmentId: Id;
+  /** 2 requests an exact Double-Block-and-Bleed (k=2) cut. */
+  minBarriers?: 1 | 2;
 }
 
 export interface SimulateSwitchRequest {
@@ -331,6 +337,65 @@ export interface EmergencyRemoveLockRequest {
   commandId: Id;
 }
 
+// --- Pillar A Lifecycle, Physics & Closed-Loop Contracts ---
+
+/** Coordinator RPC: removes an equipment lock once `computeDeviceLockSummary(...).canReleaseEquipmentLock === true`. */
+export interface ReleaseEquipmentLockRequest {
+  siteId: Id;
+  deviceId: Id;
+  expectedStamp: string;
+  commandId: Id;
+}
+
+/** OSHA 1910.147(e)(3)(iii): the returning (absent) worker acknowledges an emergency lock removal. */
+export interface AcknowledgeEmergencyRemovalRequest {
+  siteId: Id;
+  removalId: Id;
+  expectedStamp: string;
+  commandId: Id;
+}
+
+export interface ReconcilePendingOutboxRequest {
+  siteId: Id;
+}
+
+export interface ReconcileOutboxItemResult {
+  commandId: Id;
+  previousStatus: 'PENDING' | 'SYNC_FAILED' | 'SYNC_CONFLICT';
+  status: 'SYNCED' | 'SYNC_FAILED' | 'SYNC_CONFLICT';
+  permitCount: number;
+  receiptRetried: boolean;
+  receiptPosted: boolean;
+  reasons: string[];
+}
+
+export interface ReconcilePendingOutboxResponse {
+  siteId: Id;
+  snapshotRevision: number;
+  examinedCount: number;
+  retriedCount: number;
+  syncedCount: number;
+  stillFailingCount: number;
+  items: ReconcileOutboxItemResult[];
+}
+
+export interface InspectAuditForensicsRequest {
+  siteId?: Id;
+  issueKey?: string;
+  maxEvents?: number;
+}
+
+export interface AuditForensicsReport {
+  siteId: Id;
+  snapshotRevision: number;
+  headEventHash: string;
+  verification: LedgerVerificationResult;
+  activeDriftAlerts: DriftAlertSummary[];
+  recentEvents: AuditEventRecord[];
+  eventDeltas: AuditEventDelta[];
+  summary: string;
+}
+
 export interface ResolverErrorPayload {
   ok: false;
   code:
@@ -338,6 +403,7 @@ export interface ResolverErrorPayload {
     | 'STALE_SNAPSHOT'
     | 'VALIDATION_ERROR'
     | 'GUARD_BLOCKED'
+    | 'EVIDENCE_IMPLAUSIBLE'
     | 'NOT_FOUND'
     | 'FORBIDDEN'
     | 'RATE_LIMITED'
@@ -383,14 +449,24 @@ export const MOONSHOT_RESOLVER_METHODS = {
   emergencyRemoveLock: 'emergencyRemoveLock',
 } as const;
 
+export const LIFECYCLE_RESOLVER_METHODS = {
+  releaseEquipmentLock: 'releaseEquipmentLock',
+  acknowledgeEmergencyRemoval: 'acknowledgeEmergencyRemoval',
+  reconcilePendingOutbox: 'reconcilePendingOutbox',
+  inspectAuditForensics: 'inspectAuditForensics',
+} as const;
+
 export const ALL_RESOLVER_METHODS = {
   ...RESOLVER_METHODS,
   ...MOONSHOT_RESOLVER_METHODS,
+  ...LIFECYCLE_RESOLVER_METHODS,
 } as const;
 
 export type CoreResolverMethodName = (typeof RESOLVER_METHODS)[keyof typeof RESOLVER_METHODS];
 export type MoonshotResolverMethodName =
   (typeof MOONSHOT_RESOLVER_METHODS)[keyof typeof MOONSHOT_RESOLVER_METHODS];
+export type LifecycleResolverMethodName =
+  (typeof LIFECYCLE_RESOLVER_METHODS)[keyof typeof LIFECYCLE_RESOLVER_METHODS];
 export type ResolverMethodName = keyof ResolverMethodMap;
 
 export interface ResolverMethodMap {
@@ -422,4 +498,8 @@ export interface ResolverMethodMap {
   reverifyPermitsForTopology: { req: ReverifyPermitsForTopologyRequest; res: SiteViewPayload };
   performShiftHandover: { req: PerformShiftHandoverRequest; res: SiteViewPayload };
   emergencyRemoveLock: { req: EmergencyRemoveLockRequest; res: SiteViewPayload };
+  releaseEquipmentLock: { req: ReleaseEquipmentLockRequest; res: SiteViewPayload };
+  acknowledgeEmergencyRemoval: { req: AcknowledgeEmergencyRemovalRequest; res: SiteViewPayload };
+  reconcilePendingOutbox: { req: ReconcilePendingOutboxRequest; res: ReconcilePendingOutboxResponse };
+  inspectAuditForensics: { req: InspectAuditForensicsRequest; res: AuditForensicsReport };
 }

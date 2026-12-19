@@ -4,8 +4,10 @@ import { isForgeAuthChallenge, JiraRateLimitError } from '../jira/jiraAdapter';
 import { defaultSafetyCommandService, SafetyCommandService } from '../services/safetyCommandService';
 import { SafetyStoreError } from '../storage/safetyStore';
 import {
+  LIFECYCLE_RESOLVER_METHODS,
   MOONSHOT_RESOLVER_METHODS,
   RESOLVER_METHODS,
+  type AcknowledgeEmergencyRemovalRequest,
   type AnalyzeN1ResilienceRequest,
   type BindJiraIssueRequest,
   type CleanupSiteRequest,
@@ -15,11 +17,13 @@ import {
   type GenerateSwitchingRunbookRequest,
   type GetReplayFrameRequest,
   type GetSiteHeadStatusRequest,
+  type InspectAuditForensicsRequest,
   type OperateUnlockedDeviceRequest,
   type OptimizeSimopsRequest,
   type PerformShiftHandoverRequest,
   type PersonalLockMutationRequest,
   type RecordMeterEvidenceRequest,
+  type ReleaseEquipmentLockRequest,
   type ResolveDraftRequest,
   type ResolverErrorPayload,
   type ResolverResponse,
@@ -174,6 +178,9 @@ export function mapResolverError(err: unknown): ResolverErrorPayload {
     }
     if (code === 'GUARD_BLOCKED' || name === 'GuardBlockedError' || name === 'SafetyGuardError') {
       return { ok: false, code: 'GUARD_BLOCKED', message, ...(details ? { details } : {}) };
+    }
+    if (code === 'EVIDENCE_IMPLAUSIBLE') {
+      return { ok: false, code: 'EVIDENCE_IMPLAUSIBLE', message, ...(details ? { details } : {}) };
     }
     if (
       code === 'VALIDATION_ERROR' ||
@@ -352,9 +359,13 @@ export function createResolverDefinitions(service: SafetyCommandService = defaul
   resolver.define(RESOLVER_METHODS.computeMinCut, async ({ payload }) =>
     executeResolver(async () => {
       const obj = requirePayloadObject(payload);
+      if (obj.minBarriers !== undefined && obj.minBarriers !== 1 && obj.minBarriers !== 2) {
+        throw new ResolverValidationError('minBarriers must be 1 or 2.');
+      }
       const req: ComputeMinCutRequest = {
         siteId: requireNonEmptyString(obj, 'siteId'),
         equipmentId: requireNonEmptyString(obj, 'equipmentId'),
+        ...(obj.minBarriers === 2 ? { minBarriers: 2 as const } : {}),
       };
       return service.computeMinCut(req);
     }),
@@ -699,6 +710,54 @@ export function createResolverDefinitions(service: SafetyCommandService = defaul
         commandId: requireNonEmptyString(obj, 'commandId'),
       };
       return service.emergencyRemoveLock(req);
+    }),
+  );
+
+  resolver.define(LIFECYCLE_RESOLVER_METHODS.releaseEquipmentLock, async ({ payload }) =>
+    executeResolver(async () => {
+      const obj = requirePayloadObject(payload);
+      const req: ReleaseEquipmentLockRequest = {
+        siteId: requireNonEmptyString(obj, 'siteId'),
+        deviceId: requireNonEmptyString(obj, 'deviceId'),
+        expectedStamp: requireNonEmptyString(obj, 'expectedStamp'),
+        commandId: requireNonEmptyString(obj, 'commandId'),
+      };
+      return service.releaseEquipmentLock(req);
+    }),
+  );
+
+  resolver.define(LIFECYCLE_RESOLVER_METHODS.acknowledgeEmergencyRemoval, async ({ payload }) =>
+    executeResolver(async () => {
+      const obj = requirePayloadObject(payload);
+      const req: AcknowledgeEmergencyRemovalRequest = {
+        siteId: requireNonEmptyString(obj, 'siteId'),
+        removalId: requireNonEmptyString(obj, 'removalId'),
+        expectedStamp: requireNonEmptyString(obj, 'expectedStamp'),
+        commandId: requireNonEmptyString(obj, 'commandId'),
+      };
+      return service.acknowledgeEmergencyRemoval(req);
+    }),
+  );
+
+  resolver.define(LIFECYCLE_RESOLVER_METHODS.reconcilePendingOutbox, async ({ payload }) =>
+    executeResolver(async () => {
+      const obj = requirePayloadObject(payload);
+      return service.reconcilePendingOutbox({ siteId: requireNonEmptyString(obj, 'siteId') });
+    }),
+  );
+
+  resolver.define(LIFECYCLE_RESOLVER_METHODS.inspectAuditForensics, async ({ payload }) =>
+    executeResolver(async () => {
+      const obj = isPlainRecord(payload) ? payload : {};
+      if (obj.maxEvents !== undefined && (typeof obj.maxEvents !== 'number' || !Number.isFinite(obj.maxEvents))) {
+        throw new ResolverValidationError('maxEvents must be a finite number.');
+      }
+      const req: InspectAuditForensicsRequest = {
+        siteId: optionalNonEmptyString(obj.siteId),
+        issueKey: optionalNonEmptyString(obj.issueKey)?.toUpperCase(),
+        ...(typeof obj.maxEvents === 'number' ? { maxEvents: obj.maxEvents } : {}),
+      };
+      return service.inspectAuditForensics(req);
     }),
   );
 

@@ -109,6 +109,15 @@ export interface TopologyEdge {
   direction: 'FORWARD' | 'BOTH';
 }
 
+/**
+ * Physics-checked stored-energy discharge model.
+ * - EXPONENTIAL: RC / first-order decay `V(t) = V0·e^(−t/τ)`; zero is attainable once `V(t) < ½·10^(−precision)`.
+ * - PLACARD: manufacturer / procedure placard minimum wait after the bleed route opens.
+ */
+export type ResidualDischargeModel =
+  | { kind: 'EXPONENTIAL'; tauMinSeconds: number; initialValue: number }
+  | { kind: 'PLACARD'; waitSeconds: number };
+
 export interface Residual {
   id: Id;
   label: string;
@@ -120,6 +129,25 @@ export interface Residual {
   unit: 'V' | 'PSI';
   dischargeProcedureId: Id;
   reaccumulationPossible: boolean;
+  discharge?: ResidualDischargeModel;
+}
+
+/** Pure result of `evaluateResidualDecay(residual, bleedObservedAt, evalTimeMs, decimalPrecision)`. */
+export interface ResidualDecayEvaluation {
+  attainable: boolean;
+  earliestZeroAt: string | null;
+  remainingSeconds: number;
+  modeledResidualValue: number;
+  explanation: string;
+}
+
+/** Live per-residual decay countdown projected onto permit evaluations and site views. */
+export interface ResidualDecayStatus extends ResidualDecayEvaluation {
+  residualId: Id;
+  unit: 'V' | 'PSI';
+  nominalReading: string;
+  dischargeKind: ResidualDischargeModel['kind'] | 'NONE';
+  bleedOpenedAt: string | null;
 }
 
 export interface Meter {
@@ -300,7 +328,26 @@ export interface StagedRemediationDraft {
   stagedBy: Id;
   stagedAt: string;
   status: 'PENDING' | 'APPLIED' | 'DISMISSED';
+  /**
+   * Executable SAFE_RESTORATION drafts carry `actions: SwitchAction[]`, `verification: StagedActionVerification`
+   * and `advisoryOnly: false`; Studio human sign-off (`dismissOrApplyDraft` APPLY) executes them live.
+   */
   payload: Record<string, unknown>;
+}
+
+/** Server-side `simulateSwitchAction` re-verification recorded on executable (or refused) staged drafts. */
+export interface StagedActionVerification {
+  mode: 'REQUESTED_ACTION_VERIFIED' | 'SAFE_ALTERNATIVE_VERIFIED' | 'REFUSED';
+  requestedActions: SwitchAction[];
+  requestedDecision: 'BLOCKED' | 'NO_MODELED_CONFLICT' | 'UNKNOWN';
+  restoreTargetNodeId?: Id;
+  verifiedAt: string;
+  verifiedRevision: number;
+  blockingPermitCount: number;
+  witnessPath?: string;
+  hazardSummaries?: string[];
+  executableActions?: SwitchAction[];
+  restoresTarget?: boolean;
 }
 
 export interface SiteSnapshot {
@@ -355,6 +402,74 @@ export interface ReachabilityResult {
 
 // --- Algorithm B: Exact Minimum Isolating Cut-Set ---
 
+/** Graph assumptions under which an isolation certificate is issued and re-verified. */
+export interface ProofGraphParams {
+  /** Capacity-1 cut candidates: approved, lockable, fault-free isolating devices. */
+  eligibleDeviceIds: Id[];
+  /** Switch devices whose switch transfers do not conduct in Gproof (e.g. closed bleed valves). */
+  blockedDeviceIds?: Id[];
+  /** Check valves credited as forward-only barriers (observed semantics only; never used for proofs). */
+  forwardOnlyCheckValveIds?: Id[];
+  /** Primary energy source ports (default: every node's `sourcePorts`). */
+  sourcePorts?: PortRef[];
+}
+
+/** One eligible-device-disjoint S→T energy path witnessing the Menger lower bound. */
+export interface CertificatePath {
+  portKeys: string[];
+  nodeIds: Id[];
+  deviceIds: Id[];
+}
+
+/**
+ * Proof-carrying Menger isolation certificate. Verifiable in linear time by
+ * `verifyIsolationCertificate(topology, certificate)` in Node or the browser.
+ */
+export interface IsolationCertificate {
+  schema: 'zeroenergy.menger-isolation-certificate/v1';
+  algorithm: 'NODE_SPLIT_EDMONDS_KARP';
+  subject: string;
+  topologyId: Id;
+  topologyHash: string | null;
+  snapshotRevision: number | null;
+  minBarriers: 1 | 2;
+  sourcePorts: string[];
+  targetPorts: string[];
+  eligibleDeviceIds: Id[];
+  blockedDeviceIds: Id[];
+  cutDeviceIds: Id[];
+  /** Maximum number of eligible-device-disjoint S→T paths (null when an unbreakable path exists). */
+  k: number | null;
+  paths: CertificatePath[];
+  sufficient: boolean;
+  lowerBoundVerified: boolean;
+  optimalityCertified: boolean;
+  unbreakableWitness?: Id[];
+  leakWitness?: Id[];
+  proofDigest: string;
+}
+
+export interface IsolationCertificateVerification {
+  valid: boolean;
+  digestMatches: boolean;
+  topologyHashMatches: boolean | null;
+  sufficient: boolean;
+  lowerBoundVerified: boolean;
+  optimalityCertified: boolean;
+  recomputedDigest: string;
+  reasons: string[];
+}
+
+export interface ObservedVsProofDivergence {
+  diverges: boolean;
+  observedIsolated: boolean;
+  proofIsolated: boolean;
+  differingDevices: string[];
+  explanation: string;
+  witnessPath: string[];
+  observedCutDeviceIds?: Id[];
+}
+
 export interface IsolationPlan {
   status: 'OPTIMAL' | 'CANNOT_ISOLATE' | 'UNKNOWN_UNVERIFIED' | 'SEARCH_INCOMPLETE';
   targetNodeId: Id;
@@ -369,7 +484,18 @@ export interface IsolationPlan {
   optimalityProven: boolean;
   topologyHash: string;
   snapshotRevision: number;
+  /** Requested barrier multiplicity (2 = Double-Block-and-Bleed). */
+  minBarriers?: 1 | 2;
+  /** True when every primary energy path crosses ≥ 2 isolators of the returned cut. */
+  doubleBlockProven?: boolean;
+  /** Lone barriers (and defeated/non-isolating devices, e.g. `BY=FAILED_OPEN`, `PLC-ESTOP`) on single-barrier paths. */
+  unavoidableSingleBarriers?: string[];
+  certificate?: IsolationCertificate;
+  observedVsProofDivergence?: ObservedVsProofDivergence;
 }
+
+/** Alias used by the frontend contract for Algorithm B results. */
+export type IsolationCutResult = IsolationPlan;
 
 // --- Algorithm C: Counterfactual Switching & Safe Restoration ---
 
@@ -404,6 +530,15 @@ export interface SafeRestorationSequence {
   summary: string;
 }
 
+/** Primary energy driven into an open bleed / engaged earthing switch (pressurized blowout or bolted ground fault). */
+export interface BleedBlowoutHazard {
+  bleedDeviceId: Id;
+  residualId?: Id;
+  carrier: Carrier;
+  witness: string[];
+  summary: string;
+}
+
 export interface SimulationResult {
   decision: 'BLOCKED' | 'NO_MODELED_CONFLICT' | 'UNKNOWN';
   requestedActions: SwitchAction[];
@@ -415,6 +550,7 @@ export interface SimulationResult {
   residualsRecharged: Id[];
   conflictingLockIds: Id[];
   safeAlternative?: SafeRestorationSequence;
+  bleedBlowoutHazards?: BleedBlowoutHazard[];
   snapshotRevision: number;
 }
 
@@ -456,6 +592,28 @@ export interface SimopsAllocation {
   fixed: boolean;
 }
 
+export interface LockRestorationConflict {
+  permitId: Id;
+  issueKey: string;
+  restoreAtMinute: number;
+  heldUntilMinute: number;
+  waitMinutes: number;
+  heldByPermitIds: Id[];
+  heldByIssueKeys: string[];
+  reason: string;
+}
+
+/** Shared-isolator lock span `[minStart, maxEnd]` across every scheduled permit that requires it. */
+export interface LockHoldoverEnvelope {
+  deviceId: Id;
+  permitIds: Id[];
+  issueKeys: string[];
+  minStartMinute: number;
+  maxEndMinute: number;
+  holdMinutes: number;
+  restorationConflicts: LockRestorationConflict[];
+}
+
 export interface SimopsPlan {
   status: 'OPTIMAL' | 'FEASIBLE_UNPROVEN' | 'INFEASIBLE' | 'UNKNOWN';
   initialConflicts: SimopsConflict[];
@@ -466,6 +624,7 @@ export interface SimopsPlan {
   optimalMakespanMinutes: number;
   totalDisplacementMinutes: number;
   examinedBranches: number;
+  lockHoldoverEnvelopes?: LockHoldoverEnvelope[];
 }
 
 // --- Group Lockbox & Permit Evaluation ---
@@ -487,6 +646,14 @@ export interface DeviceLockSummary {
   releaseBlockReasons: string[];
 }
 
+/** Deterministic WORK_ACTIVE gate projected onto `com.zeroenergy.permit` for the native Jira workflow validator. */
+export interface PermitWorkGate {
+  workActiveAllowed: boolean;
+  reason: string;
+  validUntilMs: number | null;
+  proofDigest: string | null;
+}
+
 export interface PermitEvaluation {
   permitId: Id;
   jiraIssueId: string;
@@ -502,6 +669,12 @@ export interface PermitEvaluation {
   backfeedWitnesses: Witness[];
   blockingReasons: string[];
   canTransitionTo: Record<NormalPhase, { allowed: boolean; reasons: string[] }>;
+  /** True when WORK_ACTIVE/CLEARANCE_REQUESTED evidence is sustained past `validUntil` (no re-accumulating residual). */
+  evidenceSustained?: boolean;
+  certificate?: IsolationCertificate;
+  observedVsProofDivergence?: ObservedVsProofDivergence;
+  residualDecay?: ResidualDecayStatus[];
+  gate?: PermitWorkGate;
 }
 
 // --- Storage, Command & Tamper-Evident Audit Ledger ---
@@ -535,6 +708,9 @@ export type AuditEventType =
   | 'SWITCH_OPERATED'
   | 'SHIFT_HANDOVER_COMPLETED'
   | 'EMERGENCY_LOCK_REMOVAL_E3'
+  | 'EMERGENCY_REMOVAL_ACKNOWLEDGED'
+  | 'EQUIPMENT_LOCK_RELEASED'
+  | 'EVIDENCE_IMPLAUSIBLE'
   | 'TOPOLOGY_REBASELINED'
   | 'LAYOUT_UPDATED';
 
@@ -588,6 +764,8 @@ export interface JiraPermitEntityProperty {
   snapshotRevision: number;
   auditHash: string;
   updatedAt: string;
+  /** Read by the native `jira:workflowValidator` (`ze-proof-gate`) Jira expression. */
+  gate?: PermitWorkGate;
 }
 
 // --- Moonshot #1: Cryptographic Time-Travel SCADA Replay ---
@@ -648,7 +826,13 @@ export type FaultResilienceClassification =
   | 'DEGRADED_REDUNDANCY'
   | 'DEFENSE_IN_DEPTH_OK';
 
-export type SimulatedFaultKind = 'STUCK_CLOSED' | 'FAILED_OPEN' | 'REVERSE_LEAK' | 'STUCK_OPEN';
+export type SimulatedFaultKind =
+  | 'STUCK_CLOSED'
+  | 'FAILED_OPEN'
+  | 'REVERSE_LEAK'
+  | 'STUCK_OPEN'
+  | 'SOURCE_OUTAGE'
+  | 'CONVERSION_OUTAGE';
 
 export interface LoadSlaStatus {
   loadNodeId: Id;
@@ -780,4 +964,54 @@ export interface EmergencyLockRemovalRecord {
   returnToWorkNotificationHold: boolean;
   deviceIds: Id[];
   removedAt: string;
+  /** OSHA 1910.147(e)(3)(iii): set when the returning worker acknowledges the removal. */
+  acknowledgedAt?: string;
+  acknowledgedBy?: Id;
+}
+
+// --- Closed-Loop Jira Evidence Receipts & Audit Forensics ---
+
+export type PermitEvidenceMilestone =
+  | 'ZERO_ENERGY_VERIFIED'
+  | 'WORK_ACTIVE'
+  | 'SHIFT_HANDOVER_COMPLETED'
+  | 'EMERGENCY_LOCK_REMOVAL_E3'
+  | 'RESTORED';
+
+/** Deterministic statutory milestone receipt rendered as an ADF comment on the bound Jira issue. */
+export interface PermitEvidenceReceipt {
+  receiptId: string;
+  milestone: PermitEvidenceMilestone;
+  siteId: Id;
+  permitId: Id;
+  issueKey: string;
+  targetNodeId: Id;
+  actorDisplayName: string;
+  occurredAt: string;
+  eventSequence: number;
+  eventHash: string;
+  previousHash: string;
+  snapshotRevision: number;
+  topologyHash: string;
+  effectiveState: PermitState;
+  zeroEnergyVerified: boolean;
+  lockCount: number;
+  proofDigest: string | null;
+  isolatorIds: Id[];
+  evidence: Array<{ meterId: Id; reading: string; unit: 'V' | 'PSI'; measuredAt: string; instrumentId: Id }>;
+  notes: string[];
+}
+
+export interface AuditEventDelta {
+  sequence: number;
+  eventType: AuditEventType;
+  eventHash: string;
+  timestamp: string;
+  summary: string;
+  issueKey?: string;
+  redacted: boolean;
+  highlights: string[];
+  deviceChanges: ReplayFrameDelta['deviceChanges'];
+  lockCountChanges: ReplayFrameDelta['lockCountChanges'];
+  permitStateChanges: ReplayFrameDelta['permitStateChanges'];
 }

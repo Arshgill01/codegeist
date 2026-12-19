@@ -9,6 +9,15 @@ ZeroEnergy evaluates typed **port-level** graphs (`nodeId:portId`) so electrical
 - **Physical Hop Weighting (0–1 Shortest Path):** Inter-equipment physical conduits have weight `1`; internal equipment transfers have weight `0`. Witnesses minimize `(physicalHops, totalArcs)` deterministically and project onto equipment IDs (e.g., `UPS-B -> TB-1 -> BA -> P-201`, exactly **3 physical hops**).
 - **Source-Set Addition Detection:** Counterfactual switching (`simulate-switch-action`) checks not only newly energized ports (`Delta+`), but also new primary source feeds reaching already-energized buses, recharged residual accumulators (`residualsRecharged`), and active `GroupLockbox` padlock conflicts (`conflictingLockIds`).
 - **Intermediate-State Safety Guarantee:** When searching for a safe alternative restoration sequence (`restoreTargetNodeId`), ZeroEnergy verifies that **every intermediate switch state** preserves all active personal padlocks, permit isolation proofs (`Gproof`), and SIMOPS constraints.
+- **Open-Bleed Blowout / Bolted-Ground Guard:** independent of permits, any switching that drives primary energy into an `OPEN` bleed or engaged earthing switch is `BLOCKED` with `bleedBlowoutHazards` (e.g., `CDU4 -> VR -> P-201 -> A4 -> BV4`, or `BUS-480 -> CB-PV -> PV-INV -> CAP-DC -> GND-DC`).
+
+## 1b. Proof-Carrying Menger Certificates, Double-Block-and-Bleed & Divergence
+
+- **Certificate (`IsolationCertificate`):** node-split Edmonds–Karp max-flow in `Gproof` (each eligible isolator = capacity-1 `in → out`) yields `k` eligible-device-disjoint source→target paths. Verification (`verifyIsolationCertificate`, pure TypeScript runnable in the browser) re-checks (a) **sufficiency** — BFS in `Gproof \ cut` reaches no target, (b) the **lower bound** — every path is valid and no two share an eligible device, and (c) **optimality** — `|cut| === minBarriers · k`; any failed check fails closed. `proofDigest` is the SHA-256 of the canonical certificate (identical in Node and the browser).
+- **Hall 4 `P-201`:** `k = 4` → `{QA, TB-1, VR, VS}` is certified globally optimal. **Process 200 `P1`:** `k = 5` → `{D1, V0, VO, VS, VSR}`. **Substation 500 `MV-LINE`:** `k = 2` → `{CB-13K, CB-BESS}`.
+- **Exact `k=2` DBB (`minBarriers: 2`):** returns the minimum cut where every primary path crosses two isolators (`doubleBlockProven`). When impossible, `unavoidableSingleBarriers` lists each lone barrier and the defeated/non-isolating devices on its path — Hall 4: `QA, TB-1, VR, VS`; Process 200: `BY=FAILED_OPEN, CV, V0, VO, VS, VSR`; Substation 500 `PV-INV`: `CB-PV, DC-PV, PLC-ESTOP`.
+- **Objective:** `(|cut|, critical blackout loss, lost 2N redundancy, proximity, device IDs)` lexicographic.
+- **Observed-vs-Proof Divergence:** on Process 200, telemetry credits check valve `CV` as a reverse-flow barrier so `{D1, V0, VS, VSR}` *appears* sufficient; `Gproof` exposes the reverse-leakage witness `H -> VO -> CV -> P1`, forcing `VO`.
 
 ## 2. Canonical Reference Facility Patterns
 
@@ -34,8 +43,8 @@ ZeroEnergy evaluates typed **port-level** graphs (`nodeId:portId`) so electrical
 - **Control-Circuit Trap (`1910.147(b)`):** `compute-safe-isolation` and `generate-switching-runbook` deterministically reject `PLC-ESTOP` and require lockable physical disconnects/breakers instead.
 
 ### N-1 Fault Resilience (`analyze-n1-resilience`) & Ordered Switching Runbooks (`generate-switching-runbook`)
-- **`analyze-n1-resilience`:** Sweeps single-device faults (`STUCK_CLOSED`, `FAILED_OPEN`, `REVERSE_LEAK`) across every device to classify single-point safety breaches (`SINGLE_POINT_SAFETY_BREACH`), single-point load blackouts (`SPOF_LOAD_BLACKOUT`), redundancy drops (`DEGRADED_REDUNDANCY`), and Double-Block-and-Bleed resilience (`DEFENSE_IN_DEPTH_OK`), reporting Tier III/IV **`2N_FULL` / `N_DEGRADED` / `0N_BLACKOUT`** load SLAs and exact worst witness paths.
-- **`generate-switching-runbook`:** Compiles ordered `ISOLATE` / `RESTORE` / `BOTH` steps proving intermediate safety at every step (isolators locked before bleed opens; zero active locks verified and bleeds closed before re-energization/re-pressurization; NFPA 70E Live-Dead-Live checks on electrical meters).
+- **`analyze-n1-resilience`:** Sweeps single-device faults (`STUCK_CLOSED` — including currently-`OPEN` cooling/process valves — `FAILED_OPEN`, `REVERSE_LEAK`) plus single-source (`UTILITY_FEED`/`UPS`/`GENERATOR` `SOURCE_OUTAGE`) and conversion (inverter/`TRANSFORMER` `CONVERSION_OUTAGE`) outages to classify single-point safety breaches (`SINGLE_POINT_SAFETY_BREACH`), single-point load blackouts (`SPOF_LOAD_BLACKOUT`, e.g., `BESS-DC` / `INV-1` feeding `CRIT-LOAD` on Substation 500), redundancy drops (`DEGRADED_REDUNDANCY`), and Double-Block-and-Bleed resilience (`DEFENSE_IN_DEPTH_OK`), reporting Tier III/IV **`2N_FULL` / `N_DEGRADED` / `0N_BLACKOUT`** load SLAs and exact worst witness paths.
+- **`generate-switching-runbook`:** Compiles ordered `ISOLATE` / `RESTORE` / `BOTH` steps proving intermediate safety at every step (isolators locked before bleed opens; zero active locks verified and bleeds closed before re-energization/re-pressurization; NFPA 70E Live-Dead-Live checks at the rated proving voltage — `13800.0 V` on `M-13K`, `800.0 V` DC on `M-DC`, `480.0 V` AC elsewhere). A non-load-break disconnect step is blocked when it is sequenced before a still-closed **in-series** load-break breaker (on its upstream energized witness or downstream load path), derived from the disconnect's actual ports; breakers that are not in series never trip the guard. Shared isolators read `Verify Shared Lock (...) & Affix Personal Lock`.
 
 ## 3. SIMOPS Spatial-Temporal Hazard Compatibility Matrix
 
@@ -56,6 +65,12 @@ Legend: **`S`** = conflict if permits share the **same zone**; **`A`** = conflic
   - Enforces prerequisite DAG ordering (`start_B >= end_A` when `A` is a prerequisite of `B`) and window bounds (`releaseMinute <= start`, `start + duration <= deadlineMinute`).
   - Minimizes `(makespan, totalDisplacement, sortedStarts)` lexicographically.
   - **Hall 4 Example:** `DC-104` (`HOT_WORK` in `Z-POD`, proposed `09:30–10:30`, prerequisite `DC-103` ending `10:00`, adjacent to `DC-102` `PRESSURIZED_OPENING` in `Z-COOL` `09:00–11:00`) has 2 conflicts and is uniquely repaired to **`11:00–12:00`** (`Collisions: 2 -> 0`).
+- **Shared-Lock Holdover Envelopes (`lockHoldoverEnvelopes`):** every isolator required by ≥ 2 scheduled permits must stay locked across `[minStart, maxEnd]` of their windows (e.g., `TB-1` across `DC-101`, `DC-102`, `DC-103`). A permit finishing earlier carries a `restorationConflict` (`restoreAtMinute`, `heldUntilMinute`, `waitMinutes`) — its restoration through that isolator must hold over until the last holder clears (OSHA 1910.147(f)(3)). New bindings default to the site's turnaround envelope (`480..720`).
+
+## 3b. Audit Forensics (`inspect-audit-forensics`) & Self-Healing Outbox
+
+- `inspect-audit-forensics` re-verifies the full SHA-256 hash chain (`chainValid`, `checkedEventCount`, `failureSummary`), lists active `DRIFT_DETECTED` alarms (Jira status moved ahead of zero-energy proof), and reconstructs redacted deltas (device positions, lock counts, permit-state changes) for the most recent events from content-addressed manifests.
+- Jira projections run one batched live-issue fetch per sync, skip identical writes, and record failures in `ze-outbox`; `reconcilePendingOutbox` retries `SYNC_FAILED` / `SYNC_CONFLICT` items against the current authoritative snapshot and re-posts failed evidence receipts.
 
 ## 4. Fail-Closed Permission Redaction Rules (`403` / `404`)
 

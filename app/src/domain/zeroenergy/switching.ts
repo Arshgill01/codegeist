@@ -4,8 +4,39 @@ import { energySources, flood, paths } from './reachability';
 import { evaluateAndRepairSimops } from './simops';
 import { eligible, expandGraph, portKey, secured, type PortGraph } from './topology';
 import type {
-  BlockingPermit, Id, SafeRestorationSequence, ServiceGoal, SimulationResult, SiteSnapshot, SwitchAction,
+  BleedBlowoutHazard, BlockingPermit, Id, SafeRestorationSequence, ServiceGoal, SimulationResult, SiteSnapshot, SwitchAction,
 } from './types';
+
+/**
+ * Permit-independent physics guard: primary energy (observed graph, after switching) reaching an OPEN /
+ * LOCKED_OPEN bleed valve — directly or through a residual reservoir it vents — means a pressurized
+ * blowout (fluid carriers) or a bolted fault into an engaged earthing / discharge switch (electrical).
+ */
+export function detectBleedBlowoutHazards(site: SiteSnapshot, graph: PortGraph): BleedBlowoutHazard[] {
+  const live = flood(graph, graph.primary);
+  const hazards: BleedBlowoutHazard[] = [];
+  for (const n of site.topology.nodes) {
+    if (n.kind !== 'BLEED_VALVE') continue;
+    const o = site.observations[n.id];
+    if (!o || (o.position !== 'OPEN' && o.position !== 'LOCKED_OPEN')) continue;
+    const residual = site.topology.residuals.find(r => r.bleedDeviceIds.includes(n.id));
+    const inlets = n.transfers.filter(t => t.kind === 'SWITCH').map(t => n.id + '.' + t.from);
+    const reservoir = residual ? portKey(residual.reservoir) : undefined;
+    const hit = inlets.find(k => live.has(k)) ?? (reservoir && live.has(reservoir) ? reservoir : undefined);
+    if (!hit) continue;
+    const carrier = graph.carriers.get(hit) ?? n.ports[0].carrier;
+    const [path] = paths(site, graph, graph.primary, [hit]).witnesses;
+    const witness = path ? [...path.nodeIds, ...(path.nodeIds.at(-1) === n.id ? [] : [n.id])] : [n.id];
+    const stored = residual ? ` (${residual.id} ${residual.nominalReading} ${residual.unit})` : '';
+    hazards.push({
+      bleedDeviceId: n.id, ...(residual ? { residualId: residual.id } : {}), carrier, witness,
+      summary: carrier.startsWith('ELECTRICAL')
+        ? `Bolted ground fault: primary ${carrier} energy would drive into engaged earthing/discharge switch ${n.id}${stored} via ${witness.join(' → ')} — disengage ${n.id} before re-energizing (OSHA 1910.147(e)(1)).`
+        : `Pressurized blowout: primary ${carrier} would re-pressurize open bleed ${n.id}${stored} via ${witness.join(' → ')} — close ${n.id} before re-pressurizing (OSHA 1910.147(e)(1)).`,
+    });
+  }
+  return hazards;
+}
 
 export interface SimulationOptions {
   serviceGoal?: ServiceGoal;
@@ -181,6 +212,8 @@ export function simulateSwitchAction(
       if (newlyLive || lostDischarge) exposed.set(p.id, item);
     }
   }
+  const bleedBlowoutHazards = detectBleedBlowoutHazards(site, current.graph);
+  if (bleedBlowoutHazards.length) blocked = true;
   const decision = blocked || blockers.size ? 'BLOCKED' : unknown ? 'UNKNOWN' : 'NO_MODELED_CONFLICT';
   const refs = (keys: Iterable<string>) => [...keys].sort().map(k => current.graph.refs.get(k)!);
   return {
@@ -192,6 +225,7 @@ export function simulateSwitchAction(
     allBlockingPermits: [...blockers.values()].sort((a, b) =>
       (b.witnesses[0]?.physicalHops ?? -1) - (a.witnesses[0]?.physicalHops ?? -1)),
     residualsRecharged: [...recharged].sort(), conflictingLockIds: [...conflicts].sort(),
+    ...(bleedBlowoutHazards.length ? { bleedBlowoutHazards } : {}),
     ...(decision === 'BLOCKED' && options.serviceGoal ? {
       safeAlternative: alternative(snapshot, options.serviceGoal, nowIso, options.maxStates ?? 10000),
     } : {}),

@@ -4,7 +4,7 @@ import { createJqlSharingLockHandler, jqlBackfeedHazardHandler, jqlUnverifiedIso
 import type { JqlFunctionClause } from '../handlers/jqlFunctions';
 import type { JqlPrecomputedIndex } from '../storage/safetyStore';
 import type { PresetPermitBlueprint } from '../domain/zeroenergy/fixtures';
-import type { JiraPermitEntityProperty } from '../domain/zeroenergy/types';
+import type { JiraPermitEntityProperty, PermitEvidenceReceipt } from '../domain/zeroenergy/types';
 import type {
   CompatibleProjectInfo,
   CurrentUserInfo,
@@ -13,7 +13,61 @@ import type {
 } from '../handlers/resolverContract';
 
 export const PERMIT_PROPERTY_KEY = 'com.zeroenergy.permit';
+export const RECEIPT_COMMENT_PROPERTY_KEY = 'com.zeroenergy.receipt';
 const NEEDS_AUTHENTICATION_ERR_CODE = 'NEEDS_AUTHENTICATION_ERR';
+
+type AdfNode = Record<string, unknown>;
+const adfText = (text: string, marks?: string[]): AdfNode =>
+  marks?.length ? { type: 'text', text, marks: marks.map((type) => ({ type })) } : { type: 'text', text };
+const adfField = (label: string, value: string, code = false): AdfNode => ({
+  type: 'listItem',
+  content: [{ type: 'paragraph', content: [adfText(`${label}: `, ['strong']), adfText(value || '—', code ? ['code'] : undefined)] }],
+});
+
+const MILESTONE_TITLES: Record<PermitEvidenceReceipt['milestone'], string> = {
+  ZERO_ENERGY_VERIFIED: 'Zero Energy Verified (OSHA 1910.147(d)(6))',
+  WORK_ACTIVE: 'Work Authorized — WORK_ACTIVE (OSHA 1910.147(d)(5)(ii))',
+  SHIFT_HANDOVER_COMPLETED: 'Zero-Gap Shift Handover (OSHA 1910.147(f)(4))',
+  EMERGENCY_LOCK_REMOVAL_E3: 'Emergency Lock Removal (OSHA 1910.147(e)(3))',
+  RESTORED: 'Equipment Restored (OSHA 1910.147(e))',
+};
+
+/** Deterministic Atlassian Document Format rendering of a statutory permit evidence receipt. */
+export function buildPermitEvidenceAdf(receipt: PermitEvidenceReceipt): AdfNode {
+  const alert = receipt.milestone === 'EMERGENCY_LOCK_REMOVAL_E3';
+  return {
+    type: 'doc',
+    version: 1,
+    content: [
+      { type: 'heading', attrs: { level: 3 }, content: [adfText(`ZeroEnergy Evidence Receipt — ${MILESTONE_TITLES[receipt.milestone]}`)] },
+      {
+        type: 'panel',
+        attrs: { panelType: alert ? 'warning' : 'success' },
+        content: [{
+          type: 'paragraph',
+          content: [adfText(`${receipt.issueKey} · ${receipt.targetNodeId} · ${receipt.effectiveState} · ${receipt.lockCount} personal lock(s) · zero energy ${receipt.zeroEnergyVerified ? 'verified' : 'NOT verified'}`)],
+        }],
+      },
+      {
+        type: 'bulletList',
+        content: [
+          adfField('Receipt', receipt.receiptId, true),
+          adfField('Recorded by', `${receipt.actorDisplayName} at ${receipt.occurredAt}`),
+          adfField('Isolators', receipt.isolatorIds.join(', ')),
+          ...receipt.evidence.map((e) => adfField(`Meter ${e.meterId}`, `${e.reading} ${e.unit} at ${e.measuredAt} (${e.instrumentId})`)),
+          adfField('Menger isolation proof', receipt.proofDigest ?? 'not certified', true),
+          adfField('Audit event', `#${receipt.eventSequence} ${receipt.eventHash}`, true),
+          adfField('Previous hash', receipt.previousHash, true),
+          adfField('Snapshot revision', String(receipt.snapshotRevision)),
+          adfField('Topology hash', receipt.topologyHash, true),
+          ...receipt.notes.map((note) => adfField('Note', note)),
+        ],
+      },
+      { type: 'paragraph', content: [adfText('Authoritative record: ZeroEnergy SHA-256 audit ledger (this comment is a non-authoritative receipt).', ['em'])] },
+    ],
+  };
+}
+
 const DISCOVERY_WAVE_SIZE = 4;
 const CLEANUP_WAVE_SIZE = 4;
 const EXAMPLE_PREFIX = '[ZeroEnergy Example]';
@@ -846,6 +900,26 @@ export class JiraAdapter {
       `Failed to delete ${PERMIT_PROPERTY_KEY} on ${issueIdOrKey} (${res.status})`,
       text,
     );
+  }
+
+  /**
+   * Posts a deterministic ADF evidence receipt comment as the user (existing `write:jira-work` scope).
+   * The receipt ID is stored as a comment property so retries can be correlated.
+   */
+  async postPermitEvidenceComment(issueIdOrKey: string, receipt: PermitEvidenceReceipt): Promise<{ commentId?: string }> {
+    const res = await this.request(route`/rest/api/3/issue/${issueIdOrKey}/comment`, {
+      method: 'POST',
+      body: {
+        body: buildPermitEvidenceAdf(receipt),
+        properties: [{ key: RECEIPT_COMMENT_PROPERTY_KEY, value: { receiptId: receipt.receiptId, milestone: receipt.milestone } }],
+      },
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new JiraHttpError(res.status, `Failed to post evidence receipt on ${issueIdOrKey} (${res.status})`, text);
+    }
+    const payload = (await res.json().catch(() => ({}))) as { id?: string };
+    return payload?.id ? { commentId: String(payload.id) } : {};
   }
 
   async updateIssueDueDate(issueIdOrKey: string, dueDate: string): Promise<void> {

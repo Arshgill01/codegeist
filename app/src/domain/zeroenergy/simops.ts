@@ -1,9 +1,59 @@
 import type {
-  Hazard, Id, SimopsAllocation, SimopsConflict, SimopsPlan, SiteSnapshot, ScheduledWork,
+  Hazard, Id, LockHoldoverEnvelope, SimopsAllocation, SimopsConflict, SimopsPlan, SiteSnapshot, ScheduledWork,
 } from './types';
 
 export interface SimopsOptions {
   maxBranches?: number;
+}
+
+/**
+ * Shared-isolator lock holdover: for every isolator required by ≥ 2 scheduled permits, the equipment lock must
+ * stay applied across `[minStart, maxEnd]` of their windows. A permit finishing before the envelope closes
+ * cannot restore through that isolator until the remaining holders clear (OSHA 1910.147(f)(3)).
+ */
+export function computeLockHoldoverEnvelopes(snapshot: SiteSnapshot, allocations: SimopsAllocation[]): LockHoldoverEnvelope[] {
+  const windows = new Map(allocations.map(a => [a.permitId, a]));
+  const holders = new Map<Id, Id[]>();
+  for (const p of Object.values(snapshot.permits)) {
+    if (p.phase === 'RESTORED' || !windows.has(p.id)) continue;
+    const devices = new Set([...p.scope.mandatoryDeviceIds,
+      ...p.isolationRequirements.filter(r => r.purpose === 'ISOLATE').map(r => r.deviceId)]);
+    for (const d of devices) holders.set(d, [...(holders.get(d) ?? []), p.id]);
+  }
+  const key = (id: Id) => snapshot.permits[id].issueKey;
+  return [...holders.entries()]
+    .filter(([, permitIds]) => permitIds.length >= 2)
+    .sort(([a], [b]) => a < b ? -1 : 1)
+    .map(([deviceId, ids]) => {
+      const permitIds = [...ids].sort();
+      const minStartMinute = Math.min(...permitIds.map(id => windows.get(id)!.startMinute));
+      const maxEndMinute = Math.max(...permitIds.map(id => windows.get(id)!.endMinute));
+      const restorationConflicts = permitIds
+        .filter(id => windows.get(id)!.endMinute < maxEndMinute)
+        .map(id => {
+          const restoreAtMinute = windows.get(id)!.endMinute;
+          const heldBy = permitIds.filter(o => o !== id && windows.get(o)!.endMinute > restoreAtMinute);
+          return {
+            permitId: id, issueKey: key(id), restoreAtMinute, heldUntilMinute: maxEndMinute,
+            waitMinutes: maxEndMinute - restoreAtMinute, heldByPermitIds: heldBy, heldByIssueKeys: heldBy.map(key),
+            reason: `${key(id)} finishes at minute ${restoreAtMinute} but ${deviceId} stays locked by ${heldBy.map(key).join(', ')} until minute ${maxEndMinute}; restoration through ${deviceId} must hold over ${maxEndMinute - restoreAtMinute} min.`,
+          };
+        });
+      return {
+        deviceId, permitIds, issueKeys: permitIds.map(key), minStartMinute, maxEndMinute,
+        holdMinutes: maxEndMinute - minStartMinute, restorationConflicts,
+      };
+    });
+}
+
+/** Turnaround envelope `[min release, max deadline]` across the site's permits (default 480..720). */
+export function turnaroundEnvelope(snapshot: SiteSnapshot): { releaseMinute: number; deadlineMinute: number } {
+  const permits = Object.values(snapshot.permits);
+  if (!permits.length) return { releaseMinute: 480, deadlineMinute: 720 };
+  return {
+    releaseMinute: Math.min(...permits.map(p => p.schedule.releaseMinute)),
+    deadlineMinute: Math.max(...permits.map(p => p.schedule.deadlineMinute)),
+  };
 }
 
 type Pair = [number, number];
@@ -149,10 +199,12 @@ export function evaluateAndRepairSimops(
   }
   if (!invalid) search(precedence, work.map(w => w.fixedStart === undefined ? w.releaseMinute : Math.max(w.releaseMinute, w.fixedStart)),
     work.map(w => Math.min(w.deadlineMinute - w.durationMinutes, w.fixedStart ?? Infinity)));
+  const after = allocations(best ?? initial);
   return {
     status: best ? incomplete ? 'FEASIBLE_UNPROVEN' : 'OPTIMAL' : incomplete ? 'UNKNOWN' : 'INFEASIBLE',
-    initialConflicts, repairedConflicts: best ? [] : initialConflicts, before: allocations(initial), after: allocations(best ?? initial),
+    initialConflicts, repairedConflicts: best ? [] : initialConflicts, before: allocations(initial), after,
     initialMakespanMinutes: makespan(initial), optimalMakespanMinutes: best ? finish : makespan(initial),
     totalDisplacementMinutes: best ? displacement : 0, examinedBranches,
+    lockHoldoverEnvelopes: computeLockHoldoverEnvelopes(snapshot, after),
   };
 }

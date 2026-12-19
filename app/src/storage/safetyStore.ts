@@ -70,6 +70,11 @@ export interface CommitCommandInput {
   outboxPayload?: Record<string, unknown>;
   bindPermitId?: Id;
   stagedDraft?: StagedRemediationDraft;
+  /**
+   * Skip the default post-commit JQL contribution because the caller immediately writes the refined,
+   * engine-evaluated contribution (avoids a duplicate global `ze:jql-index` rebuild per command).
+   */
+  deferJqlIndex?: boolean;
 }
 
 export interface CommitCommandResult {
@@ -527,6 +532,12 @@ interface SiteManifestDocument {
 interface SiteBindingSummary {
   jiraIssueId: string;
   issueKey: string;
+  permitId?: Id;
+}
+
+export interface OutboxListing {
+  commandId: Id;
+  record: OutboxRecord;
 }
 
 function topologyKey(siteId: Id, hash: string): string {
@@ -1148,7 +1159,7 @@ export class SafetyStore {
     }
 
     // 6. Synchronously update O(1) lookup projections so JQL and <10ms trigger stay immediately fresh.
-    await this.updatePostCommitProjections(normalizedSnapshot, commandId, eventBody.timestamp);
+    await this.updatePostCommitProjections(normalizedSnapshot, commandId, eventBody.timestamp, input.deferJqlIndex === true);
 
     return {
       replayed: false,
@@ -1161,6 +1172,7 @@ export class SafetyStore {
     snapshot: SiteSnapshot,
     commandId: Id,
     updatedAt: string,
+    deferJqlIndex = false,
   ): Promise<void> {
     const { siteId } = snapshot;
 
@@ -1181,7 +1193,33 @@ export class SafetyStore {
     const nextPermits = Object.values(snapshot.permits);
     const nextIssueIds = new Set(nextPermits.map((p) => p.jiraIssueId));
     const nextIssueKeys = new Set(nextPermits.map((p) => p.issueKey.toUpperCase()));
+    const bindingKey = (b: SiteBindingSummary) => `${b.permitId ?? ''}|${b.jiraIssueId}|${b.issueKey.toUpperCase()}`;
+    const nextBindingSummaries: SiteBindingSummary[] = nextPermits
+      .map((p) => ({ jiraIssueId: p.jiraIssueId, issueKey: p.issueKey, permitId: p.id }))
+      .sort((a, b) => (bindingKey(a) < bindingKey(b) ? -1 : 1));
+    const bindingsUnchanged = prevBindings.length === nextBindingSummaries.length &&
+      prevBindings.map(bindingKey).sort().join('\n') === nextBindingSummaries.map(bindingKey).join('\n');
 
+    // I/O pruning: permit bindings did not change, so every issue-map / issue-key entry is already current.
+    if (!bindingsUnchanged) {
+      await this.rewriteIssueBindings(siteId, prevBindings, nextBindingSummaries, nextIssueIds, nextIssueKeys, updatedAt);
+    }
+
+    // 6d. Precomputed JQL index (`ze:jql-index`) — deferred when the caller writes the refined contribution.
+    if (!deferJqlIndex) {
+      const contribution = deriveDefaultSiteJqlContribution(snapshot, updatedAt);
+      await this.updateJqlIndexForSite(siteId, contribution);
+    }
+  }
+
+  private async rewriteIssueBindings(
+    siteId: Id,
+    prevBindings: SiteBindingSummary[],
+    nextBindingSummaries: SiteBindingSummary[],
+    nextIssueIds: Set<string>,
+    nextIssueKeys: Set<string>,
+    updatedAt: string,
+  ): Promise<void> {
     for (const prev of prevBindings) {
       if (!nextIssueIds.has(prev.jiraIssueId)) {
         const current = await this.driver.get<IssueBindingIndexEntry>(issueMapKey(prev.jiraIssueId));
@@ -1197,24 +1235,31 @@ export class SafetyStore {
       }
     }
 
-    const nextBindingSummaries: SiteBindingSummary[] = [];
-    for (const permit of nextPermits) {
+    for (const binding of nextBindingSummaries) {
       const entry: IssueBindingIndexEntry = {
         siteId,
-        permitId: permit.id,
-        issueKey: permit.issueKey,
-        jiraIssueId: permit.jiraIssueId,
+        permitId: binding.permitId!,
+        issueKey: binding.issueKey,
+        jiraIssueId: binding.jiraIssueId,
         updatedAt,
       };
-      await this.driver.set(issueMapKey(permit.jiraIssueId), entry);
-      await this.driver.set(issueKeyMapKey(permit.issueKey), entry);
-      nextBindingSummaries.push({ jiraIssueId: permit.jiraIssueId, issueKey: permit.issueKey });
+      await this.driver.set(issueMapKey(binding.jiraIssueId), entry);
+      await this.driver.set(issueKeyMapKey(binding.issueKey), entry);
     }
     await this.driver.set(siteBindingsKey(siteId), nextBindingSummaries);
+  }
 
-    // 6d. Precomputed JQL index (`ze:jql-index`)
-    const contribution = deriveDefaultSiteJqlContribution(snapshot, updatedAt);
-    await this.updateJqlIndexForSite(siteId, contribution);
+  /** Most recent `max` outbox records for a site (projection + receipt retry state), oldest first. */
+  async listOutboxRecords(siteId: Id, max = 50): Promise<OutboxListing[]> {
+    const commands = ((await this.driver.get<Id[]>(siteCommandsKey(siteId))) ?? []).slice(-Math.max(1, max));
+    if (!commands.length) return [];
+    const fetched = await this.batchGetInWaves<OutboxRecord>(
+      commands.map((id) => ({ key: `${siteId}:${id}`, entityName: 'ze-outbox' })),
+    );
+    return commands.flatMap((commandId) => {
+      const record = fetched.get(`${siteId}:${commandId}`);
+      return record ? [{ commandId, record }] : [];
+    });
   }
 
   /**

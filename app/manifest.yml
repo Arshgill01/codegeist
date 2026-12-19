@@ -234,6 +234,24 @@ modules:
         - not in
       function: ze-jql-sharedlock-fn
 
+  jira:workflowValidator:
+    - key: ze-proof-gate
+      name: ZeroEnergy Zero-Energy Proof Gate
+      description: Add to the transition into work-in-progress. Blocks ZeroEnergy-bound
+        LOTO permits until the live permit gate proves zero energy (OSHA 29 CFR
+        1910.147(d)(6)); issues without a ZeroEnergy permit binding always pass.
+      projectTypes:
+        - company-managed
+        - team-managed
+      expression: >-
+        let permit = issue.properties['com.zeroenergy.permit'];
+        let gate = permit?.gate;
+        permit == null ? true : (gate == null ? 'ZeroEnergy BLOCK: permit gate not yet projected - open ZeroEnergy Studio to re-sync this permit.' :
+        (gate.workActiveAllowed != true ? 'ZeroEnergy BLOCK: ' + gate.reason :
+        ((gate.validUntilMs != null && gate.validUntilMs <= new Date().getTime()) ? 'ZeroEnergy BLOCK: zero-energy evidence expired at ' + new Date(gate.validUntilMs).toISOString() + ' - re-verify meters before WORK_ACTIVE.' : true)))
+      errorMessage: ZeroEnergy blocked this transition - the bound LOTO permit has not
+        proven zero energy. Open ZeroEnergy Studio for the live permit gate reason.
+
   trigger:
     - key: zeroenergy-issue-updated-trigger
       function: ze-issue-trigger-fn
@@ -257,7 +275,9 @@ modules:
         witness paths and snapshot revisions, state clearly when evidence is
         UNKNOWN/incomplete, and remind operators that ZeroEnergy is a
         digital-twin decision-support and evidence system that never remotely
-        actuates switchgear or removes physical personal locks.
+        actuates switchgear or removes physical personal locks. Staged
+        SAFE_RESTORATION drafts are re-verified server-side and only execute
+        after explicit human sign-off in ZeroEnergy Studio.
       conversationStarters:
         - "Simulate closing TB-1 and find a safe way to restore power to Rack
           R4."
@@ -266,6 +286,7 @@ modules:
         - "Inspect Group Lockbox contention on TB-1 across all active permits."
         - "Detect SIMOPS collisions in Hall 4 and compute a conflict-free
           schedule."
+        - "Verify the SHA-256 audit chain and list active drift alarms."
       actions:
         - compute-safe-isolation
         - simulate-switch-action
@@ -275,6 +296,7 @@ modules:
         - stage-isolation-remediation
         - analyze-n1-resilience
         - generate-switching-runbook
+        - inspect-audit-forensics
       skills:
         - zeroenergy-loto-skill
 
@@ -292,6 +314,7 @@ modules:
           - stage-isolation-remediation
           - analyze-n1-resilience
           - generate-switching-runbook
+          - inspect-audit-forensics
 
   rovo:mcp:
     - key: zeroenergy-mcp
@@ -305,6 +328,7 @@ modules:
         - stage-isolation-remediation
         - analyze-n1-resilience
         - generate-switching-runbook
+        - inspect-audit-forensics
 
   automation:actionProvider:
     - key: zeroenergy-automation-provider
@@ -315,15 +339,16 @@ modules:
         - optimize-simops-schedule
         - analyze-n1-resilience
         - generate-switching-runbook
+        - inspect-audit-forensics
 
   action:
     - key: compute-safe-isolation
       name: Compute Safe Isolation Cut-Set
       function: ze-act-isolation
       actionVerb: GET
-      description: Computes the exact minimum isolating cut-set, residual bleed
-        devices, required zero-energy meters, and collateral load impact for an
-        equipment node.
+      description: Computes the exact minimum isolating cut-set (optionally k=2
+        double-block-and-bleed) with a proof-carrying Menger certificate, residual
+        bleed devices, zero-energy meters, and collateral load impact.
       inputs:
         siteId:
           title: Site ID
@@ -335,6 +360,12 @@ modules:
           type: string
           required: true
           description: Target equipment node ID (e.g. P-201).
+        minBarriers:
+          title: Minimum Barriers
+          type: integer
+          required: false
+          description: 1 (default) for a single-barrier cut or 2 for exact
+            double-block-and-bleed (every energy path crosses two isolators).
       outputs:
         status:
           type: string
@@ -367,6 +398,21 @@ modules:
           type: number
           nullable: false
           description: Authoritative site snapshot revision used for calculation.
+        proofDigest:
+          type: string
+          nullable: false
+          description: SHA-256 digest of the verifiable Menger isolation certificate
+            (empty when isolation cannot be certified).
+        doubleBlockProven:
+          type: boolean
+          nullable: false
+          description: True when every primary energy path crosses at least two
+            isolators of the returned cut (double-block-and-bleed).
+        observedVsProofDivergence:
+          type: string
+          nullable: false
+          description: Explanation when observed telemetry and proof-level isolation
+            diverge (e.g. check-valve reverse leakage), otherwise empty.
       outputContext:
         entityName: Isolation
         outputType: OBJECT
@@ -528,6 +574,40 @@ modules:
           type: string
           required: false
           description: Optional Jira issue key.
+      outputs:
+        siteId:
+          type: string
+          nullable: false
+          description: Facility site ID that was inspected.
+        summary:
+          type: string
+          nullable: false
+          description: Per-device lock counts, visible issue keys, and release
+            eligibility (restricted issues redacted).
+        deviceCount:
+          type: number
+          nullable: false
+          description: Number of devices in the inspected scope.
+        totalLockCount:
+          type: number
+          nullable: false
+          description: Sum of distinct active personal padlocks across inspected devices.
+        lockedDeviceIds:
+          type: string
+          nullable: false
+          description: Comma-separated device IDs holding at least one personal padlock.
+        releaseEligibleDeviceIds:
+          type: string
+          nullable: false
+          description: Comma-separated device IDs whose equipment lock may be released.
+        snapshotRevision:
+          type: number
+          nullable: false
+          description: Authoritative site snapshot revision used for the inspection.
+      outputContext:
+        entityName: Lockbox
+        outputType: OBJECT
+        outputDomain: zeroenergy
 
     - key: optimize-simops-schedule
       name: Detect & Repair SIMOPS Schedule Collisions
@@ -576,9 +656,9 @@ modules:
       name: Stage Isolation Remediation Draft
       function: ze-act-stage-draft
       actionVerb: CREATE
-      description: Stages a human-reviewable remediation plan (bleed/meter checklist,
-        safe alternative switch order, or repaired SIMOPS window) in ZeroEnergy
-        Studio without mutating Jira or releasing physical locks.
+      description: Stages a human-reviewable remediation draft; SAFE_RESTORATION switch
+        proposals are re-verified server-side and stored as executable actions that
+        run only after human sign-off in ZeroEnergy Studio.
       inputs:
         siteId:
           title: Site ID
@@ -605,6 +685,67 @@ modules:
           type: boolean
           required: true
           description: Must be true to stage draft.
+        deviceId:
+          title: Device ID
+          type: string
+          required: false
+          description: Optional SAFE_RESTORATION switch to operate (e.g. QB); re-verified
+            with Algorithm C before staging.
+        desiredPosition:
+          title: Desired Position
+          type: string
+          required: false
+          description: OPEN or CLOSED for the proposed deviceId.
+        restoreTargetNodeId:
+          title: Restore Target Node
+          type: string
+          required: false
+          description: Optional load node (e.g. R4); a blocked proposal is replaced by the
+            verified safe alternative toward this target, otherwise refused.
+      outputs:
+        staged:
+          type: boolean
+          nullable: false
+          description: True when a draft was staged for human review.
+        draftId:
+          type: string
+          nullable: false
+          description: Staged draft ID (empty when refused).
+        status:
+          type: string
+          nullable: false
+          description: Draft status (PENDING) or REJECTED.
+        reason:
+          type: string
+          nullable: false
+          description: Deterministic staging outcome or exact refusal reason.
+        executable:
+          type: boolean
+          nullable: false
+          description: True when verified switch actions will execute live on human
+            sign-off (advisoryOnly false).
+        executableActionCount:
+          type: number
+          nullable: false
+          description: Number of verified executable switch actions in the draft.
+        actionSummary:
+          type: string
+          nullable: false
+          description: Ordered verified switch actions (e.g. Close QB).
+        verificationMode:
+          type: string
+          nullable: false
+          description: REQUESTED_ACTION_VERIFIED, SAFE_ALTERNATIVE_VERIFIED, REFUSED, or
+            ADVISORY_ONLY.
+        snapshotRevision:
+          type: number
+          nullable: false
+          description: Snapshot revision the draft is pinned to (stale drafts refuse to
+            apply).
+      outputContext:
+        entityName: Remediation
+        outputType: OBJECT
+        outputDomain: zeroenergy
 
     - key: analyze-n1-resilience
       name: Analyze N-1 Fault Resilience & 2N SLA
@@ -733,6 +874,75 @@ modules:
       resolver:
         function: zeroenergy-resolver
 
+    - key: inspect-audit-forensics
+      name: Inspect Audit Ledger Forensics
+      function: ze-act-forensics
+      actionVerb: GET
+      description: Read-only SHA-256 audit-chain verification, active DRIFT_DETECTED
+        alarms, and redacted recent event deltas (device, lock, and permit-state
+        changes) for a site or Jira permit.
+      inputs:
+        siteId:
+          title: Site ID
+          type: string
+          required: false
+          description: Facility site ID (defaults to active site).
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: false
+          description: Optional permit issue key to scope events and drift alarms.
+        maxEvents:
+          title: Max Events
+          type: integer
+          required: false
+          description: Number of recent events to include (1-25, default 10).
+      outputs:
+        siteId:
+          type: string
+          nullable: false
+          description: Facility site ID that was audited.
+        chainValid:
+          type: boolean
+          nullable: false
+          description: True when every SHA-256 audit event hash and link re-verifies.
+        checkedEventCount:
+          type: number
+          nullable: false
+          description: Number of audit events verified in the hash chain.
+        headEventHash:
+          type: string
+          nullable: false
+          description: Current SHA-256 audit ledger head hash.
+        activeDriftAlarmCount:
+          type: number
+          nullable: false
+          description: Number of active Jira status DRIFT_DETECTED alarms.
+        driftIssueKeys:
+          type: string
+          nullable: false
+          description: Comma-separated drifting issue keys (restricted issues redacted).
+        failureSummary:
+          type: string
+          nullable: false
+          description: Chain verification failures, empty when the chain is valid.
+        recentEventSummary:
+          type: string
+          nullable: false
+          description: Redacted summary of the most recent event deltas.
+        summary:
+          type: string
+          nullable: false
+          description: One-line forensic verdict.
+        snapshotRevision:
+          type: number
+          nullable: false
+          description: Authoritative site snapshot revision audited.
+      outputContext:
+        entityName: Forensics
+        outputType: OBJECT
+        outputDomain: zeroenergy
+
   function:
     - key: zeroenergy-resolver
       handler: index.resolverHandler
@@ -762,3 +972,5 @@ modules:
       handler: index.analyzeN1ResilienceAction
     - key: ze-act-runbook
       handler: index.generateSwitchingRunbookAction
+    - key: ze-act-forensics
+      handler: index.inspectAuditForensicsAction

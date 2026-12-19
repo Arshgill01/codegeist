@@ -15,4 +15,5 @@ export {
   stageIsolationRemediationAction,
   analyzeN1ResilienceAction,
   generateSwitchingRunbookAction,
+  inspectAuditForensicsAction,
 } from './actions/safetyActions';

@@ -1,5 +1,7 @@
+import { canonicalJson } from '../domain/zeroenergy/canonical';
 import { buildPermitEntityProperty, evaluatePermit } from '../domain/zeroenergy/permit';
 import type { Id, SiteSnapshot } from '../domain/zeroenergy/types';
+import type { JiraIssueLiveStatus } from '../handlers/resolverContract';
 import { isForgeAuthChallenge } from './jiraAdapter';
 import type { JiraAdapter } from './jiraAdapter';
 
@@ -18,11 +20,13 @@ export interface ProjectionDependencies {
 
 /**
  * Guarded Jira projection for `com.zeroenergy.permit`:
- * 1. Reads live Jira issue (`asUser()`) and verifies ID & accessibility.
+ * 1. Verifies the live Jira issue (`asUser()`) ID & accessibility — from the caller's batched
+ *    `bulkFetchLiveIssues` map when provided, otherwise with a single-issue fetch.
  * 2. Reads existing `com.zeroenergy.permit` baseline and refuses stale downgrades
- *    (existing `snapshotRevision > target.snapshotRevision`) or cross-site hijacks.
- * 3. Writes `PUT /rest/api/3/issue/{id}/properties/com.zeroenergy.permit`.
- * 4. Re-reads property to confirm persistence before returning `SYNCED`.
+ *    (existing `snapshotRevision > target.snapshotRevision`) or cross-site hijacks; skips identical writes.
+ * 3. Writes `PUT /rest/api/3/issue/{id}/properties/com.zeroenergy.permit` (including the
+ *    `gate` read by the native `ze-proof-gate` workflow validator). A 2xx PUT is authoritative,
+ *    so no post-write re-read is issued.
  *
  * Auth challenges (`NEEDS_AUTHENTICATION_ERR`) are always rethrown. Non-auth Jira
  * failures return `SYNC_FAILED` / `SYNC_CONFLICT` without altering physical lock state.
@@ -34,6 +38,7 @@ export async function projectPermitToJira(
   auditHash: string,
   nowIso: string = new Date().toISOString(),
   deps?: ProjectionDependencies,
+  liveIssues?: Record<string, JiraIssueLiveStatus>,
 ): Promise<ProjectionResult> {
   const permit = snapshot.permits[permitId];
   if (!permit) {
@@ -56,7 +61,7 @@ export async function projectPermitToJira(
     };
 
     // Step 1: Verify live Jira issue accessibility and exact issue ID via asUser().
-    const liveMap = await adapter.bulkFetchLiveIssues([permit.jiraIssueId]);
+    const liveMap = liveIssues ?? await adapter.bulkFetchLiveIssues([permit.jiraIssueId]);
     const live = liveMap[permit.jiraIssueId];
     if (!live || !live.accessible) {
       return {
@@ -101,7 +106,8 @@ export async function projectPermitToJira(
         baseline.zeroEnergyVerified === targetProperty.zeroEnergyVerified &&
         baseline.lockCount === targetProperty.lockCount &&
         baseline.backfeedCount === targetProperty.backfeedCount &&
-        baseline.hasActiveHazard === targetProperty.hasActiveHazard
+        baseline.hasActiveHazard === targetProperty.hasActiveHazard &&
+        canonicalJson(baseline.gate ?? null) === canonicalJson(targetProperty.gate ?? null)
       ) {
         return {
           issueKey: permit.issueKey,
@@ -110,37 +116,8 @@ export async function projectPermitToJira(
       }
     }
 
-    // Step 3: Write updated entity property.
+    // Step 3: Write updated entity property (2xx is authoritative — no confirmation re-read).
     await adapter.setIssueProperty(permit.jiraIssueId, targetProperty);
-
-    // Step 4: Re-read to confirm before reporting SYNCED.
-    const confirmed = await adapter.getIssueProperty(permit.jiraIssueId);
-    if (!confirmed) {
-      return {
-        issueKey: permit.issueKey,
-        status: 'SYNC_FAILED',
-        reason: 'Post-write verification read returned no com.zeroenergy.permit property',
-      };
-    }
-    if (confirmed.snapshotRevision > targetProperty.snapshotRevision) {
-      return {
-        issueKey: permit.issueKey,
-        status: 'SYNC_CONFLICT',
-        reason: `Concurrent newer snapshotRevision ${confirmed.snapshotRevision} superseded ${targetProperty.snapshotRevision}`,
-      };
-    }
-    if (
-      confirmed.snapshotRevision !== targetProperty.snapshotRevision ||
-      confirmed.auditHash !== targetProperty.auditHash ||
-      confirmed.permitState !== targetProperty.permitState
-    ) {
-      return {
-        issueKey: permit.issueKey,
-        status: 'SYNC_CONFLICT',
-        reason: 'Post-write confirmation mismatch on com.zeroenergy.permit',
-      };
-    }
-
     return {
       issueKey: permit.issueKey,
       status: 'SYNCED',
@@ -157,6 +134,10 @@ export async function projectPermitToJira(
   }
 }
 
+/**
+ * Projects the given permits with ONE batched `bulkFetchLiveIssues` call for the whole run
+ * (instead of one live fetch per permit), then guarded per-permit property writes in waves.
+ */
 export async function projectAllPermitsToJira(
   adapter: JiraAdapter,
   snapshot: SiteSnapshot,
@@ -165,11 +146,26 @@ export async function projectAllPermitsToJira(
   deps?: ProjectionDependencies,
   permitIds: Id[] = Object.keys(snapshot.permits).sort(),
 ): Promise<ProjectionResult[]> {
+  const known = permitIds.filter((pid) => snapshot.permits[pid]);
+  let liveIssues: Record<string, JiraIssueLiveStatus> = {};
+  if (known.length) {
+    try {
+      liveIssues = await adapter.bulkFetchLiveIssues([...new Set(known.map((pid) => snapshot.permits[pid].jiraIssueId))]);
+    } catch (err) {
+      if (isForgeAuthChallenge(err)) throw err;
+      const reason = err instanceof Error ? err.message : String(err);
+      return permitIds.map((pid) => ({
+        issueKey: snapshot.permits[pid]?.issueKey ?? String(pid),
+        status: 'SYNC_FAILED' as const,
+        reason: `Live Jira issue fetch failed: ${reason}`,
+      }));
+    }
+  }
   const results: ProjectionResult[] = [];
   for (let i = 0; i < permitIds.length; i += PROJECTION_WAVE_SIZE) {
     const wave = permitIds.slice(i, i + PROJECTION_WAVE_SIZE);
     const waveResults = await Promise.all(
-      wave.map((pid) => projectPermitToJira(adapter, snapshot, pid, auditHash, nowIso, deps)),
+      wave.map((pid) => projectPermitToJira(adapter, snapshot, pid, auditHash, nowIso, deps, liveIssues)),
     );
     results.push(...waveResults);
   }

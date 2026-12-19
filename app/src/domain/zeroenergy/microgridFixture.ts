@@ -294,6 +294,8 @@ export function buildMicrogrid500Fixture(options: FixtureBuildOptions): SiteSnap
     unit: 'V',
     dischargeProcedureId: 'VENT-CAP-DC',
     reaccumulationPossible: true,
+    // RC bleed-down through GND-DC: V(t) = 800·e^(−t/1.5 s) reaches < 0.05 V (displays "0.0") at t0 + ~14.5 s.
+    discharge: { kind: 'EXPONENTIAL', tauMinSeconds: 1.5, initialValue: 800 },
   });
   site.residuals['CAP-DC'] = {
     residualId: 'CAP-DC',

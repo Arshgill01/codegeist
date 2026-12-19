@@ -3,14 +3,20 @@ import assert from 'node:assert/strict';
 import { buildHall4Fixture, buildProcess200Fixture } from '../src/domain/zeroenergy/fixtures';
 import { computeMinimumIsolation } from '../src/domain/zeroenergy/isolation';
 import { computeDeviceLockSummary, validatePersonalLockRelease } from '../src/domain/zeroenergy/lockbox';
+import { verifyIsolationCertificate } from '../src/domain/zeroenergy/mengerProof';
 import { buildPermitEntityProperty, evaluateAllPermits, evaluatePermit } from '../src/domain/zeroenergy/permit';
 import { evaluateReachability } from '../src/domain/zeroenergy/reachability';
+import { computeTopologyHash } from '../src/domain/zeroenergy/topology';
 import type { PortRef, SiteSnapshot, TopologyNode } from '../src/domain/zeroenergy/types';
 
 const nowIso = '2026-12-18T09:15:00Z';
 const options = { siteId: 'demo', projectKey: 'DC', currentUser: { accountId: 'me', displayName: 'User' }, nowIso };
 const hall = () => buildHall4Fixture(options);
 const residuals = (s: SiteSnapshot) => evaluateReachability(s, 'PROOF', { nowIso }).unresolvedResidualIds;
+// Physics decay gate: BV4 opens 30 s before the "0.0" readings at `nowIso` (A4 placard requires 8 s of venting).
+const openBleed = (s: SiteSnapshot) => {
+  s.observations.BV4 = { ...s.observations.BV4, position: 'OPEN', observedAt: '2026-12-18T09:14:30Z' };
+};
 function meter(s: SiteSnapshot, id: string) {
   const m = s.topology.meters.find(m => m.id === id)!;
   const reading = { ...s.meters.MA[0], permitId: 'DC-102', id: 'test-' + id, meterId: id, unit: m.unit, procedureId: m.procedureId };
@@ -21,7 +27,7 @@ function meter(s: SiteSnapshot, id: string) {
 test('15. Upstream isolation cannot clear trapped pressure, nor can an open bleed alone', () => {
   const s = hall();
   assert.deepEqual(residuals(s), ['A4']);
-  s.observations.BV4.position = 'OPEN';
+  openBleed(s);
   assert.deepEqual(residuals(s), ['A4']);
   meter(s, 'MG');
   assert.deepEqual(residuals(s), []);
@@ -54,7 +60,7 @@ test('16. Verification requires exact, fresh, matching evidence with no later li
 
 test('17. Primary recharge invalidates discharge even if the accumulator latch had been cleared', () => {
   const s = hall();
-  s.observations.BV4.position = 'OPEN';
+  openBleed(s);
   meter(s, 'MG');
   s.residuals.A4.energizedLatch = false;
   assert.deepEqual(residuals(s), []);
@@ -73,7 +79,7 @@ test('18. Isolation, zero verification, work, clearance and restoration require 
   meter(s, 'MG');
   meter(s, 'ME');
   assert.equal(evaluate().zeroEnergyVerified, false);
-  s.observations.BV4.position = 'OPEN';
+  openBleed(s);
   assert.equal(evaluate().canTransitionTo.ZERO_ENERGY_VERIFIED.allowed, true);
   assert.equal(evaluate().canTransitionTo.WORK_ACTIVE.allowed, false);
   p.scope.requiredMeterIds = ['MG'];
@@ -81,11 +87,17 @@ test('18. Isolation, zero verification, work, clearance and restoration require 
   p.scope.requiredMeterIds.push('ME');
   p.phase = 'ZERO_ENERGY_VERIFIED';
   assert.equal(evaluate().canTransitionTo.WORK_ACTIVE.allowed, true);
-  assert.deepEqual(buildPermitEntityProperty(s, evaluate(), 'audit', nowIso), {
+  const { gate, ...property } = buildPermitEntityProperty(s, evaluate(), 'audit', nowIso);
+  assert.deepEqual(property, {
     schemaVersion: 1, siteId: 'demo', permitId: p.id, equipmentId: 'P-201', zoneId: 'Z-COOL',
     permitState: p.phase, zeroEnergyVerified: 'true', lockCount: 3, backfeedCount: 0,
     hasActiveHazard: 'false', snapshotRevision: 1, auditHash: 'audit', updatedAt: nowIso,
   });
+  // `com.zeroenergy.permit.gate` read by the native ze-proof-gate workflow validator.
+  assert.equal(gate?.workActiveAllowed, true);
+  assert.equal(gate?.proofDigest, evaluate().certificate?.proofDigest);
+  assert.equal(gate?.validUntilMs, Date.parse(nowIso) + 3600_000);
+  assert.match(gate!.reason, /^ALLOW: DC-102 zero energy verified on P-201 \(3 personal lock\(s\), 0 backfeed path\(s\)/);
   p.phase = 'WORK_ACTIVE';
   p.holds.push('UNKNOWN_UNVERIFIED');
   assert.equal(evaluate().effectiveState, 'UNKNOWN_UNVERIFIED');
@@ -153,28 +165,42 @@ function oracle(s: SiteSnapshot, target: string) {
     return live;
   }
   const initial = reach([]);
-  const results: Array<{ ids: string[]; loss: number; distance: number }> = [];
+  const results: Array<{ ids: string[]; loss: number; redundancy: number; distance: number }> = [];
   for (let mask = 0; mask < 2 ** candidates.length; mask++) {
     const ids = candidates.filter((_, i) => mask & (1 << i));
     const live = reach(ids);
     if (targets.some(k => live.has(k))) continue;
-    let loss = 0, distance = 0;
+    let loss = 0, redundancy = 0, distance = 0;
     for (const n of nodes) {
       if (ids.includes(n.id)) distance += Math.min(...ports(n).map(k => dist.get(k) ?? Infinity));
       if (n.id !== target && ports(n).some(k => initial.has(k)) && !ports(n).some(k => live.has(k))) loss += n.criticality;
+      // Lost 2N redundancy: a fed load keeps some, but not all, of its baseline feeds.
+      const fed = ports(n).filter(k => initial.has(k));
+      const kept = fed.filter(k => live.has(k)).length;
+      if (n.id !== target && (n.criticality > 0 || n.kind === 'RACK_LOAD') && kept > 0 && kept < fed.length) redundancy++;
     }
-    results.push({ ids, loss, distance });
+    results.push({ ids, loss, redundancy, distance });
   }
-  return results.sort((a, b) => a.ids.length - b.ids.length || a.loss - b.loss || a.distance - b.distance ||
-    (a.ids.join(',') < b.ids.join(',') ? -1 : 1))[0]?.ids;
+  // Lexicographic objective: (|cut|, blackout loss, lost 2N redundancy, proximity, device IDs).
+  return results.sort((a, b) => a.ids.length - b.ids.length || a.loss - b.loss || a.redundancy - b.redundancy ||
+    a.distance - b.distance || (a.ids.join(',') < b.ids.join(',') ? -1 : 1))[0]?.ids;
 }
 
 function compare(s: SiteSnapshot, target: string) {
+  s.topologyHash = computeTopologyHash(s.topology);
   const expected = oracle(s, target);
   const plan = computeMinimumIsolation(s, target);
   assert.equal(plan.status, expected ? 'OPTIMAL' : 'CANNOT_ISOLATE');
   assert.ok(plan.optimalityProven);
   assert.deepEqual(plan.isolators.map(r => r.deviceId), expected ?? []);
+  if (expected) {
+    // Menger: the exhaustive optimum size equals the max number of eligible-device-disjoint paths, and the
+    // proof-carrying certificate re-verifies independently from the topology alone.
+    const verdict = verifyIsolationCertificate(s.topology, plan.certificate!);
+    assert.equal(verdict.valid, true, verdict.reasons.join('; '));
+    assert.equal(verdict.optimalityCertified, true);
+    assert.equal(plan.certificate!.k, expected.length);
+  }
   return plan;
 }
 

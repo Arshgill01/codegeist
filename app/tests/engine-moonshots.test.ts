@@ -35,12 +35,20 @@ import {
 import type { SiteSnapshot } from '../src/domain/zeroenergy/types';
 
 const nowIso = '2026-12-18T09:15:00Z';
+// Physics decay gate: bleeds open 30 s before the "0.0" readings at `nowIso`, exceeding every modeled discharge
+// window (A4 8 s placard, AS/AH 6 s placards, CAP-DC τ = 1.5 s ≈ 14.5 s to < 0.05 V).
+const ventedIso = '2026-12-18T09:14:30Z';
 const opts = {
   siteId: 'moonshot-demo',
   projectKey: 'ZE',
   currentUser: { accountId: 'me', displayName: 'Jordan Lee' },
   nowIso,
 };
+
+function vent(snap: SiteSnapshot, bleedId: string, residualId: string) {
+  snap.observations[bleedId] = { ...snap.observations[bleedId], position: 'OPEN', observedAt: ventedIso };
+  snap.residuals[residualId].lastBledAt = ventedIso;
+}
 
 function recordZero(snap: SiteSnapshot, permitId: string, meterId: string, withLdl = false) {
   const m = snap.topology.meters.find((x) => x.id === meterId)!;
@@ -385,9 +393,8 @@ test('M5. Substation 500 proves 4-hop cross-carrier step-up backfeed, PLC-ESTOP 
   liveCap.observations['DC-PV'].position = 'CLOSED';
   assert.equal(checkBleedUnderPressure(liveCap, 'GND-DC', nowIso).blocked, true);
 
-  // Open GND-DC + record 0.0 V on M-DC & M-480 with Live-Dead-Live
-  snap.observations['GND-DC'].position = 'OPEN';
-  snap.residuals['CAP-DC'].lastBledAt = nowIso;
+  // Open GND-DC + record 0.0 V on M-DC & M-480 with Live-Dead-Live (after the ~14.5 s CAP-DC RC decay)
+  vent(snap, 'GND-DC', 'CAP-DC');
   recordZero(snap, 'MG-302', 'M-DC', true);
   recordZero(snap, 'MG-302', 'M-480', true);
   const evalAfter = evaluatePermit(snap, 'MG-302', { nowIso });
@@ -408,7 +415,13 @@ test('M5. Substation 500 proves 4-hop cross-carrier step-up backfeed, PLC-ESTOP 
   const resilience = analyzeN1Resilience(freshMg, { nowIso });
   assert.equal(resilience.status, 'COMPLETE');
   assert.deepEqual(resilience.criticalSpofDeviceIds, ['CB-13K', 'CB-BESS', 'CB-PV', 'DC-PV']);
-  assert.deepEqual(resilience.spofBlackoutDeviceIds, ['CB-LOAD']);
+  // Extended N-1: the BESS-DC single-source outage and INV-1 conversion outage also black out CRIT-LOAD
+  // (its only live feed while CB-AUX is open), alongside the CB-LOAD STUCK_OPEN breaker fault.
+  assert.deepEqual(resilience.spofBlackoutDeviceIds, ['BESS-DC', 'CB-LOAD', 'INV-1']);
+  assert.deepEqual(
+    ['BESS-DC', 'INV-1'].map((id) => resilience.deviceImpacts.find((d) => d.deviceId === id)!.faultMode),
+    ['SOURCE_OUTAGE', 'CONVERSION_OUTAGE'],
+  );
   assert.equal(resilience.worstWitnessPath, 'BESS-DC → INV-1 → CB-BESS → XFMR-1 → MV-LINE');
   assert.match(
     resilience.deviceImpacts.find((d) => d.deviceId === 'CB-13K')!.mitigationRecommendation,
@@ -690,8 +703,7 @@ test('M8. OSHA 1910.147(e)(3) Absent-Worker Emergency Lock Removal enforces all 
 
 test('M9. permit.ts respects optional NFPA 70E Live-Dead-Live metadata and rejects dead-meter attestations', () => {
   const snap = buildHall4Fixture(opts);
-  snap.observations.BV4.position = 'OPEN';
-  snap.residuals.A4.lastBledAt = nowIso;
+  vent(snap, 'BV4', 'A4');
 
   // Valid Live-Dead-Live check on ME + normal 0.0 PSI on MG -> ZERO_ENERGY_VERIFIED allowed!
   recordZero(snap, 'DC-102', 'ME', true);
@@ -700,8 +712,7 @@ test('M9. permit.ts respects optional NFPA 70E Live-Dead-Live metadata and rejec
 
   // Corrupted post-test live reading ("0.0" = dead voltmeter battery!) -> fails closed!
   const badSnap = buildHall4Fixture(opts);
-  badSnap.observations.BV4.position = 'OPEN';
-  badSnap.residuals.A4.lastBledAt = nowIso;
+  vent(badSnap, 'BV4', 'A4');
   recordZero(badSnap, 'DC-102', 'ME', true);
   recordZero(badSnap, 'DC-102', 'MG', false);
   badSnap.meters.ME[0].liveDeadLiveCheck!.postTestLiveReading = '0.0';
@@ -757,8 +768,7 @@ test('M9. permit.ts respects optional NFPA 70E Live-Dead-Live metadata and rejec
 
 test('M10. Active bleed valve loss (BV4 STUCK_CLOSED) on verified WORK_ACTIVE permit classifies as SINGLE_POINT_SAFETY_BREACH', () => {
   const snap = buildHall4Fixture(opts);
-  snap.observations.BV4.position = 'OPEN';
-  snap.residuals.A4.lastBledAt = nowIso;
+  vent(snap, 'BV4', 'A4');
   snap.residuals.A4.energizedLatch = false;
   recordZero(snap, 'DC-102', 'ME', true);
   recordZero(snap, 'DC-102', 'MG', false);
