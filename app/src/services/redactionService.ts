@@ -1,10 +1,13 @@
 import type {
   AuditEventRecord,
   BlockingPermit,
-  SimopsPlan,
-  SiteSnapshot,
   DeviceLockSummary,
+  ResilienceReport,
+  RunbookStep,
+  SimopsPlan,
   SimulationResult,
+  SiteSnapshot,
+  SwitchingRunbook,
 } from '../domain/zeroenergy/types';
 import type { JiraIssueLiveStatus, SiteViewPayload } from '../handlers/resolverContract';
 
@@ -203,18 +206,56 @@ export function redactSiteViewForUser(view: SiteViewPayload): SiteViewPayload {
   const result = structuredClone(view);
   result.liveJiraIssues = Object.fromEntries(Object.entries(live).filter(([id]) => isLiveIssueAccessible(live, id)));
   result.simopsPlan = redactSimopsPlan(view.simopsPlan, snapshot, live);
+  const restrictedNames: string[] = [];
   for (const p of restricted) {
     const permit = result.snapshot.permits[p.id];
     permit.issueKey = permit.summary = REDACTED_ISSUE_LABEL;
     permit.authorizedWorkerIds = [];
     permit.coordinatorId = 'restricted';
-    result.permitEvaluations[p.id].issueKey = REDACTED_ISSUE_LABEL;
+    if (Array.isArray(permit.handoverHistory)) {
+      permit.handoverHistory = permit.handoverHistory.map((h) => {
+        if (h.outgoingDisplayName) restrictedNames.push(h.outgoingDisplayName);
+        if (h.incomingDisplayName) restrictedNames.push(h.incomingDisplayName);
+        return {
+          ...h,
+          issueKey: REDACTED_ISSUE_LABEL,
+          outgoingAccountId: 'restricted',
+          outgoingDisplayName: REDACTED_WORKER_LABEL,
+          incomingAccountId: 'restricted',
+          incomingDisplayName: REDACTED_WORKER_LABEL,
+          handoverNotes: REDACTED_ISSUE_LABEL,
+        };
+      });
+    }
+    if (Array.isArray(permit.emergencyRemovals)) {
+      permit.emergencyRemovals = permit.emergencyRemovals.map((r) => {
+        if (r.absentHolderDisplayName) restrictedNames.push(r.absentHolderDisplayName);
+        if (r.supervisorDisplayName) restrictedNames.push(r.supervisorDisplayName);
+        if (r.witnessName) restrictedNames.push(r.witnessName);
+        return {
+          ...r,
+          issueKey: REDACTED_ISSUE_LABEL,
+          absentHolderAccountId: 'restricted',
+          absentHolderDisplayName: REDACTED_WORKER_LABEL,
+          supervisorAccountId: 'restricted',
+          supervisorDisplayName: REDACTED_WORKER_LABEL,
+          witnessName: REDACTED_WORKER_LABEL,
+          contactAttemptLog: REDACTED_ISSUE_LABEL,
+        };
+      });
+    }
+    if (result.permitEvaluations[p.id]) {
+      result.permitEvaluations[p.id].issueKey = REDACTED_ISSUE_LABEL;
+    }
   }
   for (const claim of Object.values(result.snapshot.claims)) {
     if (!ids.has(claim.permitId)) continue;
     claim.workerAccountId = 'restricted';
     const lock = result.snapshot.personalLocks[claim.personalLockId];
     if (lock) {
+      if (lock.holderDisplayName && lock.holderDisplayName !== REDACTED_WORKER_LABEL) {
+        restrictedNames.push(lock.holderDisplayName);
+      }
       lock.holderAccountId = 'restricted';
       lock.holderDisplayName = REDACTED_WORKER_LABEL;
     }
@@ -222,6 +263,9 @@ export function redactSiteViewForUser(view: SiteViewPayload): SiteViewPayload {
   for (const [id, entries] of Object.entries(result.snapshot.meters)) {
     for (const e of entries) {
       if ('permitId' in e ? ids.has(String(e.permitId)) : meters.has(id)) {
+        if (e.verifiedByName && e.verifiedByName !== REDACTED_WORKER_LABEL) {
+          restrictedNames.push(e.verifiedByName);
+        }
         e.verifiedBy = 'restricted';
         e.verifiedByName = REDACTED_WORKER_LABEL;
       }
@@ -237,22 +281,197 @@ export function redactSiteViewForUser(view: SiteViewPayload): SiteViewPayload {
       draft.payload = {};
     }
   }
+  if (Array.isArray(result.activeDriftAlerts)) {
+    result.activeDriftAlerts = result.activeDriftAlerts.map((alert) => {
+      const permit = alert.permitId ? snapshot.permits[alert.permitId] : undefined;
+      const accessible = isLiveIssueAccessible(live, permit?.jiraIssueId, alert.issueKey);
+      if (accessible) {
+        return {
+          ...alert,
+          summary: sanitizeText(alert.summary, keys, restrictedNames),
+        };
+      }
+      return {
+        ...alert,
+        issueKey: REDACTED_ISSUE_LABEL,
+        summary: sanitizeText(alert.summary, [...keys, alert.issueKey], restrictedNames),
+      };
+    });
+  }
   return maskReferences(result, keys);
 }
 
 export function redactAuditEvents(events: AuditEventRecord[], restrictedKeys: string[]): AuditEventRecord[] {
-  const result = structuredClone(events);
-  for (const { body } of result) {
-    if (body.issueKey && restrictedKeys.includes(body.issueKey)) {
+  const uniqueRestricted = [...new Set(restrictedKeys.filter(Boolean))];
+  return events.map((event) => {
+    const rec = structuredClone(event);
+    const beforeBodyJson = JSON.stringify(rec.body);
+    const { body } = rec;
+    if (body.issueKey && uniqueRestricted.includes(body.issueKey)) {
       body.issueKey = body.summary = REDACTED_ISSUE_LABEL;
       body.actor = 'restricted';
       body.actorDisplayName = REDACTED_WORKER_LABEL;
       body.commandId = 'restricted-' + body.sequence;
       delete body.details;
     } else if (Array.isArray(body.details?.createdIssueKeys)) {
-      body.details.createdIssueKeys = body.details.createdIssueKeys.map(key =>
-        restrictedKeys.includes(key) ? REDACTED_ISSUE_LABEL : key);
+      body.details.createdIssueKeys = body.details.createdIssueKeys.map((key) =>
+        uniqueRestricted.includes(key) ? REDACTED_ISSUE_LABEL : key,
+      );
+    }
+    const masked = maskReferences(rec, uniqueRestricted);
+    if (JSON.stringify(masked.body) !== beforeBodyJson) {
+      masked.redacted = true;
+    }
+    return masked;
+  });
+}
+
+function collectRestrictedIdentities(
+  liveIssues: Record<string, JiraIssueLiveStatus>,
+  snapshot?: SiteSnapshot,
+): { restrictedKeys: string[]; restrictedNames: string[] } {
+  const restrictedKeys = new Set<string>();
+  const restrictedNames = new Set<string>();
+
+  for (const status of Object.values(liveIssues)) {
+    if (!status.accessible && status.issueKey) {
+      restrictedKeys.add(status.issueKey);
     }
   }
-  return maskReferences(result, restrictedKeys);
+
+  if (snapshot) {
+    const restrictedPermitIds = new Set<string>();
+    for (const permit of Object.values(snapshot.permits)) {
+      if (!isLiveIssueAccessible(liveIssues, permit.jiraIssueId, permit.issueKey)) {
+        restrictedPermitIds.add(permit.id);
+        if (permit.issueKey) restrictedKeys.add(permit.issueKey);
+        for (const h of permit.handoverHistory ?? []) {
+          if (h.outgoingDisplayName) restrictedNames.add(h.outgoingDisplayName);
+          if (h.incomingDisplayName) restrictedNames.add(h.incomingDisplayName);
+        }
+        for (const r of permit.emergencyRemovals ?? []) {
+          if (r.absentHolderDisplayName) restrictedNames.add(r.absentHolderDisplayName);
+          if (r.supervisorDisplayName) restrictedNames.add(r.supervisorDisplayName);
+          if (r.witnessName) restrictedNames.add(r.witnessName);
+        }
+      }
+    }
+    for (const claim of Object.values(snapshot.claims)) {
+      if (!restrictedPermitIds.has(claim.permitId)) continue;
+      const lock = snapshot.personalLocks[claim.personalLockId];
+      if (lock?.holderDisplayName) {
+        restrictedNames.add(lock.holderDisplayName);
+      }
+    }
+  }
+
+  return {
+    restrictedKeys: [...restrictedKeys],
+    restrictedNames: [...restrictedNames],
+  };
+}
+
+/**
+ * Fail-closed 403/404 redaction for N-1 Resilience Reports.
+ * Preserves all exact fault counts, breach counts, SPOF device IDs, load SLA tiers,
+ * and physical witness paths while masking inaccessible Jira issue keys & worker names.
+ */
+export function redactResilienceReportForUser(
+  report: ResilienceReport,
+  liveIssues: Record<string, JiraIssueLiveStatus>,
+  snapshot?: SiteSnapshot,
+): ResilienceReport {
+  const { restrictedKeys, restrictedNames } = collectRestrictedIdentities(liveIssues, snapshot);
+  const restrictedKeySet = new Set(restrictedKeys);
+  const permitByKey = new Map(
+    Object.values(snapshot?.permits ?? {}).map((p) => [p.issueKey, p]),
+  );
+
+  const deviceImpacts = report.deviceImpacts.map((impact) => {
+    let redactedCount = 0;
+    const breachedIssueKeys = impact.breachedIssueKeys.map((key) => {
+      const permit = permitByKey.get(key);
+      if (isLiveIssueAccessible(liveIssues, permit?.jiraIssueId, key)) {
+        return key;
+      }
+      restrictedKeySet.add(key);
+      redactedCount += 1;
+      return REDACTED_ISSUE_LABEL;
+    });
+
+    const allRestrictedKeys = [...restrictedKeySet];
+    return {
+      ...impact,
+      breachedPermitIds: [...impact.breachedPermitIds],
+      breachedIssueKeys,
+      ...(redactedCount > 0 ? { breachedRedactedCount: redactedCount } : {}),
+      blackoutLoadIds: [...impact.blackoutLoadIds],
+      degradedLoadIds: [...impact.degradedLoadIds],
+      rechargedResidualIds: [...impact.rechargedResidualIds],
+      witnesses: [...impact.witnesses],
+      mitigationRecommendation: sanitizeText(
+        impact.mitigationRecommendation,
+        allRestrictedKeys,
+        restrictedNames,
+      ),
+    };
+  });
+
+  const allRestrictedKeys = [...restrictedKeySet];
+  const sanitized: ResilienceReport = {
+    ...report,
+    criticalSpofDeviceIds: [...report.criticalSpofDeviceIds],
+    spofBlackoutDeviceIds: [...report.spofBlackoutDeviceIds],
+    defenseInDepthDeviceIds: [...report.defenseInDepthDeviceIds],
+    blackoutLoadIds: [...report.blackoutLoadIds],
+    loadSlaStatuses: report.loadSlaStatuses.map((s) => ({
+      ...s,
+      energizedPortIds: [...s.energizedPortIds],
+      singlePointOfFailureDeviceIds: [...s.singlePointOfFailureDeviceIds],
+      recommendedRestorationDeviceIds: [...s.recommendedRestorationDeviceIds],
+      summary: sanitizeText(s.summary, allRestrictedKeys, restrictedNames),
+    })),
+    deviceImpacts,
+    tier2nSummary: sanitizeText(report.tier2nSummary, allRestrictedKeys, restrictedNames),
+    summary: sanitizeText(report.summary, allRestrictedKeys, restrictedNames),
+  };
+
+  return maskReferences(sanitized, allRestrictedKeys);
+}
+
+/**
+ * Fail-closed 403/404 redaction for Ordered Switching Runbooks.
+ * Preserves every physical switching step, OSHA reference, intermediate proof status,
+ * and witness path while masking restricted Jira issue keys & worker names.
+ */
+export function redactSwitchingRunbookForUser(
+  runbook: SwitchingRunbook,
+  liveIssues: Record<string, JiraIssueLiveStatus>,
+  snapshot?: SiteSnapshot,
+): SwitchingRunbook {
+  const { restrictedKeys, restrictedNames } = collectRestrictedIdentities(liveIssues, snapshot);
+
+  const redactStep = (step: RunbookStep): RunbookStep => ({
+    ...step,
+    actionTitle: sanitizeText(step.actionTitle, restrictedKeys, restrictedNames),
+    instruction: sanitizeText(step.instruction, restrictedKeys, restrictedNames),
+    proofNote: sanitizeText(step.proofNote, restrictedKeys, restrictedNames),
+    witnessPaths: step.witnessPaths.map((wp) => sanitizeText(wp, restrictedKeys, restrictedNames)),
+  });
+
+  const sanitized: SwitchingRunbook = {
+    ...runbook,
+    steps: runbook.steps.map(redactStep),
+    isolationSteps: runbook.isolationSteps.map(redactStep),
+    restorationSteps: runbook.restorationSteps.map(redactStep),
+    blockingReasons: runbook.blockingReasons.map((r) =>
+      sanitizeText(r, restrictedKeys, restrictedNames),
+    ),
+    requiredIsolatorIds: [...runbook.requiredIsolatorIds],
+    requiredBleedIds: [...runbook.requiredBleedIds],
+    requiredMeterIds: [...runbook.requiredMeterIds],
+    summary: sanitizeText(runbook.summary, restrictedKeys, restrictedNames),
+  };
+
+  return maskReferences(sanitized, restrictedKeys);
 }

@@ -28,6 +28,15 @@ ZeroEnergy evaluates typed **port-level** graphs (`nodeId:portId`) so electrical
 - **Bypass Defeat:** Because `BY` is `FAILED_OPEN`, closing `VI` cannot isolate `P1`; the exact distance-optimal 5-device Min-Cut selects **`D1, VS, VSR, V0, VO`** (choosing closer `D1` over `Q1` on proximity tie-break).
 - **Check-Valve Conservatism:** Omitting `VO` triggers a credible reverse-flow proof witness **`H.r -> VO -> CV -> P1.ho`** in `Gproof` even though `CV` appears forward-only in `Gobs`.
 
+### Pattern C: Substation 500 (`microgrid-500` — BESS + Solar PV `480V → 13.8kV` Step-Up Backfeed)
+- **Topology:** 3-zone utility substation (`Z-GRID` 13.8kV bus, `Z-XFMR` step-up transformer `XFMR-1` & 480V AC switchyard, `Z-BESS` 800V DC BESS + Solar PV yard) exercising `TRANSFORMER`, `GENERATOR`, `ELECTRICAL_DC`, explicit `Transfer.kind: 'CONVERT'` on inverter `INV-1`, DC-link capacitor bank residual `CAP-DC` (`800.0 V`, `unit: 'V'`) discharged via `GND-DC` (`BLEED_VALVE` on `ELECTRICAL_DC`), and non-isolating control-circuit trap **`PLC-ESTOP`** (`approvedIsolationDevice: false`, `lockable: false`).
+- **Cross-Carrier Step-Up Backfeed:** Opening the utility `13.8kV` breaker alone does NOT make `MV-LINE` safe — closing `CB-BESS` backfeeds **`BESS-DC -> INV-1 -> CB-BESS -> XFMR-1 -> MV-LINE`** across `ELECTRICAL_DC → CONVERT → ELECTRICAL_480V` through bidirectional step-up `XFMR-1`.
+- **Control-Circuit Trap (`1910.147(b)`):** `compute-safe-isolation` and `generate-switching-runbook` deterministically reject `PLC-ESTOP` and require lockable physical disconnects/breakers instead.
+
+### N-1 Fault Resilience (`analyze-n1-resilience`) & Ordered Switching Runbooks (`generate-switching-runbook`)
+- **`analyze-n1-resilience`:** Sweeps single-device faults (`STUCK_CLOSED`, `FAILED_OPEN`, `REVERSE_LEAK`) across every device to classify single-point safety breaches (`SINGLE_POINT_SAFETY_BREACH`), single-point load blackouts (`SPOF_LOAD_BLACKOUT`), redundancy drops (`DEGRADED_REDUNDANCY`), and Double-Block-and-Bleed resilience (`DEFENSE_IN_DEPTH_OK`), reporting Tier III/IV **`2N_FULL` / `N_DEGRADED` / `0N_BLACKOUT`** load SLAs and exact worst witness paths.
+- **`generate-switching-runbook`:** Compiles ordered `ISOLATE` / `RESTORE` / `BOTH` steps proving intermediate safety at every step (isolators locked before bleed opens; zero active locks verified and bleeds closed before re-energization/re-pressurization; NFPA 70E Live-Dead-Live checks on electrical meters).
+
 ## 3. SIMOPS Spatial-Temporal Hazard Compatibility Matrix
 
 Intervals are half-open `[startMinute, startMinute + durationMinutes)` in safe integer UTC minutes relative to the facility turnaround anchor. Touching endpoints (`end_A === start_B`, e.g., `10:00–11:00` followed by `11:00–12:00`) do **not** overlap.

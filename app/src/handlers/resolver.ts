@@ -1,20 +1,30 @@
 import Resolver from '@forge/resolver';
-import type { NormalPhase } from '../domain/zeroenergy/types';
+import type { LiveDeadLiveCheck, NormalPhase, RunbookMode } from '../domain/zeroenergy/types';
 import { isForgeAuthChallenge, JiraRateLimitError } from '../jira/jiraAdapter';
 import { defaultSafetyCommandService, SafetyCommandService } from '../services/safetyCommandService';
 import { SafetyStoreError } from '../storage/safetyStore';
 import {
+  MOONSHOT_RESOLVER_METHODS,
   RESOLVER_METHODS,
+  type AnalyzeN1ResilienceRequest,
   type BindJiraIssueRequest,
   type CleanupSiteRequest,
   type ComputeMinCutRequest,
+  type EmergencyRemoveLockRequest,
   type ExportTopologyRequest,
+  type GenerateSwitchingRunbookRequest,
+  type GetReplayFrameRequest,
+  type GetSiteHeadStatusRequest,
+  type OperateUnlockedDeviceRequest,
   type OptimizeSimopsRequest,
+  type PerformShiftHandoverRequest,
   type PersonalLockMutationRequest,
   type RecordMeterEvidenceRequest,
   type ResolveDraftRequest,
   type ResolverErrorPayload,
   type ResolverResponse,
+  type ReverifyPermitsForTopologyRequest,
+  type SaveNodeLayoutRequest,
   type SeedPresetRequest,
   type SimulateSwitchRequest,
   type ToggleBleedValveRequest,
@@ -24,6 +34,8 @@ import {
 } from './resolverContract';
 
 export const NEEDS_AUTHENTICATION_ERR = 'NEEDS_AUTHENTICATION_ERR';
+
+const VALID_RUNBOOK_MODES = new Set<RunbookMode>(['ISOLATE', 'RESTORE', 'BOTH']);
 
 const VALID_NORMAL_PHASES = new Set<NormalPhase>([
   'DRAFT',
@@ -261,8 +273,10 @@ export function createResolverDefinitions(service: SafetyCommandService = defaul
     executeResolver(async () => {
       const obj = requirePayloadObject(payload);
       const presetId = obj.presetId;
-      if (presetId !== 'hall-4' && presetId !== 'process-200') {
-        throw new ResolverValidationError('presetId must be "hall-4" or "process-200".');
+      if (presetId !== 'hall-4' && presetId !== 'process-200' && presetId !== 'microgrid-500') {
+        throw new ResolverValidationError(
+          'presetId must be "hall-4", "process-200", or "microgrid-500".',
+        );
       }
       const req: SeedPresetRequest = {
         presetId,
@@ -419,6 +433,9 @@ export function createResolverDefinitions(service: SafetyCommandService = defaul
         meterId: requireNonEmptyString(obj, 'meterId'),
         reading: obj.reading,
         instrumentId: requireNonEmptyString(obj, 'instrumentId'),
+        ...(isPlainRecord(obj.liveDeadLiveCheck)
+          ? { liveDeadLiveCheck: obj.liveDeadLiveCheck as unknown as LiveDeadLiveCheck }
+          : {}),
         expectedStamp: requireNonEmptyString(obj, 'expectedStamp'),
         commandId: requireNonEmptyString(obj, 'commandId'),
       };
@@ -515,6 +532,173 @@ export function createResolverDefinitions(service: SafetyCommandService = defaul
         commandId: requireNonEmptyString(obj, 'commandId'),
       };
       return service.dismissOrApplyDraft(req);
+    }),
+  );
+
+  // --- Wave 1B Moonshot Resolver Methods ---
+
+  resolver.define(MOONSHOT_RESOLVER_METHODS.getSiteHeadStatus, async ({ payload }) =>
+    executeResolver(async () => {
+      const obj = requirePayloadObject(payload);
+      const req: GetSiteHeadStatusRequest = {
+        siteId: requireNonEmptyString(obj, 'siteId'),
+      };
+      return service.getSiteHeadStatus(req);
+    }),
+  );
+
+  resolver.define(MOONSHOT_RESOLVER_METHODS.getReplayFrame, async ({ payload }) =>
+    executeResolver(async () => {
+      const obj = requirePayloadObject(payload);
+      if (
+        typeof obj.sequence !== 'number' ||
+        !Number.isSafeInteger(obj.sequence) ||
+        obj.sequence < 1
+      ) {
+        throw new ResolverValidationError('sequence must be a positive safe integer.');
+      }
+      const req: GetReplayFrameRequest = {
+        siteId: requireNonEmptyString(obj, 'siteId'),
+        sequence: obj.sequence,
+      };
+      return service.getReplayFrame(req);
+    }),
+  );
+
+  resolver.define(MOONSHOT_RESOLVER_METHODS.analyzeN1Resilience, async ({ payload }) =>
+    executeResolver(async () => {
+      const obj = requirePayloadObject(payload);
+      const req: AnalyzeN1ResilienceRequest = {
+        siteId: requireNonEmptyString(obj, 'siteId'),
+        includeDeviceIds: Array.isArray(obj.includeDeviceIds)
+          ? (obj.includeDeviceIds.filter((v): v is string => typeof v === 'string'))
+          : undefined,
+      };
+      return service.analyzeN1Resilience(req);
+    }),
+  );
+
+  resolver.define(MOONSHOT_RESOLVER_METHODS.generateSwitchingRunbook, async ({ payload }) =>
+    executeResolver(async () => {
+      const obj = requirePayloadObject(payload);
+      let mode: RunbookMode | undefined;
+      if (obj.mode !== undefined) {
+        if (typeof obj.mode !== 'string' || !VALID_RUNBOOK_MODES.has(obj.mode as RunbookMode)) {
+          throw new ResolverValidationError('mode must be "ISOLATE", "RESTORE", or "BOTH".');
+        }
+        mode = obj.mode as RunbookMode;
+      }
+      const req: GenerateSwitchingRunbookRequest = {
+        siteId: requireNonEmptyString(obj, 'siteId'),
+        targetNodeId: requireNonEmptyString(obj, 'targetNodeId'),
+        mode,
+        permitId: optionalNonEmptyString(obj.permitId),
+      };
+      return service.generateSwitchingRunbook(req);
+    }),
+  );
+
+  resolver.define(MOONSHOT_RESOLVER_METHODS.operateUnlockedDevice, async ({ payload }) =>
+    executeResolver(async () => {
+      const obj = requirePayloadObject(payload);
+      const desiredPosition = obj.desiredPosition;
+      if (desiredPosition !== 'OPEN' && desiredPosition !== 'CLOSED') {
+        throw new ResolverValidationError('desiredPosition must be "OPEN" or "CLOSED".');
+      }
+      const req: OperateUnlockedDeviceRequest = {
+        siteId: requireNonEmptyString(obj, 'siteId'),
+        deviceId: requireNonEmptyString(obj, 'deviceId'),
+        desiredPosition,
+        expectedStamp: requireNonEmptyString(obj, 'expectedStamp'),
+        commandId: requireNonEmptyString(obj, 'commandId'),
+      };
+      return service.operateUnlockedDevice(req);
+    }),
+  );
+
+  resolver.define(MOONSHOT_RESOLVER_METHODS.saveNodeLayout, async ({ payload }) =>
+    executeResolver(async () => {
+      const obj = requirePayloadObject(payload);
+      if (!isPlainRecord(obj.nodeLayouts)) {
+        throw new ResolverValidationError('nodeLayouts must be an object map of nodeId -> { x, y }.');
+      }
+      if (obj.zoneBounds !== undefined && !isPlainRecord(obj.zoneBounds)) {
+        throw new ResolverValidationError('zoneBounds must be an object map when provided.');
+      }
+      const req: SaveNodeLayoutRequest = {
+        siteId: requireNonEmptyString(obj, 'siteId'),
+        nodeLayouts: obj.nodeLayouts as SaveNodeLayoutRequest['nodeLayouts'],
+        zoneBounds: obj.zoneBounds as SaveNodeLayoutRequest['zoneBounds'],
+        expectedStamp: requireNonEmptyString(obj, 'expectedStamp'),
+        commandId: requireNonEmptyString(obj, 'commandId'),
+      };
+      return service.saveNodeLayout(req);
+    }),
+  );
+
+  resolver.define(MOONSHOT_RESOLVER_METHODS.reverifyPermitsForTopology, async ({ payload }) =>
+    executeResolver(async () => {
+      const obj = requirePayloadObject(payload);
+      const req: ReverifyPermitsForTopologyRequest = {
+        siteId: requireNonEmptyString(obj, 'siteId'),
+        permitIds: Array.isArray(obj.permitIds)
+          ? obj.permitIds.filter((v): v is string => typeof v === 'string')
+          : undefined,
+        rationale: optionalNonEmptyString(obj.rationale),
+        expectedStamp: requireNonEmptyString(obj, 'expectedStamp'),
+        commandId: requireNonEmptyString(obj, 'commandId'),
+      };
+      return service.reverifyPermitsForTopology(req);
+    }),
+  );
+
+  resolver.define(MOONSHOT_RESOLVER_METHODS.performShiftHandover, async ({ payload }) =>
+    executeResolver(async () => {
+      const obj = requirePayloadObject(payload);
+      const req: PerformShiftHandoverRequest = {
+        siteId: requireNonEmptyString(obj, 'siteId'),
+        permitId: requireNonEmptyString(obj, 'permitId'),
+        incomingAccountId: requireNonEmptyString(obj, 'incomingAccountId'),
+        incomingDisplayName: requireNonEmptyString(obj, 'incomingDisplayName'),
+        incomingLockSerial: optionalNonEmptyString(obj.incomingLockSerial),
+        handoverNotes: typeof obj.handoverNotes === 'string' ? obj.handoverNotes.trim() : '',
+        deviceIds: Array.isArray(obj.deviceIds)
+          ? obj.deviceIds.filter((v): v is string => typeof v === 'string')
+          : undefined,
+        expectedStamp: requireNonEmptyString(obj, 'expectedStamp'),
+        commandId: requireNonEmptyString(obj, 'commandId'),
+      };
+      return service.performShiftHandover(req);
+    }),
+  );
+
+  resolver.define(MOONSHOT_RESOLVER_METHODS.emergencyRemoveLock, async ({ payload }) =>
+    executeResolver(async () => {
+      const obj = requirePayloadObject(payload);
+      if (typeof obj.verifiedOffSite !== 'boolean') {
+        throw new ResolverValidationError('verifiedOffSite must be a boolean.');
+      }
+      if (typeof obj.returnToWorkNotificationHold !== 'boolean') {
+        throw new ResolverValidationError('returnToWorkNotificationHold must be a boolean.');
+      }
+      if (typeof obj.contactAttemptLog !== 'string') {
+        throw new ResolverValidationError('contactAttemptLog must be a string.');
+      }
+      if (typeof obj.witnessName !== 'string') {
+        throw new ResolverValidationError('witnessName must be a string.');
+      }
+      const req: EmergencyRemoveLockRequest = {
+        siteId: requireNonEmptyString(obj, 'siteId'),
+        permitId: requireNonEmptyString(obj, 'permitId'),
+        personalLockId: requireNonEmptyString(obj, 'personalLockId'),
+        verifiedOffSite: obj.verifiedOffSite,
+        contactAttemptLog: obj.contactAttemptLog,
+        returnToWorkNotificationHold: obj.returnToWorkNotificationHold,
+        witnessName: obj.witnessName,
+        expectedStamp: requireNonEmptyString(obj, 'expectedStamp'),
+        commandId: requireNonEmptyString(obj, 'commandId'),
+      };
+      return service.emergencyRemoveLock(req);
     }),
   );
 

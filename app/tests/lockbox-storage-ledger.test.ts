@@ -2048,10 +2048,10 @@ test('SafetyCommandService: <10ms fast-exit unbound issue trigger, bound drift d
   const restrictedGate = await service.evaluatePermitGateByIssueKey('DC-101');
   assert.equal(restrictedGate.gateDecision, 'BLOCK');
 
-  // 4. All 5 issueContext lozenge states:
-  // (a) SHARED LOCK (3) — DC-102 shares TB-1 across 3 permits
-  const sharedLozenge = await service.resolveIssueContextStatus('10002');
-  assert.deepEqual(sharedLozenge.status.value, { label: 'SHARED LOCK (3)', type: 'new' });
+  // 4. All 5 canonical issueContext lozenge states (aligned 1:1 with IssueContextView.tsx):
+  // (a) UNVERIFIED — DC-102 is ISOLATION_LOCKED with trapped residual / unverified meters (never masked by SHARED LOCK!)
+  const unverifiedIsoLozenge = await service.resolveIssueContextStatus('10002');
+  assert.deepEqual(unverifiedIsoLozenge.status.value, { label: 'UNVERIFIED', type: 'moved' });
 
   // (b) BACKFEED HAZARD — add BACKFEED_BLOCKED hold to PRM-102
   const loaded1 = (await store.loadSiteSnapshot('site-ctx'))!;
@@ -2100,11 +2100,10 @@ test('SafetyCommandService: <10ms fast-exit unbound issue trigger, bound drift d
   const unknownLozenge = await service.resolveIssueContextStatus('10002');
   assert.deepEqual(unknownLozenge.status.value, { label: 'UNVERIFIED', type: 'moved' });
 
-  // (d) ISOLATING — clear shared claims so PRM-102 is sole ISOLATION_LOCKED permit
+  // (d) ISOLATING — DRAFT permit awaiting isolation locks
   const isoSnap = structuredClone(unknownSnap);
   isoSnap.permits['PRM-102'].holds = [];
-  isoSnap.claims['CLM-101-TB1'].releasedAt = FIXED_NOW.toISOString();
-  isoSnap.claims['CLM-103-TB1'].releasedAt = FIXED_NOW.toISOString();
+  isoSnap.permits['PRM-102'].phase = 'DRAFT';
   const c4 = await store.commitSiteCommand({
     siteId: 'site-ctx',
     commandId: 'cmd-iso',
@@ -2115,7 +2114,7 @@ test('SafetyCommandService: <10ms fast-exit unbound issue trigger, bound drift d
       siteId: 'site-ctx',
       actor: 'sys',
       commandId: 'cmd-iso',
-      eventType: 'PADLOCK_RELEASED',
+      eventType: 'PERMIT_PHASE_TRANSITIONED',
       topologyHash: isoSnap.topologyHash,
       evidenceHashes: [],
       summary: 'Isolating test',
@@ -2125,10 +2124,10 @@ test('SafetyCommandService: <10ms fast-exit unbound issue trigger, bound drift d
   const isoLozenge = await service.resolveIssueContextStatus('10002');
   assert.deepEqual(isoLozenge.status.value, { label: 'ISOLATING', type: 'inprogress' });
 
-  // (e) ZERO ENERGY ✓ — discharge residual + zero meters + ZERO_ENERGY_VERIFIED phase
-  const zeroSnap = structuredClone(isoSnap);
-  zeroSnap.residuals['RES-A4'].energizedLatch = false;
-  zeroSnap.meters['ME'] = [
+  // (e) SHARED LOCK (3) — discharge residual + zero meters + ZERO_ENERGY_VERIFIED while 3 permits share TB-1
+  const verifiedSharedSnap = structuredClone(isoSnap);
+  verifiedSharedSnap.residuals['RES-A4'].energizedLatch = false;
+  verifiedSharedSnap.meters['ME'] = [
     {
       id: 'm1',
       meterId: 'ME',
@@ -2139,11 +2138,11 @@ test('SafetyCommandService: <10ms fast-exit unbound issue trigger, bound drift d
       instrumentId: 'FLUKE',
       procedureId: 'PROC-MTR-E',
       isolationEpoch: 1,
-      topologyHash: zeroSnap.topologyHash,
+      topologyHash: verifiedSharedSnap.topologyHash,
       validUntil: '2026-12-18T12:00:00.000Z',
     },
   ];
-  zeroSnap.meters['MG'] = [
+  verifiedSharedSnap.meters['MG'] = [
     {
       id: 'm2',
       meterId: 'MG',
@@ -2154,25 +2153,49 @@ test('SafetyCommandService: <10ms fast-exit unbound issue trigger, bound drift d
       instrumentId: 'GAUGE',
       procedureId: 'PROC-MTR-G',
       isolationEpoch: 1,
-      topologyHash: zeroSnap.topologyHash,
+      topologyHash: verifiedSharedSnap.topologyHash,
       validUntil: '2026-12-18T12:00:00.000Z',
     },
   ];
-  zeroSnap.permits['PRM-102'].phase = 'ZERO_ENERGY_VERIFIED';
+  verifiedSharedSnap.permits['PRM-102'].phase = 'ZERO_ENERGY_VERIFIED';
+  const c5 = await store.commitSiteCommand({
+    siteId: 'site-ctx',
+    commandId: 'cmd-zero-shared',
+    requestHash: hashCanonical({ op: 'zero-shared' }),
+    expectedStamp: c4.head.stamp,
+    nextSnapshot: verifiedSharedSnap,
+    eventDraft: {
+      siteId: 'site-ctx',
+      actor: 'sys',
+      commandId: 'cmd-zero-shared',
+      eventType: 'METER_VERIFIED',
+      topologyHash: verifiedSharedSnap.topologyHash,
+      evidenceHashes: [],
+      summary: 'Zero energy verified with shared locks',
+      timestamp: FIXED_NOW.toISOString(),
+    },
+  });
+  const sharedLozenge = await service.resolveIssueContextStatus('10002');
+  assert.deepEqual(sharedLozenge.status.value, { label: 'SHARED LOCK (3)', type: 'new' });
+
+  // (f) ZERO ENERGY ✓ — release other permits' shared claims so PRM-102 is verified with 1 personal lock
+  const zeroSnap = structuredClone(verifiedSharedSnap);
+  zeroSnap.claims['CLM-101-TB1'].releasedAt = FIXED_NOW.toISOString();
+  zeroSnap.claims['CLM-103-TB1'].releasedAt = FIXED_NOW.toISOString();
   await store.commitSiteCommand({
     siteId: 'site-ctx',
     commandId: 'cmd-zero',
     requestHash: hashCanonical({ op: 'zero' }),
-    expectedStamp: c4.head.stamp,
+    expectedStamp: c5.head.stamp,
     nextSnapshot: zeroSnap,
     eventDraft: {
       siteId: 'site-ctx',
       actor: 'sys',
       commandId: 'cmd-zero',
-      eventType: 'METER_VERIFIED',
+      eventType: 'PADLOCK_RELEASED',
       topologyHash: zeroSnap.topologyHash,
       evidenceHashes: [],
-      summary: 'Zero energy verified',
+      summary: 'Zero energy verified single lock',
       timestamp: FIXED_NOW.toISOString(),
     },
   });
