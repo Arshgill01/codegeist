@@ -3,6 +3,7 @@ import type {
   BlockingPermit,
   DeviceLockSummary,
   NormalPhase,
+  RunbookMode,
   SimopsAllocation,
   StagedRemediationDraft,
   Witness,
@@ -28,6 +29,8 @@ const VALID_REMEDIATION_TYPES = new Set<StagedRemediationDraft['remediationType'
   'SIMOPS_REPAIR',
   'ISOLATION_CHECKLIST',
 ]);
+
+const VALID_RUNBOOK_MODES = new Set<RunbookMode>(['ISOLATE', 'RESTORE', 'BOTH']);
 
 const ISSUE_KEY_REGEX = /^[A-Za-z][A-Za-z0-9_]*-\d+$/;
 const MAX_RATIONALE_LENGTH = 4000;
@@ -98,6 +101,30 @@ export interface StageIsolationRemediationActionOutput {
   status: string;
   reason: string;
   draft?: StagedRemediationDraft;
+}
+
+export interface AnalyzeN1ResilienceActionOutput {
+  status: string;
+  criticalSpofDeviceIds: string;
+  breachedPermitCount: number;
+  blackoutLoadIds: string;
+  worstWitnessPath: string;
+  tier2nStatus: string;
+  evaluatedFaultCount: number;
+  snapshotRevision: number;
+  details: Record<string, unknown>;
+}
+
+export interface GenerateSwitchingRunbookActionOutput {
+  status: string;
+  stepCount: number;
+  orderedSteps: string;
+  isolatorIds: string;
+  bleedDeviceIds: string;
+  requiredMeterIds: string;
+  blockingReason: string;
+  snapshotRevision: number;
+  details: Record<string, unknown>;
 }
 
 function readOptionalString(value: unknown): string | undefined {
@@ -642,6 +669,168 @@ export function createSafetyActionHandlers(
     }
   }
 
+  async function analyzeN1ResilienceAction(
+    payload?: ActionPayloadBase & { siteId?: unknown },
+  ): Promise<AnalyzeN1ResilienceActionOutput> {
+    const requestedSiteId = readOptionalString(payload?.siteId);
+
+    const failClosed = (reason: string): AnalyzeN1ResilienceActionOutput => ({
+      status: 'INCOMPLETE',
+      criticalSpofDeviceIds: '',
+      breachedPermitCount: 0,
+      blackoutLoadIds: '',
+      worstWitnessPath: '',
+      tier2nStatus: reason,
+      evaluatedFaultCount: 0,
+      snapshotRevision: 0,
+      details: {
+        siteId: requestedSiteId ?? '',
+        reason,
+      },
+    });
+
+    if (requestedSiteId && !isValidId(requestedSiteId)) {
+      return failClosed('Invalid siteId.');
+    }
+
+    try {
+      const siteId = await service.resolveDefaultSiteId(requestedSiteId);
+      if (!siteId) {
+        return failClosed(
+          requestedSiteId ? 'Requested site not found.' : 'No active ZeroEnergy facility site found.',
+        );
+      }
+
+      const report = await service.analyzeN1Resilience({ siteId });
+      return {
+        status: ensureString(report.status, 'INCOMPLETE'),
+        criticalSpofDeviceIds: joinUniqueStrings(report.criticalSpofDeviceIds),
+        breachedPermitCount: ensureNumber(report.breachedPermitCount, 0),
+        blackoutLoadIds: joinUniqueStrings(report.blackoutLoadIds),
+        worstWitnessPath: ensureString(report.worstWitnessPath, ''),
+        tier2nStatus: ensureString(report.tier2nSummary, ''),
+        evaluatedFaultCount: ensureNumber(report.evaluatedFaultCount, 0),
+        snapshotRevision: ensureNumber(report.snapshotRevision, 0),
+        details: {
+          siteId,
+          topologyHash: ensureString(report.topologyHash, ''),
+          durationMs: ensureNumber(report.durationMs, 0),
+          spofBlackoutDeviceIds: Array.isArray(report.spofBlackoutDeviceIds)
+            ? report.spofBlackoutDeviceIds
+            : [],
+          defenseInDepthDeviceIds: Array.isArray(report.defenseInDepthDeviceIds)
+            ? report.defenseInDepthDeviceIds
+            : [],
+          loadSlaStatuses: Array.isArray(report.loadSlaStatuses) ? report.loadSlaStatuses : [],
+          deviceImpacts: Array.isArray(report.deviceImpacts) ? report.deviceImpacts : [],
+          summary: ensureString(report.summary, ''),
+        },
+      };
+    } catch (err) {
+      if (isAuthChallengeError(err)) {
+        throw err;
+      }
+      return failClosed('N-1 fault resilience analysis is unavailable.');
+    }
+  }
+
+  async function generateSwitchingRunbookAction(
+    payload?: ActionPayloadBase & {
+      siteId?: unknown;
+      equipmentId?: unknown;
+      mode?: unknown;
+    },
+  ): Promise<GenerateSwitchingRunbookActionOutput> {
+    const requestedSiteId = readOptionalString(payload?.siteId);
+    const equipmentId = readOptionalString(payload?.equipmentId);
+    const rawMode = readOptionalString(payload?.mode)?.toUpperCase();
+
+    const failClosed = (blockingReason: string): GenerateSwitchingRunbookActionOutput => ({
+      status: 'UNKNOWN_UNVERIFIED',
+      stepCount: 0,
+      orderedSteps: '',
+      isolatorIds: '',
+      bleedDeviceIds: '',
+      requiredMeterIds: '',
+      blockingReason,
+      snapshotRevision: 0,
+      details: {
+        siteId: requestedSiteId ?? '',
+        equipmentId: equipmentId ?? '',
+        mode: rawMode ?? 'BOTH',
+        blockingReason,
+      },
+    });
+
+    if (requestedSiteId && !isValidId(requestedSiteId)) {
+      return failClosed('Invalid siteId.');
+    }
+    if (!equipmentId || !isValidId(equipmentId)) {
+      return failClosed('Missing or invalid equipmentId.');
+    }
+
+    let mode: RunbookMode = 'BOTH';
+    if (rawMode !== undefined) {
+      if (!VALID_RUNBOOK_MODES.has(rawMode as RunbookMode)) {
+        return failClosed(`Invalid mode "${rawMode}". Allowed values: ISOLATE, RESTORE, BOTH.`);
+      }
+      mode = rawMode as RunbookMode;
+    }
+
+    try {
+      const siteId = await service.resolveDefaultSiteId(requestedSiteId);
+      if (!siteId) {
+        return failClosed(
+          requestedSiteId ? 'Requested site not found.' : 'No active ZeroEnergy facility site found.',
+        );
+      }
+
+      const runbook = await service.generateSwitchingRunbook({
+        siteId,
+        targetNodeId: equipmentId,
+        mode,
+      });
+
+      const steps = Array.isArray(runbook.steps) ? runbook.steps : [];
+      const orderedSteps = steps
+        .map(
+          (step) =>
+            `${step.stepNumber}. [${step.phase}] ${step.actionTitle} (${step.intermediateProofStatus})`,
+        )
+        .join('; ');
+      const blockingReason = Array.isArray(runbook.blockingReasons)
+        ? runbook.blockingReasons.filter((r): r is string => typeof r === 'string' && r.length > 0).join('; ')
+        : '';
+
+      return {
+        status: ensureString(runbook.status, 'UNKNOWN_UNVERIFIED'),
+        stepCount: steps.length,
+        orderedSteps,
+        isolatorIds: joinUniqueStrings(runbook.requiredIsolatorIds),
+        bleedDeviceIds: joinUniqueStrings(runbook.requiredBleedIds),
+        requiredMeterIds: joinUniqueStrings(runbook.requiredMeterIds),
+        blockingReason,
+        snapshotRevision: ensureNumber(runbook.snapshotRevision, 0),
+        details: {
+          siteId,
+          targetNodeId: ensureString(runbook.targetNodeId, equipmentId),
+          targetLabel: ensureString(runbook.targetLabel, equipmentId),
+          mode: ensureString(runbook.mode, mode),
+          topologyHash: ensureString(runbook.topologyHash, ''),
+          steps,
+          isolationSteps: Array.isArray(runbook.isolationSteps) ? runbook.isolationSteps : [],
+          restorationSteps: Array.isArray(runbook.restorationSteps) ? runbook.restorationSteps : [],
+          summary: ensureString(runbook.summary, ''),
+        },
+      };
+    } catch (err) {
+      if (isAuthChallengeError(err)) {
+        throw err;
+      }
+      return failClosed('Switching runbook generation is unavailable.');
+    }
+  }
+
   return {
     computeSafeIsolationAction,
     simulateSwitchActionHandler,
@@ -649,6 +838,8 @@ export function createSafetyActionHandlers(
     inspectGroupLockboxAction,
     optimizeSimopsScheduleAction,
     stageIsolationRemediationAction,
+    analyzeN1ResilienceAction,
+    generateSwitchingRunbookAction,
   };
 }
 
@@ -660,3 +851,5 @@ export const evaluatePermitGateAction = defaultActions.evaluatePermitGateAction;
 export const inspectGroupLockboxAction = defaultActions.inspectGroupLockboxAction;
 export const optimizeSimopsScheduleAction = defaultActions.optimizeSimopsScheduleAction;
 export const stageIsolationRemediationAction = defaultActions.stageIsolationRemediationAction;
+export const analyzeN1ResilienceAction = defaultActions.analyzeN1ResilienceAction;
+export const generateSwitchingRunbookAction = defaultActions.generateSwitchingRunbookAction;

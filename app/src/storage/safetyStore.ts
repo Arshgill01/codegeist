@@ -788,31 +788,35 @@ export class SafetyStore {
     return this.driver.entityGet<CommandReceiptRecord>('ze-command', `${siteId}:${commandId}`);
   }
 
-  async loadSiteSnapshot(siteId: Id): Promise<{ snapshot: SiteSnapshot; head: SiteHeadRecord } | undefined> {
-    const head = await this.getSiteHead(siteId);
-    if (!head) return undefined;
+  async loadSnapshotByManifestHash(siteId: Id, manifestHash: string): Promise<SiteSnapshot> {
+    if (!manifestHash || typeof manifestHash !== 'string') {
+      throw new SafetyStoreError(
+        'CORRUPT_STORE',
+        `Invalid manifest hash for site ${siteId}`,
+      );
+    }
 
-    const mKey = manifestKey(siteId, head.manifestHash);
+    const mKey = manifestKey(siteId, manifestHash);
     const manifest = await this.driver.get<SiteManifestDocument>(mKey);
     if (!manifest) {
       throw new SafetyStoreError(
         'CORRUPT_STORE',
-        `Missing manifest partition ${head.manifestHash} for site ${siteId}`,
+        `Missing manifest partition ${manifestHash} for site ${siteId}`,
       );
     }
 
     const actualManifestHash = hashCanonical(manifest);
-    if (actualManifestHash !== head.manifestHash) {
+    if (actualManifestHash !== manifestHash) {
       throw new SafetyStoreError(
         'CORRUPT_STORE',
-        `Corrupt manifest partition for site ${siteId}: expected ${head.manifestHash}, got ${actualManifestHash}`,
+        `Corrupt manifest partition for site ${siteId}: expected ${manifestHash}, got ${actualManifestHash}`,
       );
     }
 
-    if (manifest.siteId !== siteId || manifest.revision !== head.revision || manifest.stamp !== head.stamp) {
+    if (manifest.siteId !== siteId || !Array.isArray(manifest.chunkHashes)) {
       throw new SafetyStoreError(
         'CORRUPT_STORE',
-        `Manifest metadata mismatch against ze-head for site ${siteId}`,
+        `Manifest metadata mismatch for site ${siteId} (manifest ${manifestHash})`,
       );
     }
 
@@ -890,7 +894,7 @@ export class SafetyStore {
       }
     }
 
-    const snapshot: SiteSnapshot = {
+    return {
       siteId: manifest.siteId,
       projectKey: manifest.projectKey,
       isExample: manifest.isExample,
@@ -908,6 +912,19 @@ export class SafetyStore {
       claims,
       turnaroundAnchorIso: manifest.turnaroundAnchorIso,
     };
+  }
+
+  async loadSiteSnapshot(siteId: Id): Promise<{ snapshot: SiteSnapshot; head: SiteHeadRecord } | undefined> {
+    const head = await this.getSiteHead(siteId);
+    if (!head) return undefined;
+
+    const snapshot = await this.loadSnapshotByManifestHash(siteId, head.manifestHash);
+    if (snapshot.siteId !== siteId || snapshot.revision !== head.revision || snapshot.stamp !== head.stamp) {
+      throw new SafetyStoreError(
+        'CORRUPT_STORE',
+        `Manifest metadata mismatch against ze-head for site ${siteId}`,
+      );
+    }
 
     return { snapshot, head };
   }
@@ -1254,6 +1271,28 @@ export class SafetyStore {
     };
 
     await this.driver.set(JQL_INDEX_KEY, index);
+  }
+
+  async getEvent(siteId: Id, sequence: number): Promise<AuditEventRecord | undefined> {
+    if (!Number.isSafeInteger(sequence) || sequence < 1) return undefined;
+    return this.driver.entityGet<AuditEventRecord>('ze-event', `${siteId}:${sequence}`);
+  }
+
+  async getRecentEvents(siteId: Id, maxCount = 50): Promise<AuditEventRecord[]> {
+    const head = await this.getSiteHead(siteId);
+    if (!head || head.revision <= 0 || maxCount <= 0) return [];
+    const startSeq = Math.max(1, head.revision - maxCount + 1);
+    const items: Array<{ key: string; entityName: string }> = [];
+    for (let seq = startSeq; seq <= head.revision; seq += 1) {
+      items.push({ key: `${siteId}:${seq}`, entityName: 'ze-event' });
+    }
+    const fetched = await this.batchGetInWaves<AuditEventRecord>(items);
+    const ordered: AuditEventRecord[] = [];
+    for (let seq = startSeq; seq <= head.revision; seq += 1) {
+      const rec = fetched.get(`${siteId}:${seq}`);
+      if (rec) ordered.push(rec);
+    }
+    return ordered;
   }
 
   async getEvents(siteId: Id): Promise<AuditEventRecord[]> {

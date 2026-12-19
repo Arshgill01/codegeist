@@ -23,22 +23,35 @@ import {
   evaluateAllPermits,
   evaluatePermit,
 } from '../domain/zeroenergy/permit';
-import { buildMicrogrid500Fixture } from '../domain/zeroenergy/microgridFixture';
-import { evaluateReachability, formatWitnessPath, freshZero, invalidateExposedEvidence } from '../domain/zeroenergy/reachability';
+import {
+  MICROGRID_500_PERMIT_BLUEPRINTS,
+  buildMicrogrid500Fixture,
+} from '../domain/zeroenergy/microgridFixture';
+import {
+  evaluateReachability,
+  flood,
+  formatWitnessPath,
+  freshZero,
+  invalidateExposedEvidence,
+} from '../domain/zeroenergy/reachability';
 import { analyzeN1Resilience } from '../domain/zeroenergy/resilience';
 import { composeSwitchingRunbook } from '../domain/zeroenergy/runbook';
 import { evaluateAndRepairSimops } from '../domain/zeroenergy/simops';
 import { simulateSwitchAction } from '../domain/zeroenergy/switching';
 import {
   computeTopologyHash,
+  expandGraph,
   parseTopologyCsv,
   parseTopologyJson,
+  portKey,
   serializeTopologyCsv,
   serializeTopologyJson,
   validateTopology,
 } from '../domain/zeroenergy/topology';
 import type {
+  AuditEventRecord,
   DeviceLockSummary,
+  EmergencyLockRemovalRecord,
   EquipmentLock,
   GroupLockbox,
   Id,
@@ -52,11 +65,14 @@ import type {
   PersonalLock,
   PresetId,
   ProtectionClaim,
+  ReplayFrameDelta,
   ResilienceReport,
+  ShiftHandoverRecord,
   SimopsPlan,
   SimulationResult,
   SiteSnapshot,
   StagedRemediationDraft,
+  SwitchAction,
   SwitchingRunbook,
   Topology,
 } from '../domain/zeroenergy/types';
@@ -68,6 +84,7 @@ import type {
   CleanupSiteRequest,
   CleanupSiteResponse,
   ComputeMinCutRequest,
+  DriftAlertSummary,
   EmergencyRemoveLockRequest,
   ExportTopologyRequest,
   ExportTopologyResponse,
@@ -111,10 +128,12 @@ import type { SiteHeadRecord, SiteJqlContribution } from '../storage/safetyStore
 import {
   REDACTED_ISSUE_LABEL,
   redactAuditEvents,
-  redactSiteViewForUser,
-  redactSimopsPlan,
   redactDeviceLockSummaryForUser,
+  redactResilienceReportForUser,
+  redactSimopsPlan,
   redactSimulationForUser,
+  redactSiteViewForUser,
+  redactSwitchingRunbookForUser,
 } from './redactionService';
 
 export interface PermitGateResult {
@@ -141,6 +160,7 @@ export interface StageRemediationInput {
   remediationType: StagedRemediationDraft['remediationType'];
   rationale: string;
   confirmStage: boolean;
+  payload?: Record<string, unknown>;
 }
 
 export interface IssueContextLozengeStatus {
@@ -392,12 +412,59 @@ export class SafetyCommandService {
     return results;
   }
 
+  private computeActiveDriftAlerts(
+    snapshot: SiteSnapshot,
+    evaluations: Record<Id, PermitEvaluation>,
+    events: AuditEventRecord[],
+  ): DriftAlertSummary[] {
+    const permitByKey = new Map(Object.values(snapshot.permits).map((p) => [p.issueKey, p]));
+    const latestByIssueKey = new Map<string, DriftAlertSummary>();
+
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i];
+      if (ev.body.eventType !== 'DRIFT_DETECTED') continue;
+      const issueKey = ev.body.issueKey;
+      if (!issueKey || latestByIssueKey.has(issueKey)) continue;
+      const permit = permitByKey.get(issueKey);
+      if (!permit) continue;
+      const evaluation = evaluations[permit.id];
+      if (!evaluation) continue;
+
+      const details = ev.body.details ?? {};
+      const statusCategoryKey =
+        typeof details.statusCategoryKey === 'string'
+          ? details.statusCategoryKey.toLowerCase()
+          : 'indeterminate';
+      const stillDrifting =
+        statusCategoryKey === 'done'
+          ? evaluation.lockCount > 0 || evaluation.hasActiveHazard || permit.phase !== 'RESTORED'
+          : !evaluation.zeroEnergyVerified || evaluation.hasActiveHazard;
+
+      if (!stillDrifting) continue;
+
+      latestByIssueKey.set(issueKey, {
+        eventSequence: ev.sequence,
+        eventHash: ev.eventHash,
+        issueKey,
+        permitId: permit.id,
+        equipmentId: ev.body.equipmentId ?? permit.scope.targetNodeId,
+        jiraStatusName: typeof details.statusName === 'string' ? details.statusName : undefined,
+        effectiveState: evaluation.effectiveState,
+        summary: ev.body.summary,
+        detectedAt: ev.body.timestamp,
+      });
+    }
+
+    return [...latestByIssueKey.values()];
+  }
+
   private async buildSiteView(
     snapshot: SiteSnapshot,
     head: SiteHeadRecord,
     liveJiraIssuesOverride?: Record<string, JiraIssueLiveStatus>,
+    options?: { nowIso?: string; recentEvents?: AuditEventRecord[] },
   ): Promise<SiteViewPayload> {
-    const ts = this.nowIso();
+    const ts = options?.nowIso ?? this.nowIso();
     const observedReachability = this.engine.evaluateReachability(snapshot, 'OBSERVED', {
       nowIso: ts,
     });
@@ -409,15 +476,38 @@ export class SafetyCommandService {
     const rawSimopsPlan = this.engine.evaluateAndRepairSimops(snapshot);
 
     const permitIssueIds = Object.values(snapshot.permits).map((p) => p.jiraIssueId);
-    const liveJiraIssues =
-      liveJiraIssuesOverride ??
-      (permitIssueIds.length > 0 ? await this.jira.bulkFetchLiveIssues(permitIssueIds) : {});
+    const [liveJiraIssues, stagedDrafts, recentEvents] = await Promise.all([
+      liveJiraIssuesOverride
+        ? Promise.resolve(liveJiraIssuesOverride)
+        : permitIssueIds.length > 0
+          ? this.jira.bulkFetchLiveIssues(permitIssueIds)
+          : Promise.resolve({} as Record<string, JiraIssueLiveStatus>),
+      this.store.listStagedDrafts(snapshot.siteId),
+      options?.recentEvents
+        ? Promise.resolve(options.recentEvents)
+        : head.revision > 0
+          ? this.store.getRecentEvents(snapshot.siteId, 50)
+          : Promise.resolve([] as AuditEventRecord[]),
+    ]);
+
+    const activeDriftAlerts = this.computeActiveDriftAlerts(
+      snapshot,
+      rawPermitEvaluations,
+      recentEvents,
+    );
 
     return redactSiteViewForUser({
-      snapshot, observedReachability, proofReachability,
-      permitEvaluations: rawPermitEvaluations, deviceLocks: rawDeviceLocks, simopsPlan: rawSimopsPlan,
-      liveJiraIssues, stagedDrafts: await this.store.listStagedDrafts(snapshot.siteId),
-      headEventHash: head.eventHash, eventCount: head.revision,
+      snapshot,
+      observedReachability,
+      proofReachability,
+      permitEvaluations: rawPermitEvaluations,
+      deviceLocks: rawDeviceLocks,
+      simopsPlan: rawSimopsPlan,
+      liveJiraIssues,
+      stagedDrafts,
+      headEventHash: head.eventHash,
+      eventCount: head.revision,
+      activeDriftAlerts,
     });
   }
 
@@ -507,7 +597,11 @@ export class SafetyCommandService {
 
   async seedPresetSite(req: SeedPresetRequest): Promise<SeedPresetResponse> {
     const startMs = Date.now();
-    if (req.presetId !== 'hall-4' && req.presetId !== 'process-200') {
+    if (
+      req.presetId !== 'hall-4' &&
+      req.presetId !== 'process-200' &&
+      req.presetId !== 'microgrid-500'
+    ) {
       throw new SafetyCommandError('VALIDATION_ERROR', `Unsupported presetId: ${String(req.presetId)}`);
     }
     if (!req.projectKey || !req.projectKey.trim()) {
@@ -531,9 +625,19 @@ export class SafetyCommandService {
     const ts = this.nowIso();
     const siteId = `${req.presetId}-${sanitizeSiteSlug(req.projectKey)}-${this.now().getTime().toString(36)}`;
     const buildFixture =
-      req.presetId === 'hall-4' ? this.engine.buildHall4Fixture : this.engine.buildProcess200Fixture;
+      req.presetId === 'hall-4'
+        ? this.engine.buildHall4Fixture
+        : req.presetId === 'process-200'
+          ? this.engine.buildProcess200Fixture
+          : (this.engine.buildMicrogrid500Fixture ?? buildMicrogrid500Fixture);
 
-    const blueprints = this.engine.presetPermitBlueprints[req.presetId] ?? [];
+    const configuredBlueprints = this.engine.presetPermitBlueprints[req.presetId];
+    const blueprints =
+      configuredBlueprints && configuredBlueprints.length > 0
+        ? configuredBlueprints
+        : req.presetId === 'microgrid-500'
+          ? MICROGRID_500_PERMIT_BLUEPRINTS
+          : (configuredBlueprints ?? []);
     const previewSnapshot = buildFixture({
       siteId,
       projectKey: req.projectKey,
@@ -608,6 +712,20 @@ export class SafetyCommandService {
       buildSiteJqlContributionFromEvaluations(loaded.snapshot, evaluations, deviceLocks, ts),
     );
 
+    // Project event #1's actual SHA-256 eventHash onto all seeded Jira permit properties (replacing GENESIS_HASH).
+    if (!commitResult.replayed && Object.keys(loaded.snapshot.permits).length > 0) {
+      await projectAllPermitsToJira(
+        this.jira,
+        loaded.snapshot,
+        commitResult.head.eventHash,
+        ts,
+        {
+          evaluatePermitFn: this.engine.evaluatePermit,
+          buildPropertyFn: this.engine.buildPermitEntityProperty,
+        },
+      );
+    }
+
     await this.refreshJql();
 
     // Build liveJiraIssues directly from created issues to keep seed strictly <6s.
@@ -625,7 +743,9 @@ export class SafetyCommandService {
       };
     }
 
-    const site = await this.buildSiteView(loaded.snapshot, loaded.head, liveJiraIssues);
+    const site = await this.buildSiteView(loaded.snapshot, loaded.head, liveJiraIssues, {
+      recentEvents: [commitResult.event],
+    });
     return {
       site,
       createdIssueKeys: created.map((c) => c.issueKey),
@@ -910,6 +1030,20 @@ export class SafetyCommandService {
 
   async affixPersonalLock(req: PersonalLockMutationRequest): Promise<SiteViewPayload> {
     const currentUser = await this.jira.getCurrentUser();
+    const requestHash = hashCanonical({
+      op: 'affixPersonalLock',
+      siteId: req.siteId,
+      permitId: req.permitId,
+      deviceIds: req.deviceIds ? [...new Set(req.deviceIds)].sort() : [],
+      actor: currentUser.accountId,
+    });
+    const replay = await this.checkIdempotentReplay(req.siteId, req.commandId, requestHash);
+    if (replay.replayed) {
+      const latest = await this.store.loadSiteSnapshot(req.siteId);
+      if (!latest) throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+      return this.buildSiteView(latest.snapshot, latest.head);
+    }
+
     const loaded = await this.store.loadSiteSnapshot(req.siteId);
     if (!loaded) {
       throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
@@ -1076,14 +1210,6 @@ export class SafetyCommandService {
         nextPermit.revision += 1;
       }
     }
-
-    const requestHash = hashCanonical({
-      op: 'affixPersonalLock',
-      siteId: req.siteId,
-      permitId: req.permitId,
-      deviceIds: targetDeviceIds,
-      actor: currentUser.accountId,
-    });
 
     invalidateExposedEvidence(snapshot, nextSnapshot, Date.parse(ts));
     const permitIds = permitsAffectedByLocks(snapshot, nextSnapshot, permit.id, lockedDeviceIds);
@@ -1268,6 +1394,35 @@ export class SafetyCommandService {
       );
     }
 
+    // OSHA 29 CFR 1910.147(d)(3)-(5) Bleed-Under-Pressure Guard:
+    // Never open a bleed/discharge valve while any primary energy source reaches its reservoir in Gproof or Gobs.
+    if (req.desiredPosition === 'OPEN') {
+      const affectedResiduals = snapshot.topology.residuals.filter((r) =>
+        r.bleedDeviceIds.includes(req.deviceId),
+      );
+      if (affectedResiduals.length > 0) {
+        const gProof = expandGraph(snapshot, 'PROOF');
+        const gObs = expandGraph(snapshot, 'OBSERVED');
+        const proofPrimary = flood(gProof, gProof.primary);
+        const obsPrimary = flood(gObs, gObs.primary);
+        for (const residual of affectedResiduals) {
+          const resKey = portKey(residual.reservoir);
+          if (proofPrimary.has(resKey) || obsPrimary.has(resKey)) {
+            throw new SafetyCommandError(
+              'GUARD_BLOCKED',
+              `Cannot open bleed valve ${req.deviceId} while primary energy reaches reservoir ${residual.id} — isolate upstream source first per OSHA 1910.147(d)(3)-(5).`,
+              {
+                deviceId: req.deviceId,
+                residualId: residual.id,
+                proofPrimaryReached: proofPrimary.has(resKey),
+                observedPrimaryReached: obsPrimary.has(resKey),
+              },
+            );
+          }
+        }
+      }
+    }
+
     const ts = this.nowIso();
     const nextSnapshot = structuredClone(snapshot);
     nextSnapshot.observations[req.deviceId] = {
@@ -1340,6 +1495,7 @@ export class SafetyCommandService {
       meterId: req.meterId,
       reading: req.reading,
       instrumentId: req.instrumentId,
+      ...(req.liveDeadLiveCheck ? { liveDeadLiveCheck: req.liveDeadLiveCheck } : {}),
       actor: currentUser.accountId,
     });
     const replay = await this.checkIdempotentReplay(req.siteId, req.commandId, requestHash);
@@ -1387,6 +1543,45 @@ export class SafetyCommandService {
     }
     const ts = this.nowIso();
     const validUntil = new Date(this.now().getTime() + meter.maximumAgeSeconds * 1000).toISOString();
+    let validatedLdl: MeterEvidence['liveDeadLiveCheck'];
+    if (req.liveDeadLiveCheck) {
+      const ldl = req.liveDeadLiveCheck;
+      if (!ldl.knownLiveSourceLabel || !ldl.knownLiveSourceLabel.trim()) {
+        throw new SafetyCommandError(
+          'VALIDATION_ERROR',
+          'liveDeadLiveCheck.knownLiveSourceLabel is required.',
+        );
+      }
+      if (ldl.unit !== meter.unit) {
+        throw new SafetyCommandError(
+          'VALIDATION_ERROR',
+          `liveDeadLiveCheck.unit (${ldl.unit}) must match meter unit (${meter.unit}).`,
+        );
+      }
+      const pre = parseCanonicalDecimal(ldl.preTestLiveReading, meter.precision);
+      const dead = parseCanonicalDecimal(ldl.targetDeadReading, meter.precision);
+      const post = parseCanonicalDecimal(ldl.postTestLiveReading, meter.precision);
+      if (!pre || pre.negative || pre.isExactZero || !post || post.negative || post.isExactZero) {
+        throw new SafetyCommandError(
+          'VALIDATION_ERROR',
+          'NFPA 70E Live-Dead-Live check requires positive known-live pre-test and post-test readings.',
+        );
+      }
+      if (!dead || dead.negative) {
+        throw new SafetyCommandError(
+          'VALIDATION_ERROR',
+          'liveDeadLiveCheck.targetDeadReading must be a valid non-negative decimal reading.',
+        );
+      }
+      validatedLdl = {
+        knownLiveSourceLabel: ldl.knownLiveSourceLabel.trim(),
+        preTestLiveReading: ldl.preTestLiveReading,
+        targetDeadReading: ldl.targetDeadReading,
+        postTestLiveReading: ldl.postTestLiveReading,
+        unit: ldl.unit,
+        verifiedAt: ldl.verifiedAt ?? ts,
+      };
+    }
     const evidence: MeterEvidence & { permitId: Id } = {
       permitId: permit.id,
       id: `MTR-${req.meterId}-${req.commandId}`,
@@ -1401,6 +1596,7 @@ export class SafetyCommandService {
       isolationEpoch: permit.isolationEpoch,
       topologyHash: snapshot.topologyHash,
       validUntil,
+      ...(validatedLdl ? { liveDeadLiveCheck: validatedLdl } : {}),
     };
     const evidenceHash = hashCanonical(evidence);
 
@@ -1525,6 +1721,7 @@ export class SafetyCommandService {
           reading: req.reading,
           unit: meter.unit,
           instrumentId: req.instrumentId,
+          ...(validatedLdl ? { liveDeadLiveCheck: validatedLdl } : {}),
         },
         timestamp: ts,
       },
@@ -1618,7 +1815,34 @@ export class SafetyCommandService {
 
   async optimizeSimops(
     req: OptimizeSimopsRequest,
+    internalRequestHashOverride?: string,
   ): Promise<{ plan: SimopsPlan; site?: SiteViewPayload; syncWarnings?: string[] }> {
+    let currentUserForCommit: { accountId: string; displayName: string } | undefined;
+    let commitRequestHash: string | undefined;
+
+    if (req.commit && req.commandId) {
+      currentUserForCommit = await this.jira.getCurrentUser();
+      commitRequestHash =
+        internalRequestHashOverride ??
+        hashCanonical({
+          op: 'optimizeSimops',
+          siteId: req.siteId,
+          commit: true,
+          actor: currentUserForCommit.accountId,
+        });
+      const replay = await this.checkIdempotentReplay(
+        req.siteId,
+        req.commandId,
+        commitRequestHash,
+      );
+      if (replay.replayed) {
+        const latest = await this.store.loadSiteSnapshot(req.siteId);
+        if (!latest) throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+        const site = await this.buildSiteView(latest.snapshot, latest.head);
+        return { plan: site.simopsPlan, site, syncWarnings: [] };
+      }
+    }
+
     const loaded = await this.store.loadSiteSnapshot(req.siteId);
     if (!loaded) {
       throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
@@ -1639,7 +1863,7 @@ export class SafetyCommandService {
       );
     }
 
-    const currentUser = await this.jira.getCurrentUser();
+    const currentUser = currentUserForCommit ?? (await this.jira.getCurrentUser());
     const ts = this.nowIso();
     const nextSnapshot = structuredClone(snapshot);
     const updatedAllocations: Array<{ jiraIssueId: string; endMinute: number }> = [];
@@ -1662,12 +1886,14 @@ export class SafetyCommandService {
 
     const commandId = req.commandId ?? `simops-r${head.revision + 1}`;
     const expectedStamp = req.expectedStamp ?? head.stamp;
-    const requestHash = hashCanonical({
-      op: 'optimizeSimops',
-      siteId: req.siteId,
-      after: plan.after,
-      actor: currentUser.accountId,
-    });
+    const requestHash =
+      commitRequestHash ??
+      hashCanonical({
+        op: 'optimizeSimops',
+        siteId: req.siteId,
+        commit: true,
+        actor: currentUser.accountId,
+      });
 
     const commitResult = await this.store.commitSiteCommand({
       siteId: req.siteId,
@@ -1732,6 +1958,23 @@ export class SafetyCommandService {
       if (!req.siteId) {
         throw new SafetyCommandError('VALIDATION_ERROR', 'siteId is required for fault injection');
       }
+      const faultRequestHash = hashCanonical({
+        op: 'faultInjection',
+        siteId: req.siteId,
+        faultInjection: req.faultInjection,
+        actor: currentUser.accountId,
+      });
+      const faultReplay = await this.checkIdempotentReplay(
+        req.siteId,
+        req.commandId,
+        faultRequestHash,
+      );
+      if (faultReplay.replayed) {
+        const latest = await this.store.loadSiteSnapshot(req.siteId);
+        if (!latest) throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+        return this.buildSiteView(latest.snapshot, latest.head);
+      }
+
       const loaded = await this.store.loadSiteSnapshot(req.siteId);
       if (!loaded) {
         throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
@@ -1773,18 +2016,11 @@ export class SafetyCommandService {
         revision: (prevObs?.revision ?? 0) + 1,
       };
 
-      const requestHash = hashCanonical({
-        op: 'faultInjection',
-        siteId: req.siteId,
-        faultInjection: req.faultInjection,
-        actor: currentUser.accountId,
-      });
-
       invalidateExposedEvidence(snapshot, nextSnapshot, Date.parse(ts));
       const commitResult = await this.store.commitSiteCommand({
         siteId: req.siteId,
         commandId: req.commandId,
-        requestHash,
+        requestHash: faultRequestHash,
         expectedStamp: req.expectedStamp ?? head.stamp,
         nextSnapshot,
         eventDraft: {
@@ -1810,6 +2046,28 @@ export class SafetyCommandService {
       return this.buildSiteView(latest.snapshot, latest.head);
     }
 
+    const updateRequestHash = req.siteId
+      ? hashCanonical({
+          op: 'updateTopology',
+          siteId: req.siteId,
+          projectKey: req.projectKey ?? '',
+          topology: req.topology ?? null,
+          jsonText: req.jsonText ?? null,
+          csvText: req.csvText ?? null,
+          markVerified: req.markVerified ?? null,
+          actor: currentUser.accountId,
+        })
+      : undefined;
+
+    if (req.siteId && updateRequestHash) {
+      const replay = await this.checkIdempotentReplay(req.siteId, req.commandId, updateRequestHash);
+      if (replay.replayed) {
+        const latest = await this.store.loadSiteSnapshot(req.siteId);
+        if (!latest) throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+        return this.buildSiteView(latest.snapshot, latest.head);
+      }
+    }
+
     // Full edits and standalone verification both require a caller-supplied CAS stamp.
     const existingLoaded = req.siteId ? await this.store.loadSiteSnapshot(req.siteId) : undefined;
     if (existingLoaded && !req.expectedStamp) {
@@ -1826,12 +2084,12 @@ export class SafetyCommandService {
       validation = this.engine.parseTopologyCsv(req.csvText);
     } else if (req.topology !== undefined) {
       validation = this.engine.validateTopology(req.topology);
-    } else if (req.markVerified && existingLoaded) {
+    } else if (req.markVerified !== undefined && existingLoaded) {
       validation = this.engine.validateTopology(existingLoaded.snapshot.topology);
     } else {
       throw new SafetyCommandError(
         'VALIDATION_ERROR',
-        'Must supply topology, jsonText, csvText, or faultInjection',
+        'Must supply topology, jsonText, csvText, markVerified, or faultInjection',
       );
     }
 
@@ -1844,7 +2102,11 @@ export class SafetyCommandService {
     const validatedTopology: Topology = {
       ...validation.topology,
       // Imported netlists always start unverified until explicitly reviewed.
-      verified: isImport ? false : req.markVerified === true ? true : validation.topology.verified,
+      verified: isImport
+        ? false
+        : req.markVerified !== undefined
+          ? Boolean(req.markVerified)
+          : validation.topology.verified,
     };
 
     if (existingLoaded) {
@@ -1871,14 +2133,33 @@ export class SafetyCommandService {
         }
       }
 
-      invalidateExposedEvidence(snapshot, nextSnapshot, Date.parse(ts));
-      const requestHash = hashCanonical({
-        op: 'updateTopology',
-        siteId: snapshot.siteId,
-        topologyHash: newTopologyHash,
-        isImport,
-        actor: currentUser.accountId,
-      });
+      // Evaluate real physical exposure under the new topology while honoring existing active locks
+      // so a topologyHash bump alone does not falsely stamp BACKFEED_BLOCKED onto unaffected permits.
+      const exposureProbe = structuredClone(nextSnapshot);
+      for (const p of Object.values(exposureProbe.permits)) {
+        if (p.topologyHash === snapshot.topologyHash) {
+          p.topologyHash = newTopologyHash;
+        }
+      }
+      invalidateExposedEvidence(snapshot, exposureProbe, Date.parse(ts));
+      for (const [pid, probePermit] of Object.entries(exposureProbe.permits)) {
+        const target = nextSnapshot.permits[pid];
+        if (!target) continue;
+        target.isolationEpoch = probePermit.isolationEpoch;
+        target.revision = probePermit.revision;
+        target.holds = [...probePermit.holds];
+      }
+      nextSnapshot.residuals = exposureProbe.residuals;
+
+      const requestHash =
+        updateRequestHash ??
+        hashCanonical({
+          op: 'updateTopology',
+          siteId: snapshot.siteId,
+          topologyHash: newTopologyHash,
+          isImport,
+          actor: currentUser.accountId,
+        });
 
       const commitResult = await this.store.commitSiteCommand({
         siteId: snapshot.siteId,
@@ -1955,13 +2236,15 @@ export class SafetyCommandService {
       turnaroundAnchorIso: ts,
     };
 
-    const requestHash = hashCanonical({
-      op: 'createCustomTopology',
-      siteId,
-      projectKey,
-      topologyHash: newTopologyHash,
-      actor: currentUser.accountId,
-    });
+    const requestHash =
+      updateRequestHash ??
+      hashCanonical({
+        op: 'createCustomTopology',
+        siteId,
+        projectKey,
+        topologyHash: newTopologyHash,
+        actor: currentUser.accountId,
+      });
 
     await this.store.commitSiteCommand({
       siteId,
@@ -2036,8 +2319,175 @@ export class SafetyCommandService {
     };
   }
 
+  private extractDraftSwitchActions(payload: Record<string, unknown>): SwitchAction[] {
+    const actions: SwitchAction[] = [];
+    if (Array.isArray(payload.actions)) {
+      for (const item of payload.actions) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const deviceId = typeof rec.deviceId === 'string' ? rec.deviceId.trim() : '';
+        const desiredPosition = rec.desiredPosition;
+        if (deviceId && (desiredPosition === 'OPEN' || desiredPosition === 'CLOSED')) {
+          actions.push({ deviceId, desiredPosition });
+        }
+      }
+      return actions;
+    }
+    if (
+      typeof payload.deviceId === 'string' &&
+      payload.deviceId.trim() &&
+      (payload.desiredPosition === 'OPEN' || payload.desiredPosition === 'CLOSED')
+    ) {
+      actions.push({
+        deviceId: payload.deviceId.trim(),
+        desiredPosition: payload.desiredPosition,
+      });
+    }
+    return actions;
+  }
+
+  private async executeSafeSwitchActions(
+    snapshot: SiteSnapshot,
+    actions: SwitchAction[],
+    currentUser: { accountId: string; displayName: string },
+    commandId: Id,
+    expectedStamp: string,
+    requestHash: string,
+    extraDetails?: Record<string, unknown>,
+  ): Promise<SiteViewPayload> {
+    if (actions.length === 0) {
+      throw new SafetyCommandError('VALIDATION_ERROR', 'At least one switch action is required.');
+    }
+
+    const ts = this.nowIso();
+    const nodeById = new Map(snapshot.topology.nodes.map((n) => [n.id, n]));
+
+    for (const action of actions) {
+      const node = nodeById.get(action.deviceId);
+      if (!node || !node.device || !node.transfers.some((t) => t.kind === 'SWITCH')) {
+        throw new SafetyCommandError(
+          'VALIDATION_ERROR',
+          `Device ${action.deviceId} is not an operable switchable device`,
+        );
+      }
+      if (node.kind === 'BLEED_VALVE') {
+        throw new SafetyCommandError(
+          'VALIDATION_ERROR',
+          `Bleed valve ${action.deviceId} must be operated through toggleBleedValve`,
+        );
+      }
+      const obs = snapshot.observations[action.deviceId];
+      if (!obs || obs.fault !== 'NONE' || obs.position === 'FAILED_OPEN' || obs.position === 'UNKNOWN') {
+        throw new SafetyCommandError(
+          'GUARD_BLOCKED',
+          `Cannot operate faulted or unverified device ${action.deviceId} (position=${obs?.position ?? 'MISSING'}, fault=${obs?.fault ?? 'MISSING'})`,
+        );
+      }
+      if (obs.position === 'LOCKED_OPEN' || obs.position === 'LOCKED_CLOSED') {
+        throw new SafetyCommandError(
+          'GUARD_BLOCKED',
+          `Cannot operate locked device ${action.deviceId} (${obs.position})`,
+        );
+      }
+      const lockSummary = this.engine.computeDeviceLockSummary(snapshot, action.deviceId);
+      if (lockSummary.lockCount > 0 || lockSummary.activePersonalLocks.length > 0) {
+        throw new SafetyCommandError(
+          'GUARD_BLOCKED',
+          `Cannot operate ${action.deviceId}: ${lockSummary.lockCount} active personal padlock(s) remain affixed`,
+          { deviceId: action.deviceId, lockCount: lockSummary.lockCount },
+        );
+      }
+      const conflictingEqLock = Object.values(snapshot.equipmentLocks).find(
+        (l) => !l.removedAt && l.deviceId === action.deviceId && l.securedPosition !== action.desiredPosition,
+      );
+      if (conflictingEqLock) {
+        throw new SafetyCommandError(
+          'GUARD_BLOCKED',
+          `Cannot operate ${action.deviceId} to ${action.desiredPosition}: active equipment lock ${conflictingEqLock.id} holds it ${conflictingEqLock.securedPosition}`,
+        );
+      }
+    }
+
+    const simulation = this.engine.simulateSwitchAction(snapshot, actions, { nowIso: ts });
+    if (simulation.decision !== 'NO_MODELED_CONFLICT') {
+      throw new SafetyCommandError(
+        'GUARD_BLOCKED',
+        `Switch operation refused (${simulation.decision}): ${simulation.allBlockingPermits.length} blocking permit(s), ${simulation.conflictingLockIds.length} conflicting lock(s)`,
+        {
+          decision: simulation.decision,
+          blockingPermitCount: simulation.allBlockingPermits.length,
+          conflictingLockCount: simulation.conflictingLockIds.length,
+          residualsRecharged: simulation.residualsRecharged,
+        },
+      );
+    }
+
+    const nextSnapshot = structuredClone(snapshot);
+    for (const action of actions) {
+      const prevObs = nextSnapshot.observations[action.deviceId];
+      nextSnapshot.observations[action.deviceId] = {
+        deviceId: action.deviceId,
+        position: action.desiredPosition,
+        fault: 'NONE',
+        observedAt: ts,
+        observedBy: currentUser.accountId,
+        revision: (prevObs?.revision ?? 0) + 1,
+      };
+    }
+
+    invalidateExposedEvidence(snapshot, nextSnapshot, Date.parse(ts));
+    const actionLabel = actions
+      .map((a) => `${a.desiredPosition === 'CLOSED' ? 'Close' : 'Open'} ${a.deviceId}`)
+      .join(' → ');
+
+    const commitResult = await this.store.commitSiteCommand({
+      siteId: snapshot.siteId,
+      commandId,
+      requestHash,
+      expectedStamp,
+      nextSnapshot,
+      eventDraft: {
+        siteId: snapshot.siteId,
+        actor: currentUser.accountId,
+        actorDisplayName: currentUser.displayName,
+        commandId,
+        eventType: 'SWITCH_OPERATED',
+        equipmentId: actions[0].deviceId,
+        topologyHash: nextSnapshot.topologyHash,
+        evidenceHashes: [hashCanonical({ actions, decision: simulation.decision })],
+        summary: `${currentUser.displayName} operated unlocked switch(es): ${actionLabel} (verified NO_MODELED_CONFLICT)`,
+        details: {
+          actions,
+          ...(extraDetails ?? {}),
+        },
+        timestamp: ts,
+      },
+      outboxPayload: { op: 'operateUnlockedDevice', actions },
+    });
+
+    const latest = (await this.store.loadSiteSnapshot(snapshot.siteId))!;
+    if (!commitResult.replayed) {
+      await this.syncJqlAndProjections(latest.snapshot, latest.head, commandId);
+    }
+    return this.buildSiteView(latest.snapshot, latest.head);
+  }
+
   async dismissOrApplyDraft(req: ResolveDraftRequest): Promise<SiteViewPayload> {
     const currentUser = await this.jira.getCurrentUser();
+    const requestHash = hashCanonical({
+      op: 'dismissOrApplyDraft',
+      siteId: req.siteId,
+      draftId: req.draftId,
+      action: req.action,
+      actor: currentUser.accountId,
+    });
+    const replay = await this.checkIdempotentReplay(req.siteId, req.commandId, requestHash);
+    if (replay.replayed) {
+      const latest = await this.store.loadSiteSnapshot(req.siteId);
+      if (!latest) throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+      return this.buildSiteView(latest.snapshot, latest.head);
+    }
+
     const loaded = await this.store.loadSiteSnapshot(req.siteId);
     if (!loaded) {
       throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
@@ -2063,17 +2513,48 @@ export class SafetyCommandService {
       if (draft.payload.stagedRevision !== loaded.snapshot.revision || req.expectedStamp !== loaded.head.stamp) {
         throw new SafetyCommandError('STALE_SNAPSHOT', 'The site has changed since this draft was staged.');
       }
-      const { site } = await this.optimizeSimops({
-        siteId: req.siteId,
-        commit: true,
-        expectedStamp: req.expectedStamp,
-        commandId: req.commandId,
-      });
+      const { site } = await this.optimizeSimops(
+        {
+          siteId: req.siteId,
+          commit: true,
+          expectedStamp: req.expectedStamp,
+          commandId: req.commandId,
+        },
+        requestHash,
+      );
       await this.store.updateStagedDraftStatus(req.siteId, req.draftId, 'APPLIED');
       if (site) {
         const refreshed = await this.store.loadSiteSnapshot(req.siteId);
         if (refreshed) return this.buildSiteView(refreshed.snapshot, refreshed.head);
         return site;
+      }
+    }
+
+    if (req.action === 'APPLY' && draft.remediationType === 'SAFE_RESTORATION') {
+      const safeActions = this.extractDraftSwitchActions(draft.payload ?? {});
+      if (safeActions.length > 0) {
+        if (
+          (typeof draft.payload.stagedRevision === 'number' &&
+            draft.payload.stagedRevision !== loaded.snapshot.revision) ||
+          req.expectedStamp !== loaded.head.stamp
+        ) {
+          throw new SafetyCommandError(
+            'STALE_SNAPSHOT',
+            'The site has changed since this safe restoration draft was staged.',
+          );
+        }
+        await this.executeSafeSwitchActions(
+          loaded.snapshot,
+          safeActions,
+          currentUser,
+          req.commandId,
+          req.expectedStamp,
+          requestHash,
+          { draftId: draft.id, remediationType: draft.remediationType },
+        );
+        await this.store.updateStagedDraftStatus(req.siteId, req.draftId, 'APPLIED');
+        const refreshed = (await this.store.loadSiteSnapshot(req.siteId))!;
+        return this.buildSiteView(refreshed.snapshot, refreshed.head);
       }
     }
 
@@ -2084,13 +2565,7 @@ export class SafetyCommandService {
     await this.store.commitSiteCommand({
       siteId: req.siteId,
       commandId: req.commandId,
-      requestHash: hashCanonical({
-        op: 'dismissOrApplyDraft',
-        siteId: req.siteId,
-        draftId: req.draftId,
-        action: req.action,
-        actor: currentUser.accountId,
-      }),
+      requestHash,
       expectedStamp: req.expectedStamp,
       nextSnapshot,
       eventDraft: {
@@ -2373,10 +2848,11 @@ export class SafetyCommandService {
       stagedAt: ts,
       status: 'PENDING',
       payload: {
+        ...(input.payload ?? {}),
         snapshotRevision: loaded.head.revision,
         // The staging event advances the authoritative revision in the same transaction.
         stagedRevision: loaded.snapshot.revision + 1,
-        advisoryOnly: true,
+        advisoryOnly: input.payload?.actions ? false : true,
       },
     };
 
@@ -2485,14 +2961,23 @@ export class SafetyCommandService {
         },
         timestamp: ts,
       },
-      outboxPayload: { op: 'driftDetected', permitIds: [permit.id] },
     });
 
-    // Best-effort refresh of com.zeroenergy.permit projection (ignore errors so Jira transitions never fail).
+    // Async Forge product triggers lack interactive asUser() OAuth context:
+    // ONLY update KVS JQL index + refreshJql() (asApp()), NEVER call projectAllPermitsToJira() (asUser()).
     try {
       const latest = await this.store.loadSiteSnapshot(binding.siteId);
       if (latest && !commitResult.replayed) {
-        await this.syncJqlAndProjections(latest.snapshot, latest.head, commandId, [permit.id]);
+        const latestEvals = this.engine.evaluateAllPermits(latest.snapshot, { nowIso: ts });
+        const latestLocks = this.engine.computeAllDeviceLocks(latest.snapshot);
+        const contrib = buildSiteJqlContributionFromEvaluations(
+          latest.snapshot,
+          latestEvals,
+          latestLocks,
+          ts,
+        );
+        await this.store.updateJqlIndexForSite(binding.siteId, contrib);
+        await this.refreshJql();
       }
     } catch (err) {
       if (isForgeAuthChallenge(err) || err instanceof JiraRateLimitError) {
@@ -2532,7 +3017,13 @@ export class SafetyCommandService {
       nowIso: this.nowIso(),
     });
 
-    if (evaluation.effectiveState === 'BACKFEED_BLOCKED' || evaluation.backfeedCount > 0) {
+    // Canonical 5-tier issueContext lozenge precedence (aligned 1:1 with IssueContextView.tsx):
+    // 1. effectiveState === 'BACKFEED_BLOCKED' || (protected phase && backfeedCount > 0) -> BACKFEED HAZARD (removed)
+    const isProtectedPhase = permit.phase !== 'DRAFT' && permit.phase !== 'RESTORED';
+    if (
+      evaluation.effectiveState === 'BACKFEED_BLOCKED' ||
+      (isProtectedPhase && evaluation.backfeedCount > 0)
+    ) {
       return {
         status: {
           type: 'lozenge',
@@ -2541,35 +3032,34 @@ export class SafetyCommandService {
       };
     }
 
-    if (evaluation.effectiveState === 'UNKNOWN_UNVERIFIED') {
-      return {
-        status: {
-          type: 'lozenge',
-          value: { label: 'UNVERIFIED', type: 'moved' },
-        },
-      };
-    }
-
-    // Check for multi-permit Group Lockbox contention across this permit's isolators.
+    // Compute distinct shared lock count across this permit's required isolators and permit claims.
     const deviceLocks = this.engine.computeAllDeviceLocks(snapshot);
     let maxSharedLockCount = 0;
-    for (const reqIso of permit.isolationRequirements) {
-      const dl = deviceLocks[reqIso.deviceId];
+    const reqDeviceIds = new Set<Id>([
+      ...permit.scope.mandatoryDeviceIds,
+      ...permit.isolationRequirements.map((r) => r.deviceId),
+    ]);
+    for (const devId of reqDeviceIds) {
+      const dl = deviceLocks[devId];
       if (dl && dl.activePermitIds.length >= 2 && dl.lockCount >= 2) {
         if (dl.lockCount > maxSharedLockCount) {
           maxSharedLockCount = dl.lockCount;
         }
       }
     }
-    if (maxSharedLockCount >= 2) {
+    const effectiveLockCount = Math.max(maxSharedLockCount, evaluation.lockCount);
+
+    // 2. zeroEnergyVerified && effectiveLockCount >= 2 -> SHARED LOCK (N) (new)
+    if (evaluation.zeroEnergyVerified && effectiveLockCount >= 2) {
       return {
         status: {
           type: 'lozenge',
-          value: { label: `SHARED LOCK (${maxSharedLockCount})`, type: 'new' },
+          value: { label: `SHARED LOCK (${effectiveLockCount})`, type: 'new' },
         },
       };
     }
 
+    // 3. zeroEnergyVerified -> ZERO ENERGY ✓ (success)
     if (evaluation.zeroEnergyVerified) {
       return {
         status: {
@@ -2579,62 +3069,1183 @@ export class SafetyCommandService {
       };
     }
 
+    // 4. UNKNOWN_UNVERIFIED / unverified topology / (ISOLATION_LOCKED with all isolate locks applied) -> UNVERIFIED (moved)
+    const missingIsolationLocks = evaluation.missingIsolators.filter((r) => r.purpose === 'ISOLATE');
     if (
-      evaluation.effectiveState === 'ISOLATION_LOCKED' ||
-      evaluation.effectiveState === 'CLEARANCE_REQUESTED'
+      !snapshot.topology.verified ||
+      evaluation.effectiveState === 'UNKNOWN_UNVERIFIED' ||
+      (evaluation.effectiveState === 'ISOLATION_LOCKED' && missingIsolationLocks.length === 0)
     ) {
       return {
         status: {
           type: 'lozenge',
-          value: { label: 'ISOLATING', type: 'inprogress' },
+          value: { label: 'UNVERIFIED', type: 'moved' },
         },
       };
     }
 
+    // 5. Default (DRAFT, CLEARANCE_REQUESTED, or ISOLATION_LOCKED missing isolation locks) -> ISOLATING (inprogress)
     return {
       status: {
         type: 'lozenge',
-        value: { label: 'UNVERIFIED', type: 'moved' },
+        value: { label: 'ISOLATING', type: 'inprogress' },
       },
     };
   }
 
-  // --- Wave 0 Typed Stub Declarations for Moonshot RPC / Action Methods (Implemented in Wave 1B) ---
+  // --- Wave 1B Moonshot RPC / Action Methods ---
 
-  async getSiteHeadStatus(_req: GetSiteHeadStatusRequest): Promise<SiteHeadStatusResponse> {
-    throw new SafetyCommandError('INTERNAL_ERROR', 'getSiteHeadStatus pending Wave 1 implementation.');
+  async getSiteHeadStatus(req: GetSiteHeadStatusRequest): Promise<SiteHeadStatusResponse> {
+    const head = await this.store.getSiteHead(req.siteId);
+    if (!head) {
+      throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+    }
+    return {
+      siteId: req.siteId,
+      stamp: head.stamp,
+      revision: head.revision,
+      headEventHash: head.eventHash,
+      topologyHash: head.topologyHash,
+    };
   }
 
-  async getReplayFrame(_req: GetReplayFrameRequest): Promise<ReplayFramePayload> {
-    throw new SafetyCommandError('INTERNAL_ERROR', 'getReplayFrame pending Wave 1 implementation.');
+  private computeReplayDelta(
+    beforeSnapshot: SiteSnapshot | undefined,
+    beforeEvals: Record<Id, PermitEvaluation>,
+    beforeLocks: Record<Id, DeviceLockSummary>,
+    afterSnapshot: SiteSnapshot,
+    afterEvals: Record<Id, PermitEvaluation>,
+    afterLocks: Record<Id, DeviceLockSummary>,
+  ): ReplayFrameDelta {
+    const deviceChanges: ReplayFrameDelta['deviceChanges'] = [];
+    const lockCountChanges: ReplayFrameDelta['lockCountChanges'] = [];
+    const permitStateChanges: ReplayFrameDelta['permitStateChanges'] = [];
+    const residualChanges: ReplayFrameDelta['residualChanges'] = [];
+    const highlights: string[] = [];
+
+    const allDeviceIds = [
+      ...new Set([
+        ...Object.keys(beforeSnapshot?.observations ?? {}),
+        ...Object.keys(afterSnapshot.observations),
+      ]),
+    ].sort();
+
+    for (const deviceId of allDeviceIds) {
+      const bObs = beforeSnapshot?.observations[deviceId];
+      const aObs = afterSnapshot.observations[deviceId];
+      const beforePosition = bObs?.position ?? 'MISSING';
+      const afterPosition = aObs?.position ?? 'MISSING';
+      if (beforePosition !== afterPosition || bObs?.fault !== aObs?.fault) {
+        deviceChanges.push({
+          deviceId,
+          beforePosition,
+          afterPosition,
+          ...(bObs?.fault ? { beforeFault: bObs.fault } : {}),
+          ...(aObs?.fault ? { afterFault: aObs.fault } : {}),
+        });
+        if (beforeSnapshot) {
+          highlights.push(`${deviceId}: ${beforePosition} → ${afterPosition}`);
+        }
+      }
+    }
+
+    const allLockDevices = [
+      ...new Set([...Object.keys(beforeLocks), ...Object.keys(afterLocks)]),
+    ].sort();
+    for (const deviceId of allLockDevices) {
+      const beforeCount = beforeLocks[deviceId]?.lockCount ?? 0;
+      const afterCount = afterLocks[deviceId]?.lockCount ?? 0;
+      if (beforeCount !== afterCount) {
+        lockCountChanges.push({ deviceId, beforeCount, afterCount });
+        if (beforeSnapshot) {
+          const diff = afterCount - beforeCount;
+          highlights.push(
+            `${diff > 0 ? '+' : ''}${diff} padlock on ${deviceId} (${beforeCount} → ${afterCount})`,
+          );
+        }
+      }
+    }
+
+    const allPermitIds = [
+      ...new Set([
+        ...Object.keys(beforeSnapshot?.permits ?? {}),
+        ...Object.keys(afterSnapshot.permits),
+      ]),
+    ].sort();
+    for (const permitId of allPermitIds) {
+      const bPermit = beforeSnapshot?.permits[permitId];
+      const aPermit = afterSnapshot.permits[permitId];
+      const beforeState: PermitState | 'UNBOUND' = bPermit
+        ? (beforeEvals[permitId]?.effectiveState ?? bPermit.phase)
+        : 'UNBOUND';
+      const afterState: PermitState | 'UNBOUND' = aPermit
+        ? (afterEvals[permitId]?.effectiveState ?? aPermit.phase)
+        : 'UNBOUND';
+      if (beforeState !== afterState) {
+        const issueKey = aPermit?.issueKey ?? bPermit?.issueKey ?? permitId;
+        permitStateChanges.push({ permitId, issueKey, beforeState, afterState });
+        if (beforeSnapshot) {
+          highlights.push(`${issueKey}: ${beforeState} → ${afterState}`);
+        }
+      }
+    }
+
+    const residualMetaById = new Map(afterSnapshot.topology.residuals.map((r) => [r.id, r]));
+    const allResidualIds = [
+      ...new Set([
+        ...Object.keys(beforeSnapshot?.residuals ?? {}),
+        ...Object.keys(afterSnapshot.residuals),
+      ]),
+    ].sort();
+    for (const residualId of allResidualIds) {
+      const bRes = beforeSnapshot?.residuals[residualId];
+      const aRes = afterSnapshot.residuals[residualId];
+      const beforeEnergized = bRes ? bRes.energizedLatch : true;
+      const afterEnergized = aRes ? aRes.energizedLatch : true;
+      if (!beforeSnapshot || beforeEnergized !== afterEnergized) {
+        const meta = residualMetaById.get(residualId);
+        const nominal = meta ? `${meta.nominalReading} ${meta.unit}` : undefined;
+        const zero = meta ? `0.0 ${meta.unit}` : undefined;
+        const beforeReading = beforeEnergized ? nominal : zero;
+        const afterReading = afterEnergized ? nominal : zero;
+        if (beforeSnapshot) {
+          residualChanges.push({
+            residualId,
+            beforeEnergized,
+            afterEnergized,
+            beforeReading,
+            afterReading,
+          });
+          highlights.push(
+            `${residualId}: ${beforeEnergized ? (nominal ?? 'ENERGIZED') : (zero ?? '0.0')} → ${afterEnergized ? (nominal ?? 'ENERGIZED') : `${zero ?? '0.0'} ✓`}`,
+          );
+        }
+      }
+    }
+
+    if (!beforeSnapshot) {
+      highlights.push(`Genesis snapshot rev ${afterSnapshot.revision} (${allPermitIds.length} permit(s))`);
+    }
+
+    return {
+      deviceChanges,
+      lockCountChanges,
+      permitStateChanges,
+      residualChanges,
+      highlights,
+    };
   }
 
-  async analyzeN1Resilience(_req: AnalyzeN1ResilienceRequest): Promise<ResilienceReport> {
-    throw new SafetyCommandError('INTERNAL_ERROR', 'analyzeN1Resilience pending Wave 1 implementation.');
+  async getReplayFrame(req: GetReplayFrameRequest): Promise<ReplayFramePayload> {
+    if (!Number.isSafeInteger(req.sequence) || req.sequence < 1) {
+      throw new SafetyCommandError(
+        'VALIDATION_ERROR',
+        `Invalid replay sequence ${String(req.sequence)}; must be a positive integer.`,
+      );
+    }
+
+    const head = await this.store.getSiteHead(req.siteId);
+    if (!head) {
+      throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+    }
+    if (req.sequence > head.revision) {
+      throw new SafetyCommandError(
+        'NOT_FOUND',
+        `Replay sequence ${req.sequence} exceeds latest revision ${head.revision} for site ${req.siteId}`,
+      );
+    }
+
+    const event = await this.store.getEvent(req.siteId, req.sequence);
+    if (!event) {
+      throw new SafetyStoreError(
+        'CORRUPT_STORE',
+        `Missing audit event ${req.sequence} of ${head.revision} for site ${req.siteId}`,
+      );
+    }
+
+    // Fail-closed digest verification on historical manifest, topology, and all state chunks.
+    const afterSnapshot = await this.store.loadSnapshotByManifestHash(
+      req.siteId,
+      event.body.afterManifestHash,
+    );
+
+    const hasBefore =
+      req.sequence > 1 &&
+      Boolean(event.body.beforeManifestHash) &&
+      event.body.beforeManifestHash !== GENESIS_HASH;
+    const beforeSnapshot = hasBefore
+      ? await this.store.loadSnapshotByManifestHash(req.siteId, event.body.beforeManifestHash)
+      : undefined;
+
+    const frameNowIso = event.body.timestamp;
+    const rawAfterEvals = this.engine.evaluateAllPermits(afterSnapshot, { nowIso: frameNowIso });
+    const rawAfterLocks = this.engine.computeAllDeviceLocks(afterSnapshot);
+    const rawBeforeEvals = beforeSnapshot
+      ? this.engine.evaluateAllPermits(beforeSnapshot, { nowIso: frameNowIso })
+      : {};
+    const rawBeforeLocks = beforeSnapshot ? this.engine.computeAllDeviceLocks(beforeSnapshot) : {};
+
+    const rawDelta = this.computeReplayDelta(
+      beforeSnapshot,
+      rawBeforeEvals,
+      rawBeforeLocks,
+      afterSnapshot,
+      rawAfterEvals,
+      rawAfterLocks,
+    );
+
+    // Mandatory security guardrail: check caller's CURRENT asUser() Jira permissions across all permits & event keys!
+    const allIssueIdsOrKeys = new Set<string>();
+    const issueIdByKey = new Map<string, string>();
+    for (const permit of [
+      ...Object.values(afterSnapshot.permits),
+      ...Object.values(beforeSnapshot?.permits ?? {}),
+    ]) {
+      allIssueIdsOrKeys.add(permit.jiraIssueId);
+      issueIdByKey.set(permit.issueKey, permit.jiraIssueId);
+    }
+    if (event.body.issueKey) {
+      allIssueIdsOrKeys.add(issueIdByKey.get(event.body.issueKey) ?? event.body.issueKey);
+    }
+    if (Array.isArray(event.body.details?.createdIssueKeys)) {
+      for (const k of event.body.details.createdIssueKeys) {
+        if (typeof k === 'string') {
+          allIssueIdsOrKeys.add(issueIdByKey.get(k) ?? k);
+        }
+      }
+    }
+
+    const liveIssues =
+      allIssueIdsOrKeys.size > 0
+        ? await this.jira.bulkFetchLiveIssues([...allIssueIdsOrKeys])
+        : {};
+
+    const historicalHead: SiteHeadRecord = {
+      stamp: afterSnapshot.stamp,
+      revision: head.revision,
+      manifestHash: event.body.afterManifestHash,
+      eventHash: event.eventHash,
+      topologyHash: afterSnapshot.topologyHash,
+      projectKey: afterSnapshot.projectKey,
+      isExample: afterSnapshot.isExample,
+    };
+
+    const redactedSiteView = await this.buildSiteView(
+      afterSnapshot,
+      historicalHead,
+      liveIssues,
+      { nowIso: frameNowIso, recentEvents: [event] },
+    );
+
+    // Collect every restricted Jira key referenced in afterSnapshot, beforeSnapshot, or event body.
+    const candidateKeys = new Set<string>(issueIdByKey.keys());
+    if (event.body.issueKey) candidateKeys.add(event.body.issueKey);
+    if (Array.isArray(event.body.details?.createdIssueKeys)) {
+      for (const k of event.body.details.createdIssueKeys) {
+        if (typeof k === 'string') candidateKeys.add(k);
+      }
+    }
+    const restrictedKeys = [...candidateKeys].filter((key) => {
+      const id = issueIdByKey.get(key);
+      const status = liveIssues[id ?? key];
+      return !status?.accessible || (id ? status.issueId !== id : status.issueKey !== key);
+    });
+    const restrictedKeySet = new Set(restrictedKeys);
+
+    const [redactedEvent] = redactAuditEvents([event], restrictedKeys);
+
+    const aliasMap = new Map(
+      [...restrictedKeySet]
+        .sort((a, b) => b.length - a.length || a.localeCompare(b))
+        .map((k, idx) => [k, `restricted-${idx + 1}`]),
+    );
+    const maskId = (val: string): string => {
+      let out = val;
+      for (const [k, alias] of aliasMap.entries()) {
+        out = out.split(k).join(alias);
+      }
+      return out;
+    };
+    const sanitizeHighlight = (text: string): string => {
+      let out = text;
+      for (const k of restrictedKeys) {
+        if (k) out = out.split(k).join(REDACTED_ISSUE_LABEL);
+      }
+      return out;
+    };
+
+    const redactedDelta: ReplayFrameDelta = {
+      ...rawDelta,
+      permitStateChanges: rawDelta.permitStateChanges.map((change) =>
+        restrictedKeySet.has(change.issueKey)
+          ? {
+              ...change,
+              permitId: maskId(change.permitId),
+              issueKey: REDACTED_ISSUE_LABEL,
+            }
+          : change,
+      ),
+      highlights: rawDelta.highlights.map(sanitizeHighlight),
+    };
+
+    return {
+      siteId: req.siteId,
+      sequence: req.sequence,
+      totalEvents: head.revision,
+      event: redactedEvent,
+      beforeManifestHash: event.body.beforeManifestHash,
+      afterManifestHash: event.body.afterManifestHash,
+      manifestVerified: true,
+      snapshot: redactedSiteView.snapshot,
+      observedReachability: redactedSiteView.observedReachability,
+      proofReachability: redactedSiteView.proofReachability,
+      permitEvaluations: redactedSiteView.permitEvaluations,
+      deviceLocks: redactedSiteView.deviceLocks,
+      simopsPlan: redactedSiteView.simopsPlan,
+      delta: redactedDelta,
+      liveJiraIssues: redactedSiteView.liveJiraIssues,
+      stagedDrafts: redactedSiteView.stagedDrafts,
+      headEventHash: event.eventHash,
+      eventCount: head.revision,
+      activeDriftAlerts: redactedSiteView.activeDriftAlerts,
+    };
   }
 
-  async generateSwitchingRunbook(_req: GenerateSwitchingRunbookRequest): Promise<SwitchingRunbook> {
-    throw new SafetyCommandError('INTERNAL_ERROR', 'generateSwitchingRunbook pending Wave 1 implementation.');
+  async analyzeN1Resilience(req: AnalyzeN1ResilienceRequest): Promise<ResilienceReport> {
+    const loaded = await this.store.loadSiteSnapshot(req.siteId);
+    if (!loaded) {
+      throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+    }
+
+    const analyzer = this.engine.analyzeN1Resilience ?? analyzeN1Resilience;
+    const rawReport = analyzer(loaded.snapshot, {
+      nowIso: this.nowIso(),
+      includeDeviceIds: req.includeDeviceIds,
+    });
+
+    const permitIssueIds = Object.values(loaded.snapshot.permits).map((p) => p.jiraIssueId);
+    const liveIssues =
+      permitIssueIds.length > 0 ? await this.jira.bulkFetchLiveIssues(permitIssueIds) : {};
+
+    return redactResilienceReportForUser(rawReport, liveIssues, loaded.snapshot);
   }
 
-  async operateUnlockedDevice(_req: OperateUnlockedDeviceRequest): Promise<SiteViewPayload> {
-    throw new SafetyCommandError('INTERNAL_ERROR', 'operateUnlockedDevice pending Wave 1 implementation.');
+  async generateSwitchingRunbook(req: GenerateSwitchingRunbookRequest): Promise<SwitchingRunbook> {
+    const loaded = await this.store.loadSiteSnapshot(req.siteId);
+    if (!loaded) {
+      throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+    }
+
+    const targetNode = loaded.snapshot.topology.nodes.find((n) => n.id === req.targetNodeId);
+    if (!targetNode) {
+      throw new SafetyCommandError(
+        'NOT_FOUND',
+        `Equipment node ${req.targetNodeId} not found in site ${req.siteId}`,
+      );
+    }
+
+    if (req.permitId) {
+      const permit = loaded.snapshot.permits[req.permitId];
+      if (!permit) {
+        throw new SafetyCommandError('NOT_FOUND', `Permit ${req.permitId} not found`);
+      }
+      await this.requirePermitAccess(permit);
+    }
+
+    const composer = this.engine.composeSwitchingRunbook ?? composeSwitchingRunbook;
+    const rawRunbook = composer(loaded.snapshot, req.targetNodeId, req.mode ?? 'BOTH', {
+      nowIso: this.nowIso(),
+      permitId: req.permitId,
+      includeLiveDeadLive: true,
+    });
+
+    const permitIssueIds = Object.values(loaded.snapshot.permits).map((p) => p.jiraIssueId);
+    const liveIssues =
+      permitIssueIds.length > 0 ? await this.jira.bulkFetchLiveIssues(permitIssueIds) : {};
+
+    return redactSwitchingRunbookForUser(rawRunbook, liveIssues, loaded.snapshot);
   }
 
-  async saveNodeLayout(_req: SaveNodeLayoutRequest): Promise<SiteViewPayload> {
-    throw new SafetyCommandError('INTERNAL_ERROR', 'saveNodeLayout pending Wave 1 implementation.');
+  async operateUnlockedDevice(req: OperateUnlockedDeviceRequest): Promise<SiteViewPayload> {
+    const currentUser = await this.jira.getCurrentUser();
+    const requestHash = hashCanonical({
+      op: 'operateUnlockedDevice',
+      siteId: req.siteId,
+      deviceId: req.deviceId,
+      desiredPosition: req.desiredPosition,
+      actor: currentUser.accountId,
+    });
+    const replay = await this.checkIdempotentReplay(req.siteId, req.commandId, requestHash);
+    if (replay.replayed) {
+      const latest = await this.store.loadSiteSnapshot(req.siteId);
+      if (!latest) throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+      return this.buildSiteView(latest.snapshot, latest.head);
+    }
+
+    const loaded = await this.store.loadSiteSnapshot(req.siteId);
+    if (!loaded) {
+      throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+    }
+
+    return this.executeSafeSwitchActions(
+      loaded.snapshot,
+      [{ deviceId: req.deviceId, desiredPosition: req.desiredPosition }],
+      currentUser,
+      req.commandId,
+      req.expectedStamp,
+      requestHash,
+    );
   }
 
-  async reverifyPermitsForTopology(_req: ReverifyPermitsForTopologyRequest): Promise<SiteViewPayload> {
-    throw new SafetyCommandError('INTERNAL_ERROR', 'reverifyPermitsForTopology pending Wave 1 implementation.');
+  async saveNodeLayout(req: SaveNodeLayoutRequest): Promise<SiteViewPayload> {
+    const currentUser = await this.jira.getCurrentUser();
+    const requestHash = hashCanonical({
+      op: 'saveNodeLayout',
+      siteId: req.siteId,
+      nodeLayouts: req.nodeLayouts,
+      zoneBounds: req.zoneBounds ?? {},
+      actor: currentUser.accountId,
+    });
+    const replay = await this.checkIdempotentReplay(req.siteId, req.commandId, requestHash);
+    if (replay.replayed) {
+      const latest = await this.store.loadSiteSnapshot(req.siteId);
+      if (!latest) throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+      return this.buildSiteView(latest.snapshot, latest.head);
+    }
+
+    const loaded = await this.store.loadSiteSnapshot(req.siteId);
+    if (!loaded) {
+      throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+    }
+    const { snapshot } = loaded;
+    const nextSnapshot = structuredClone(snapshot);
+    const nodeById = new Map(nextSnapshot.topology.nodes.map((n) => [n.id, n]));
+    const zoneById = new Map(nextSnapshot.topology.zones.map((z) => [z.id, z]));
+
+    const movedNodeIds: Id[] = [];
+    for (const [nodeId, coord] of Object.entries(req.nodeLayouts ?? {})) {
+      const node = nodeById.get(nodeId);
+      if (!node) {
+        throw new SafetyCommandError(
+          'VALIDATION_ERROR',
+          `Node ${nodeId} not found in site ${req.siteId} topology`,
+        );
+      }
+      if (!coord || !Number.isFinite(coord.x) || !Number.isFinite(coord.y)) {
+        throw new SafetyCommandError(
+          'VALIDATION_ERROR',
+          `Invalid layout coordinates for node ${nodeId}`,
+        );
+      }
+      node.layout = { x: Math.round(coord.x), y: Math.round(coord.y) };
+      movedNodeIds.push(nodeId);
+    }
+
+    const movedZoneIds: Id[] = [];
+    for (const [zoneId, bounds] of Object.entries(req.zoneBounds ?? {})) {
+      const zone = zoneById.get(zoneId);
+      if (!zone) {
+        throw new SafetyCommandError(
+          'VALIDATION_ERROR',
+          `Zone ${zoneId} not found in site ${req.siteId} topology`,
+        );
+      }
+      if (
+        !bounds ||
+        !Number.isFinite(bounds.x) ||
+        !Number.isFinite(bounds.y) ||
+        !Number.isFinite(bounds.width) ||
+        !Number.isFinite(bounds.height) ||
+        bounds.width <= 0 ||
+        bounds.height <= 0
+      ) {
+        throw new SafetyCommandError(
+          'VALIDATION_ERROR',
+          `Invalid bounds for zone ${zoneId}`,
+        );
+      }
+      zone.bounds = {
+        x: Math.round(bounds.x),
+        y: Math.round(bounds.y),
+        width: Math.round(bounds.width),
+        height: Math.round(bounds.height),
+      };
+      movedZoneIds.push(zoneId);
+    }
+
+    if (movedNodeIds.length === 0 && movedZoneIds.length === 0) {
+      throw new SafetyCommandError(
+        'VALIDATION_ERROR',
+        'Must supply at least one nodeLayouts or zoneBounds update.',
+      );
+    }
+
+    // Visual-only update: logical topologyHash MUST remain identical so active ZERO_ENERGY_VERIFIED permits stay intact.
+    const logicalHash = this.engine.computeTopologyHash(nextSnapshot.topology);
+    if (logicalHash !== snapshot.topologyHash) {
+      throw new SafetyCommandError(
+        'VALIDATION_ERROR',
+        'Layout update unexpectedly altered logical topologyHash.',
+      );
+    }
+    nextSnapshot.topologyHash = snapshot.topologyHash;
+
+    const ts = this.nowIso();
+    await this.store.commitSiteCommand({
+      siteId: req.siteId,
+      commandId: req.commandId,
+      requestHash,
+      expectedStamp: req.expectedStamp,
+      nextSnapshot,
+      eventDraft: {
+        siteId: req.siteId,
+        actor: currentUser.accountId,
+        actorDisplayName: currentUser.displayName,
+        commandId: req.commandId,
+        eventType: 'LAYOUT_UPDATED',
+        topologyHash: nextSnapshot.topologyHash,
+        evidenceHashes: [hashCanonical({ nodeLayouts: req.nodeLayouts, zoneBounds: req.zoneBounds ?? {} })],
+        summary: `${currentUser.displayName} updated schematic layout for ${movedNodeIds.length} node(s)${movedZoneIds.length > 0 ? ` and ${movedZoneIds.length} zone(s)` : ''} (logical topologyHash preserved)`,
+        details: { movedNodeIds: movedNodeIds.sort(), movedZoneIds: movedZoneIds.sort() },
+        timestamp: ts,
+      },
+    });
+
+    const latest = (await this.store.loadSiteSnapshot(req.siteId))!;
+    return this.buildSiteView(latest.snapshot, latest.head);
   }
 
-  async performShiftHandover(_req: PerformShiftHandoverRequest): Promise<SiteViewPayload> {
-    throw new SafetyCommandError('INTERNAL_ERROR', 'performShiftHandover pending Wave 1 implementation.');
+  async reverifyPermitsForTopology(req: ReverifyPermitsForTopologyRequest): Promise<SiteViewPayload> {
+    const currentUser = await this.jira.getCurrentUser();
+    const sortedPermitIds = req.permitIds ? [...new Set(req.permitIds)].sort() : [];
+    const requestHash = hashCanonical({
+      op: 'reverifyPermitsForTopology',
+      siteId: req.siteId,
+      permitIds: sortedPermitIds,
+      rationale: req.rationale ?? '',
+      actor: currentUser.accountId,
+    });
+    const replay = await this.checkIdempotentReplay(req.siteId, req.commandId, requestHash);
+    if (replay.replayed) {
+      const latest = await this.store.loadSiteSnapshot(req.siteId);
+      if (!latest) throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+      return this.buildSiteView(latest.snapshot, latest.head);
+    }
+
+    const loaded = await this.store.loadSiteSnapshot(req.siteId);
+    if (!loaded) {
+      throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+    }
+    const { snapshot } = loaded;
+    if (!snapshot.topology.verified) {
+      throw new SafetyCommandError(
+        'GUARD_BLOCKED',
+        'Cannot re-baseline permits while facility topology is unverified — mark topology verified first.',
+      );
+    }
+
+    const candidatePermits =
+      sortedPermitIds.length > 0
+        ? sortedPermitIds.map((pid) => {
+            const p = snapshot.permits[pid];
+            if (!p) throw new SafetyCommandError('NOT_FOUND', `Permit ${pid} not found`);
+            return p;
+          })
+        : Object.values(snapshot.permits).filter((p) => p.phase !== 'RESTORED');
+
+    if (candidatePermits.length === 0) {
+      throw new SafetyCommandError('VALIDATION_ERROR', 'No active permits available to re-baseline.');
+    }
+
+    const liveMap = await this.jira.bulkFetchLiveIssues(candidatePermits.map((p) => p.jiraIssueId));
+    for (const permit of candidatePermits) {
+      const live = liveMap[permit.jiraIssueId];
+      if (!live?.accessible || live.issueId !== permit.jiraIssueId) {
+        throw new SafetyCommandError(
+          'FORBIDDEN',
+          'Cannot re-baseline permits containing a restricted Jira issue.',
+        );
+      }
+    }
+
+    const ts = this.nowIso();
+    const nextSnapshot = structuredClone(snapshot);
+    const nodeMap = new Map(nextSnapshot.topology.nodes.map((n) => [n.id, n]));
+    const basePortRefs = new Set<string>();
+    for (const node of nextSnapshot.topology.nodes) {
+      for (const port of node.ports) {
+        basePortRefs.add(`${node.id}.${port.id}`);
+      }
+    }
+
+    const rebaselinedPermitIds: Id[] = [];
+    const epochBumpedPermitIds: Id[] = [];
+    const blockedPermitIds: Id[] = [];
+
+    for (const origPermit of candidatePermits) {
+      if (origPermit.phase === 'RESTORED') continue;
+      const nextPermit = nextSnapshot.permits[origPermit.id];
+      const targetNode = nodeMap.get(nextPermit.scope.targetNodeId);
+      const protectedPortKeys = nextPermit.scope.protectedPorts.map(portKey);
+      if (
+        !targetNode ||
+        protectedPortKeys.length === 0 ||
+        protectedPortKeys.some((pk) => !basePortRefs.has(pk))
+      ) {
+        blockedPermitIds.push(origPermit.id);
+        continue;
+      }
+
+      // Trial-rebind this permit to the verified topologyHash and evaluate against Gproof.
+      const prevTopologyHash = nextPermit.topologyHash;
+      const prevHolds = [...nextPermit.holds];
+      nextPermit.topologyHash = nextSnapshot.topologyHash;
+      nextPermit.holds = nextPermit.holds.filter((h) => h !== 'UNKNOWN_UNVERIFIED');
+
+      const trialEval = this.engine.evaluatePermit(nextSnapshot, nextPermit.id, { nowIso: ts });
+      const missingIsolateLocks = trialEval.missingIsolators.filter((r) => r.purpose === 'ISOLATE');
+      const isProtected = nextPermit.phase !== 'DRAFT';
+
+      if (
+        trialEval.backfeedCount > 0 ||
+        nextPermit.holds.includes('BACKFEED_BLOCKED') ||
+        (isProtected && missingIsolateLocks.length > 0)
+      ) {
+        // Unsafe under the new topology — keep original topologyHash & holds intact!
+        nextPermit.topologyHash = prevTopologyHash;
+        nextPermit.holds = prevHolds;
+        blockedPermitIds.push(origPermit.id);
+        continue;
+      }
+
+      // Recompute Gproof AFTER updating nextPermit.topologyHash so locked valves/breakers on this permit are respected!
+      const permitProofGraph = expandGraph(nextSnapshot, 'PROOF');
+      // Check whether this permit's exposed residuals or mandatory isolator topology actually changed.
+      const currentResidualIds = new Set(nextPermit.scope.residualIds);
+      const exposedResidualsNow = new Set<Id>();
+      for (const residual of nextSnapshot.topology.residuals) {
+        const reached = flood(permitProofGraph, [portKey(residual.reservoir)]);
+        if (
+          protectedPortKeys.some((pk) => reached.has(pk)) ||
+          residual.exposedPorts.some((ep) => protectedPortKeys.includes(portKey(ep)))
+        ) {
+          exposedResidualsNow.add(residual.id);
+        }
+      }
+      const newResidualsAppeared = [...exposedResidualsNow].some((rid) => !currentResidualIds.has(rid));
+      const existingPortIds = new Set(targetNode.ports.map((p) => p.id));
+      const newTargetPortsAppeared = targetNode.ports.some(
+        (p) => !nextPermit.scope.protectedPorts.some((pp) => pp.nodeId === targetNode.id && pp.portId === p.id),
+      );
+      const mandatoryCutMissingFromTopology = nextPermit.scope.mandatoryDeviceIds.some((devId) => {
+        const n = nodeMap.get(devId);
+        return !n || !n.device || !n.device.approvedIsolationDevice;
+      });
+      const cutOrScopeChanged =
+        newResidualsAppeared ||
+        newTargetPortsAppeared ||
+        mandatoryCutMissingFromTopology ||
+        nextPermit.scope.protectedPorts.some((pp) => pp.nodeId === targetNode.id && !existingPortIds.has(pp.portId));
+
+      if (cutOrScopeChanged) {
+        nextPermit.isolationEpoch += 1;
+        nextPermit.scope.residualIds = [...new Set([...nextPermit.scope.residualIds, ...exposedResidualsNow])].sort();
+        for (const rid of exposedResidualsNow) {
+          if (!currentResidualIds.has(rid)) {
+            nextSnapshot.residuals[rid] = {
+              residualId: rid,
+              energizedLatch: true,
+              dischargeEpoch: nextPermit.isolationEpoch,
+            };
+          }
+        }
+        epochBumpedPermitIds.push(nextPermit.id);
+      } else {
+        // Permit's upstream cut-set and exposed ports/residuals are unchanged:
+        // carry forward topologyHash on its valid current-epoch meter readings so unaffected verified permits stay verified!
+        const permitMeterIds = new Set(nextPermit.scope.requiredMeterIds);
+        for (const meterId of permitMeterIds) {
+          const readings = nextSnapshot.meters[meterId];
+          if (!readings) continue;
+          for (const entry of readings) {
+            const belongsToPermit =
+              'permitId' in entry && entry.permitId !== undefined
+                ? entry.permitId === nextPermit.id
+                : true;
+            if (
+              belongsToPermit &&
+              entry.isolationEpoch === nextPermit.isolationEpoch &&
+              entry.topologyHash === prevTopologyHash
+            ) {
+              entry.topologyHash = nextSnapshot.topologyHash;
+            }
+          }
+        }
+      }
+
+      nextPermit.revision += 1;
+      rebaselinedPermitIds.push(nextPermit.id);
+    }
+
+    if (rebaselinedPermitIds.length === 0) {
+      throw new SafetyCommandError(
+        'GUARD_BLOCKED',
+        `No permits could be safely re-baselined onto verified topology rev ${snapshot.topology.revision}; blocked permit(s): [${blockedPermitIds.join(', ')}]`,
+        { blockedPermitIds },
+      );
+    }
+
+    const commitResult = await this.store.commitSiteCommand({
+      siteId: req.siteId,
+      commandId: req.commandId,
+      requestHash,
+      expectedStamp: req.expectedStamp,
+      nextSnapshot,
+      eventDraft: {
+        siteId: req.siteId,
+        actor: currentUser.accountId,
+        actorDisplayName: currentUser.displayName,
+        commandId: req.commandId,
+        eventType: 'TOPOLOGY_REBASELINED',
+        topologyHash: nextSnapshot.topologyHash,
+        evidenceHashes: [
+          hashCanonical({
+            topologyHash: nextSnapshot.topologyHash,
+            rebaselinedPermitIds,
+            epochBumpedPermitIds,
+            blockedPermitIds,
+          }),
+        ],
+        summary: `${currentUser.displayName} re-baselined ${rebaselinedPermitIds.length} permit(s) onto verified topology rev ${nextSnapshot.topology.revision}${epochBumpedPermitIds.length > 0 ? ` (${epochBumpedPermitIds.length} epoch-bumped)` : ''}${blockedPermitIds.length > 0 ? `; ${blockedPermitIds.length} remain blocked` : ''}`,
+        details: {
+          rebaselinedPermitIds,
+          epochBumpedPermitIds,
+          blockedPermitIds,
+          rationale: req.rationale?.trim() || 'Audited topology re-baseline verification',
+        },
+        timestamp: ts,
+      },
+      outboxPayload: { op: 'reverifyPermitsForTopology', permitIds: rebaselinedPermitIds },
+    });
+
+    const latest = (await this.store.loadSiteSnapshot(req.siteId))!;
+    if (!commitResult.replayed) {
+      await this.syncJqlAndProjections(
+        latest.snapshot,
+        latest.head,
+        req.commandId,
+        rebaselinedPermitIds,
+      );
+    }
+    return this.buildSiteView(latest.snapshot, latest.head);
   }
 
-  async emergencyRemoveLock(_req: EmergencyRemoveLockRequest): Promise<SiteViewPayload> {
-    throw new SafetyCommandError('INTERNAL_ERROR', 'emergencyRemoveLock pending Wave 1 implementation.');
+  async performShiftHandover(req: PerformShiftHandoverRequest): Promise<SiteViewPayload> {
+    const currentUser = await this.jira.getCurrentUser();
+    const incomingAccountId = req.incomingAccountId?.trim() ?? '';
+    const incomingDisplayName = req.incomingDisplayName?.trim() ?? '';
+    const handoverNotes = req.handoverNotes?.trim() ?? '';
+
+    if (!incomingAccountId || !incomingDisplayName) {
+      throw new SafetyCommandError(
+        'VALIDATION_ERROR',
+        'incomingAccountId and incomingDisplayName are required for OSHA 1910.147(f)(4) shift handover.',
+      );
+    }
+
+    const requestHash = hashCanonical({
+      op: 'performShiftHandover',
+      siteId: req.siteId,
+      permitId: req.permitId,
+      outgoingAccountId: currentUser.accountId,
+      incomingAccountId,
+      incomingDisplayName,
+      incomingLockSerial: req.incomingLockSerial?.trim() ?? '',
+      handoverNotes,
+      deviceIds: req.deviceIds ? [...new Set(req.deviceIds)].sort() : [],
+    });
+    const replay = await this.checkIdempotentReplay(req.siteId, req.commandId, requestHash);
+    if (replay.replayed) {
+      const latest = await this.store.loadSiteSnapshot(req.siteId);
+      if (!latest) throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+      return this.buildSiteView(latest.snapshot, latest.head);
+    }
+
+    if (incomingAccountId === currentUser.accountId) {
+      throw new SafetyCommandError(
+        'GUARD_BLOCKED',
+        'Incoming worker must differ from outgoing lock holder for OSHA 1910.147(f)(4) shift handover.',
+      );
+    }
+
+    const loaded = await this.store.loadSiteSnapshot(req.siteId);
+    if (!loaded) {
+      throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+    }
+    const { snapshot, head } = loaded;
+    const permit = snapshot.permits[req.permitId];
+    if (!permit) {
+      throw new SafetyCommandError('NOT_FOUND', `Permit ${req.permitId} not found`);
+    }
+    await this.requirePermitAccess(permit);
+
+    if (permit.phase === 'RESTORED') {
+      throw new SafetyCommandError(
+        'GUARD_BLOCKED',
+        `Cannot perform shift handover on already RESTORED permit ${permit.issueKey}.`,
+      );
+    }
+
+    const filterDeviceSet = req.deviceIds?.length ? new Set(req.deviceIds) : undefined;
+    const outgoingClaims = activeClaims(snapshot).filter((c) => {
+      if (c.permitId !== permit.id) return false;
+      const pl = snapshot.personalLocks[c.personalLockId];
+      if (!pl || pl.holderAccountId !== currentUser.accountId) return false;
+      if (filterDeviceSet) {
+        const el = snapshot.equipmentLocks[c.equipmentLockId];
+        if (!el || !filterDeviceSet.has(el.deviceId)) return false;
+      }
+      return true;
+    });
+
+    if (outgoingClaims.length === 0) {
+      throw new SafetyCommandError(
+        'GUARD_BLOCKED',
+        `Caller ${currentUser.displayName} holds no active personal lock claims on ${permit.issueKey} to hand over.`,
+      );
+    }
+
+    const ts = this.nowIso();
+    const nextSnapshot = structuredClone(snapshot);
+    const nextPermit = nextSnapshot.permits[permit.id];
+    const affectedDeviceIds = new Set<Id>();
+    const outgoingPersonalLockIds = new Set<Id>();
+    let incomingSerialUsed = '';
+
+    // Step 1 (Atomic Zero-Gap OSHA 1910.147(f)(4) — Apply incoming lock FIRST: N -> N+1):
+    for (const oc of outgoingClaims) {
+      const eqLock = nextSnapshot.equipmentLocks[oc.equipmentLockId];
+      if (!eqLock || eqLock.removedAt) continue;
+      affectedDeviceIds.add(eqLock.deviceId);
+      outgoingPersonalLockIds.add(oc.personalLockId);
+
+      const lockbox = nextSnapshot.lockboxes[eqLock.boxId];
+      let incomingLock = Object.values(nextSnapshot.personalLocks).find(
+        (pl) => !pl.removedAt && pl.holderAccountId === incomingAccountId && pl.boxId === eqLock.boxId,
+      );
+      if (!incomingLock) {
+        const serial =
+          req.incomingLockSerial?.trim() ||
+          `ZE-${hashCanonical(`${req.siteId}:${incomingAccountId}`).slice(0, 6).toUpperCase()}`;
+        const baseId = `PL-${incomingAccountId}-${eqLock.boxId}`;
+        const lockId = nextSnapshot.personalLocks[baseId] ? `${baseId}-r${head.revision + 1}` : baseId;
+        incomingLock = {
+          id: lockId,
+          serial,
+          holderAccountId: incomingAccountId,
+          holderDisplayName: incomingDisplayName,
+          boxId: eqLock.boxId,
+          appliedAt: ts,
+        };
+        nextSnapshot.personalLocks[incomingLock.id] = incomingLock;
+        if (lockbox && !lockbox.personalLockIds.includes(incomingLock.id)) {
+          lockbox.personalLockIds.push(incomingLock.id);
+        }
+      }
+      if (!incomingSerialUsed) incomingSerialUsed = incomingLock.serial;
+
+      const existingIncomingClaim = Object.values(nextSnapshot.claims).find(
+        (c) =>
+          !c.releasedAt &&
+          c.permitId === permit.id &&
+          c.equipmentLockId === eqLock.id &&
+          c.personalLockId === incomingLock!.id,
+      );
+      if (!existingIncomingClaim) {
+        const baseClaimId = `CLM-${permit.id}-${eqLock.id}-${incomingLock.id}`;
+        const claimId = nextSnapshot.claims[baseClaimId]
+          ? `${baseClaimId}-r${head.revision + 1}`
+          : baseClaimId;
+        nextSnapshot.claims[claimId] = {
+          id: claimId,
+          permitId: permit.id,
+          equipmentLockId: eqLock.id,
+          personalLockId: incomingLock.id,
+          workerAccountId: incomingAccountId,
+        };
+      }
+    }
+
+    // Verify mid-swap overlap before releasing outgoing worker's claims (lockCount never drops to 0).
+    const deviceIdsList = [...affectedDeviceIds].sort();
+    for (const devId of deviceIdsList) {
+      const midSummary = this.engine.computeDeviceLockSummary(nextSnapshot, devId);
+      if (midSummary.lockCount < 2) {
+        throw new SafetyCommandError(
+          'GUARD_BLOCKED',
+          `Zero-gap handover overlap invariant failed on ${devId} (mid-swap lockCount=${midSummary.lockCount}).`,
+        );
+      }
+    }
+
+    // Step 2 (Release outgoing worker's claims SECOND: N+1 -> N):
+    for (const oc of outgoingClaims) {
+      const claim = nextSnapshot.claims[oc.id];
+      if (claim && !claim.releasedAt) {
+        claim.releasedAt = ts;
+      }
+    }
+    for (const outPlId of outgoingPersonalLockIds) {
+      const pl = nextSnapshot.personalLocks[outPlId];
+      if (!pl || pl.removedAt) continue;
+      const stillReferenced = Object.values(nextSnapshot.claims).some(
+        (c) => !c.releasedAt && c.personalLockId === outPlId,
+      );
+      if (!stillReferenced) {
+        pl.removedAt = ts;
+        pl.removedReason = 'SHIFT_HANDOVER';
+      }
+    }
+
+    // Step 3 (Verify post-swap zero-gap protection: lockCount >= 1 on every handed-over device):
+    for (const devId of deviceIdsList) {
+      const postSummary = this.engine.computeDeviceLockSummary(nextSnapshot, devId);
+      if (postSummary.lockCount < 1) {
+        throw new SafetyCommandError(
+          'GUARD_BLOCKED',
+          `Post-handover zero-gap protection failed on ${devId} (lockCount=${postSummary.lockCount}).`,
+        );
+      }
+    }
+
+    if (!nextPermit.authorizedWorkerIds.includes(incomingAccountId)) {
+      nextPermit.authorizedWorkerIds.push(incomingAccountId);
+    }
+
+    const handoverRecord: ShiftHandoverRecord = {
+      id: `HO-${permit.id}-${req.commandId}`,
+      siteId: req.siteId,
+      permitId: permit.id,
+      issueKey: permit.issueKey,
+      outgoingAccountId: currentUser.accountId,
+      outgoingDisplayName: currentUser.displayName,
+      incomingAccountId,
+      incomingDisplayName,
+      incomingLockSerial: incomingSerialUsed,
+      deviceIds: deviceIdsList,
+      handoverNotes,
+      completedAt: ts,
+      zeroGapProven: true,
+    };
+    nextPermit.handoverHistory = [...(nextPermit.handoverHistory ?? []), handoverRecord];
+    nextPermit.revision += 1;
+
+    const permitIds = permitsAffectedByLocks(snapshot, nextSnapshot, permit.id, deviceIdsList);
+    const commitResult = await this.store.commitSiteCommand({
+      siteId: req.siteId,
+      commandId: req.commandId,
+      requestHash,
+      expectedStamp: req.expectedStamp,
+      nextSnapshot,
+      eventDraft: {
+        siteId: req.siteId,
+        actor: currentUser.accountId,
+        actorDisplayName: currentUser.displayName,
+        commandId: req.commandId,
+        eventType: 'SHIFT_HANDOVER_COMPLETED',
+        issueKey: permit.issueKey,
+        equipmentId: permit.scope.targetNodeId,
+        topologyHash: nextSnapshot.topologyHash,
+        evidenceHashes: [hashCanonical(handoverRecord)],
+        summary: `OSHA 1910.147(f)(4) zero-gap shift handover on ${permit.issueKey}: ${currentUser.displayName} → ${incomingDisplayName} (${incomingSerialUsed}) across [${deviceIdsList.join(', ')}]`,
+        details: {
+          handoverId: handoverRecord.id,
+          outgoingAccountId: currentUser.accountId,
+          incomingAccountId,
+          incomingLockSerial: incomingSerialUsed,
+          deviceIds: deviceIdsList,
+          zeroGapProven: true,
+        },
+        timestamp: ts,
+      },
+      outboxPayload: { op: 'performShiftHandover', permitIds },
+    });
+
+    const latest = (await this.store.loadSiteSnapshot(req.siteId))!;
+    if (!commitResult.replayed) {
+      await this.syncJqlAndProjections(latest.snapshot, latest.head, req.commandId, permitIds);
+    }
+    return this.buildSiteView(latest.snapshot, latest.head);
+  }
+
+  async emergencyRemoveLock(req: EmergencyRemoveLockRequest): Promise<SiteViewPayload> {
+    const currentUser = await this.jira.getCurrentUser();
+    const requestHash = hashCanonical({
+      op: 'emergencyRemoveLock',
+      siteId: req.siteId,
+      permitId: req.permitId,
+      personalLockId: req.personalLockId,
+      verifiedOffSite: req.verifiedOffSite,
+      contactAttemptLog: req.contactAttemptLog ?? '',
+      returnToWorkNotificationHold: req.returnToWorkNotificationHold,
+      witnessName: req.witnessName ?? '',
+      supervisorAccountId: currentUser.accountId,
+    });
+    const replay = await this.checkIdempotentReplay(req.siteId, req.commandId, requestHash);
+    if (replay.replayed) {
+      const latest = await this.store.loadSiteSnapshot(req.siteId);
+      if (!latest) throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+      return this.buildSiteView(latest.snapshot, latest.head);
+    }
+
+    const loaded = await this.store.loadSiteSnapshot(req.siteId);
+    if (!loaded) {
+      throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
+    }
+    const { snapshot } = loaded;
+    const permit = snapshot.permits[req.permitId];
+    if (!permit) {
+      throw new SafetyCommandError('NOT_FOUND', `Permit ${req.permitId} not found`);
+    }
+    await this.requirePermitAccess(permit);
+
+    // OSHA 29 CFR 1910.147(e)(3) Statutory Exception Guards:
+    if (permit.phase === 'WORK_ACTIVE') {
+      throw new SafetyCommandError(
+        'GUARD_BLOCKED',
+        `Cannot execute OSHA 1910.147(e)(3) emergency lock removal while permit ${permit.issueKey} is WORK_ACTIVE — transition to CLEARANCE_REQUESTED first.`,
+      );
+    }
+    if (req.verifiedOffSite !== true) {
+      throw new SafetyCommandError(
+        'GUARD_BLOCKED',
+        'OSHA 1910.147(e)(3)(i) requires employer verification that the absent employee is not at the facility (verifiedOffSite must be true).',
+      );
+    }
+    if (!req.contactAttemptLog || !req.contactAttemptLog.trim()) {
+      throw new SafetyCommandError(
+        'GUARD_BLOCKED',
+        'OSHA 1910.147(e)(3)(ii) requires a non-empty contactAttemptLog documenting reasonable efforts to inform the absent worker.',
+      );
+    }
+    if (!req.witnessName || !req.witnessName.trim()) {
+      throw new SafetyCommandError(
+        'GUARD_BLOCKED',
+        'OSHA 1910.147(e)(3) emergency lock removal requires a named supervisor/safety witnessName.',
+      );
+    }
+    if (req.returnToWorkNotificationHold !== true) {
+      throw new SafetyCommandError(
+        'GUARD_BLOCKED',
+        'OSHA 1910.147(e)(3)(iii) requires returnToWorkNotificationHold === true so the absent worker is notified before resuming work.',
+      );
+    }
+
+    const targetLock = snapshot.personalLocks[req.personalLockId];
+    if (!targetLock) {
+      throw new SafetyCommandError('NOT_FOUND', `Personal lock ${req.personalLockId} not found`);
+    }
+    if (targetLock.removedAt) {
+      throw new SafetyCommandError(
+        'GUARD_BLOCKED',
+        `Personal lock ${targetLock.serial} was already removed at ${targetLock.removedAt}.`,
+      );
+    }
+
+    const matchingClaims = activeClaims(snapshot).filter(
+      (c) => c.permitId === permit.id && c.personalLockId === targetLock.id,
+    );
+    if (matchingClaims.length === 0) {
+      throw new SafetyCommandError(
+        'GUARD_BLOCKED',
+        `Personal lock ${targetLock.serial} has no active protection claims on permit ${permit.issueKey}.`,
+      );
+    }
+
+    const ts = this.nowIso();
+    const nextSnapshot = structuredClone(snapshot);
+    const releasedDeviceIds: Id[] = [];
+    for (const c of matchingClaims) {
+      const nextClaim = nextSnapshot.claims[c.id];
+      if (nextClaim && !nextClaim.releasedAt) {
+        nextClaim.releasedAt = ts;
+        const eq = nextSnapshot.equipmentLocks[nextClaim.equipmentLockId];
+        if (eq) releasedDeviceIds.push(eq.deviceId);
+      }
+    }
+
+    const stillReferencedElsewhere = Object.values(nextSnapshot.claims).some(
+      (c) => !c.releasedAt && c.personalLockId === targetLock.id,
+    );
+    if (!stillReferencedElsewhere) {
+      const nextLock = nextSnapshot.personalLocks[targetLock.id];
+      nextLock.removedAt = ts;
+      nextLock.removedReason = 'EMERGENCY_E3';
+    }
+
+    const deviceIdsList = [...new Set(releasedDeviceIds)].sort();
+    const removalRecord: EmergencyLockRemovalRecord = {
+      id: `E3-${permit.id}-${req.commandId}`,
+      siteId: req.siteId,
+      permitId: permit.id,
+      issueKey: permit.issueKey,
+      removedPersonalLockId: targetLock.id,
+      removedLockSerial: targetLock.serial,
+      absentHolderAccountId: targetLock.holderAccountId,
+      absentHolderDisplayName: targetLock.holderDisplayName,
+      supervisorAccountId: currentUser.accountId,
+      supervisorDisplayName: currentUser.displayName,
+      witnessName: req.witnessName.trim(),
+      verifiedOffSite: true,
+      contactAttemptLog: req.contactAttemptLog.trim(),
+      returnToWorkNotificationHold: true,
+      deviceIds: deviceIdsList,
+      removedAt: ts,
+    };
+
+    const nextPermit = nextSnapshot.permits[permit.id];
+    nextPermit.emergencyRemovals = [...(nextPermit.emergencyRemovals ?? []), removalRecord];
+    nextPermit.revision += 1;
+
+    invalidateExposedEvidence(snapshot, nextSnapshot, Date.parse(ts));
+    const permitIds = permitsAffectedByLocks(snapshot, nextSnapshot, permit.id, deviceIdsList);
+
+    const commitResult = await this.store.commitSiteCommand({
+      siteId: req.siteId,
+      commandId: req.commandId,
+      requestHash,
+      expectedStamp: req.expectedStamp,
+      nextSnapshot,
+      eventDraft: {
+        siteId: req.siteId,
+        actor: currentUser.accountId,
+        actorDisplayName: currentUser.displayName,
+        commandId: req.commandId,
+        eventType: 'EMERGENCY_LOCK_REMOVAL_E3',
+        issueKey: permit.issueKey,
+        equipmentId: permit.scope.targetNodeId,
+        topologyHash: nextSnapshot.topologyHash,
+        evidenceHashes: [hashCanonical(removalRecord)],
+        summary: `OSHA 1910.147(e)(3) emergency lock removal of ${targetLock.serial} (${targetLock.holderDisplayName}) on ${permit.issueKey} by ${currentUser.displayName} (witness: ${removalRecord.witnessName}; return-to-work hold active)`,
+        details: {
+          removalId: removalRecord.id,
+          removedPersonalLockId: targetLock.id,
+          removedLockSerial: targetLock.serial,
+          witnessName: removalRecord.witnessName,
+          verifiedOffSite: true,
+          returnToWorkNotificationHold: true,
+          deviceIds: deviceIdsList,
+        },
+        timestamp: ts,
+      },
+      outboxPayload: { op: 'emergencyRemoveLock', permitIds },
+    });
+
+    const latest = (await this.store.loadSiteSnapshot(req.siteId))!;
+    if (!commitResult.replayed) {
+      await this.syncJqlAndProjections(latest.snapshot, latest.head, req.commandId, permitIds);
+    }
+    return this.buildSiteView(latest.snapshot, latest.head);
   }
 }
 
