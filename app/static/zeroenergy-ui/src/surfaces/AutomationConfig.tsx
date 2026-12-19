@@ -71,6 +71,9 @@ const SMART_VALUES_BY_ACTION: Record<AutomationActionKey, string[]> = {
     '{{getZeroenergyIsolation.requiredMeterIds}}',
     '{{getZeroenergyIsolation.affectedLoadIds}}',
     '{{getZeroenergyIsolation.optimalityProven}}',
+    '{{getZeroenergyIsolation.proofDigest}}',
+    '{{getZeroenergyIsolation.doubleBlockProven}}',
+    '{{getZeroenergyIsolation.observedVsProofDivergence}}',
     '{{getZeroenergyIsolation.snapshotRevision}}',
   ],
   'optimize-simops-schedule': [
@@ -203,7 +206,7 @@ export function resolveAutomationInitialValues(params: {
 
   const fields: AutomationFieldState = {
     siteId: readStr('siteId', params.fallbackSiteId ?? ''),
-    issueKey: readStr('issueKey', '{{issue.key}}'),
+    issueKey: readStr('issueKey', actionKey==='inspect-audit-forensics'?'':'{{issue.key}}'),
     requestedTransition: readStr('requestedTransition', 'WORK_ACTIVE'),
     equipmentId: readStr('equipmentId', 'P-201'),
     deviceId: readStr('deviceId', 'TB-1'),
@@ -257,6 +260,28 @@ export function AutomationConfig({
   );
   const [isValidating, setIsValidating] = useState<boolean>(false);
   const [syncedFromEdit, setSyncedFromEdit] = useState<boolean>(false);
+  const form = useRef<HTMLDivElement>(null);
+  const focusErrors = useRef(true);
+
+  useEffect(() => {
+    if (isValidating || !focusErrors.current) return;
+    focusErrors.current = false;
+    form.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+  }, [isValidating, fieldErrors]);
+
+  function validation(field: keyof AutomationFieldState) {
+    return {
+      'aria-invalid': Boolean(fieldErrors[field]),
+      'aria-describedby': fieldErrors[field] ? `field-error-${field}` : undefined,
+    };
+  }
+
+  function errorFor(field: keyof AutomationFieldState) {
+    const id = `field-error-${field}`;
+    return fieldErrors[field] && (
+      <p className="ze-field-error" role="alert" id={id} data-testid={id}>{fieldErrors[field]}</p>
+    );
+  }
 
   const currentPayload = useMemo(
     () => buildDeclaredInputsPayload(actionKey, fields),
@@ -279,10 +304,12 @@ export function AutomationConfig({
     });
 
     void subscribeForgeEvent('AUTOMATION_ACTION_VALIDATE_RULE_EVENT', (eventPayload) => {
-      const flag = Boolean(
-        (eventPayload as { isValidating?: unknown } | undefined)?.isValidating,
-      );
-      setIsValidating(flag);
+      const event = eventPayload as { isValidating?: boolean; invalidInputs?: unknown } | undefined;
+      if (event?.invalidInputs !== undefined) {
+        setFieldErrors(normalizeAutomationInvalidInputs(event.invalidInputs));
+      }
+      focusErrors.current = true;
+      setIsValidating(Boolean(event?.isValidating));
     }).then((unsub) => {
       if (cancelled) unsub();
       else unsubValidate = unsub;
@@ -298,7 +325,11 @@ export function AutomationConfig({
   const handleActionChange = (nextAction: AutomationActionKey) => {
     setActionKey(nextAction);
     setSyncedFromEdit(true);
-    const nextPayload = buildDeclaredInputsPayload(nextAction, fields);
+    const nextFields=nextAction==='inspect-audit-forensics'&&fields.issueKey==='{{issue.key}}'?
+      {...fields,issueKey:''}:nextAction==='evaluate-permit-gate'&&!fields.issueKey?
+        {...fields,issueKey:'{{issue.key}}'}:fields;
+    setFields(nextFields);
+    const nextPayload = buildDeclaredInputsPayload(nextAction, nextFields);
     latestPayloadRef.current = nextPayload;
     void submitForgeView(nextPayload, { silentStandaloneAlert: true });
   };
@@ -332,6 +363,7 @@ export function AutomationConfig({
   return (
     <div className="ze-surface-compact">
       <div
+        ref={form}
         className="ze-card"
         data-testid="automation-config-form"
         data-validating={isValidating ? 'true' : 'false'}
@@ -386,7 +418,7 @@ export function AutomationConfig({
                 className="ze-input ze-mono"
                 value={fields.siteId}
                 disabled={isValidating}
-                aria-invalid={Boolean(fieldErrors.siteId)}
+                {...validation('siteId')}
                 onChange={(e) => updateField('siteId', e.target.value)}
                 placeholder="Defaults to active site (e.g. hall-4, process-200, microgrid-500)"
               />
@@ -399,18 +431,33 @@ export function AutomationConfig({
                   ))}
                 </datalist>
               )}
-              {fieldErrors.siteId && (
-                <p className="ze-field-error" role="alert" data-testid="field-error-siteId">
-                  {fieldErrors.siteId}
-                </p>
-              )}
+              {errorFor('siteId')}
             </div>
           )}
         </div>
 
-        {actionKey==='inspect-audit-forensics'&&<><label>Issue key (optional)<input value={fields.issueKey} onChange={e=>updateField('issueKey',e.target.value)}/></label>
-        <label>Recent events<input type="number" min="1" max="25" value={fields.maxEvents} onChange={e=>updateField('maxEvents',e.target.value)}/></label></>}
-        {actionKey==='compute-safe-isolation'&&<label>Minimum barriers<select value={fields.minBarriers} onChange={e=>updateField('minBarriers',e.target.value)}><option value="1">1-Barrier</option><option value="2">2-Barrier DBB</option></select></label>}
+        {actionKey==='inspect-audit-forensics'&&<div className="ze-grid-2">
+          <div className="ze-form-field">
+            <label className="ze-field-label" htmlFor="ze-auto-issue">Issue key (optional)</label>
+            <input id="ze-auto-issue" value={fields.issueKey} disabled={isValidating} {...validation('issueKey')}
+              onChange={e=>updateField('issueKey',e.target.value)}/>
+            {errorFor('issueKey')}
+          </div>
+          <div className="ze-form-field">
+            <label className="ze-field-label" htmlFor="ze-auto-events">Recent events</label>
+            <input id="ze-auto-events" type="number" min="1" max="25" value={fields.maxEvents} disabled={isValidating}
+              {...validation('maxEvents')} onChange={e=>updateField('maxEvents',e.target.value)}/>
+            {errorFor('maxEvents')}
+          </div>
+        </div>}
+        {actionKey==='compute-safe-isolation'&&<div className="ze-form-field">
+          <label className="ze-field-label" htmlFor="ze-auto-barriers">Minimum barriers</label>
+          <select id="ze-auto-barriers" value={fields.minBarriers} disabled={isValidating} {...validation('minBarriers')}
+            onChange={e=>updateField('minBarriers',e.target.value)}>
+            <option value="1">1 barrier</option><option value="2">2 barriers · DBB</option>
+          </select>
+          {errorFor('minBarriers')}
+        </div>}
         {actionKey === 'evaluate-permit-gate' && (
           <div className="ze-grid-2">
             <div className="ze-form-field">
@@ -423,15 +470,11 @@ export function AutomationConfig({
                 className="ze-input ze-mono"
                 value={fields.issueKey}
                 disabled={isValidating}
-                aria-invalid={Boolean(fieldErrors.issueKey)}
+                {...validation('issueKey')}
                 onChange={(e) => updateField('issueKey', e.target.value)}
                 required
               />
-              {fieldErrors.issueKey && (
-                <p className="ze-field-error" role="alert" data-testid="field-error-issueKey">
-                  {fieldErrors.issueKey}
-                </p>
-              )}
+              {errorFor('issueKey')}
             </div>
             <div className="ze-form-field">
               <label className="ze-field-label" htmlFor="ze-auto-phase">
@@ -442,25 +485,17 @@ export function AutomationConfig({
                 className="ze-select"
                 value={fields.requestedTransition}
                 disabled={isValidating}
-                aria-invalid={Boolean(fieldErrors.requestedTransition)}
+                {...validation('requestedTransition')}
                 onChange={(e) => updateField('requestedTransition', e.target.value)}
               >
                 <option value="">(Current State Evaluation)</option>
-                <option value="ISOLATION_LOCKED">ISOLATION_LOCKED</option>
-                <option value="ZERO_ENERGY_VERIFIED">ZERO_ENERGY_VERIFIED</option>
-                <option value="WORK_ACTIVE">WORK_ACTIVE</option>
-                <option value="CLEARANCE_REQUESTED">CLEARANCE_REQUESTED</option>
-                <option value="RESTORED">RESTORED</option>
+                <option value="ISOLATION_LOCKED">Isolation locked</option>
+                <option value="ZERO_ENERGY_VERIFIED">Zero energy verified</option>
+                <option value="WORK_ACTIVE">Work active</option>
+                <option value="CLEARANCE_REQUESTED">Clearance requested</option>
+                <option value="RESTORED">Restored</option>
               </select>
-              {fieldErrors.requestedTransition && (
-                <p
-                  className="ze-field-error"
-                  role="alert"
-                  data-testid="field-error-requestedTransition"
-                >
-                  {fieldErrors.requestedTransition}
-                </p>
-              )}
+              {errorFor('requestedTransition')}
             </div>
           </div>
         )}
@@ -478,7 +513,7 @@ export function AutomationConfig({
                 className="ze-input ze-mono"
                 value={fields.equipmentId}
                 disabled={isValidating}
-                aria-invalid={Boolean(fieldErrors.equipmentId)}
+                {...validation('equipmentId')}
                 onChange={(e) => updateField('equipmentId', e.target.value)}
                 placeholder="P-201, P1, MV-LINE"
                 required
@@ -492,11 +527,7 @@ export function AutomationConfig({
                   ))}
                 </datalist>
               )}
-              {fieldErrors.equipmentId && (
-                <p className="ze-field-error" role="alert" data-testid="field-error-equipmentId">
-                  {fieldErrors.equipmentId}
-                </p>
-              )}
+              {errorFor('equipmentId')}
             </div>
 
             {actionKey === 'generate-switching-runbook' && (
@@ -509,18 +540,14 @@ export function AutomationConfig({
                   className="ze-select"
                   value={fields.mode ?? 'BOTH'}
                   disabled={isValidating}
-                  aria-invalid={Boolean(fieldErrors.mode)}
+                  {...validation('mode')}
                   onChange={(e) => updateField('mode', e.target.value)}
                 >
-                  <option value="BOTH">BOTH (Isolation + Reverse Restoration)</option>
-                  <option value="ISOLATE">ISOLATE (1910.147(d) Only)</option>
-                  <option value="RESTORE">RESTORE (1910.147(e) Only)</option>
+                  <option value="BOTH">Isolation and restoration</option>
+                  <option value="ISOLATE">Isolate (1910.147(d) only)</option>
+                  <option value="RESTORE">Restore (1910.147(e) only)</option>
                 </select>
-                {fieldErrors.mode && (
-                  <p className="ze-field-error" role="alert" data-testid="field-error-mode">
-                    {fieldErrors.mode}
-                  </p>
-                )}
+                {errorFor('mode')}
               </div>
             )}
           </div>
@@ -538,15 +565,11 @@ export function AutomationConfig({
                 className="ze-input ze-mono"
                 value={fields.deviceId}
                 disabled={isValidating}
-                aria-invalid={Boolean(fieldErrors.deviceId)}
+                {...validation('deviceId')}
                 onChange={(e) => updateField('deviceId', e.target.value)}
                 required
               />
-              {fieldErrors.deviceId && (
-                <p className="ze-field-error" role="alert" data-testid="field-error-deviceId">
-                  {fieldErrors.deviceId}
-                </p>
-              )}
+              {errorFor('deviceId')}
             </div>
             <div className="ze-form-field">
               <label className="ze-field-label" htmlFor="ze-auto-pos">
@@ -557,21 +580,13 @@ export function AutomationConfig({
                 className="ze-select"
                 value={fields.desiredPosition}
                 disabled={isValidating}
-                aria-invalid={Boolean(fieldErrors.desiredPosition)}
+                {...validation('desiredPosition')}
                 onChange={(e) => updateField('desiredPosition', e.target.value)}
               >
-                <option value="CLOSED">CLOSED</option>
-                <option value="OPEN">OPEN</option>
+                <option value="CLOSED">Closed</option>
+                <option value="OPEN">Open</option>
               </select>
-              {fieldErrors.desiredPosition && (
-                <p
-                  className="ze-field-error"
-                  role="alert"
-                  data-testid="field-error-desiredPosition"
-                >
-                  {fieldErrors.desiredPosition}
-                </p>
-              )}
+              {errorFor('desiredPosition')}
             </div>
             <div className="ze-form-field">
               <label className="ze-field-label" htmlFor="ze-auto-restore">
@@ -583,19 +598,11 @@ export function AutomationConfig({
                 className="ze-input ze-mono"
                 value={fields.restoreTargetNodeId}
                 disabled={isValidating}
-                aria-invalid={Boolean(fieldErrors.restoreTargetNodeId)}
+                {...validation('restoreTargetNodeId')}
                 onChange={(e) => updateField('restoreTargetNodeId', e.target.value)}
                 placeholder="Optional load ID (e.g. R4)"
               />
-              {fieldErrors.restoreTargetNodeId && (
-                <p
-                  className="ze-field-error"
-                  role="alert"
-                  data-testid="field-error-restoreTargetNodeId"
-                >
-                  {fieldErrors.restoreTargetNodeId}
-                </p>
-              )}
+              {errorFor('restoreTargetNodeId')}
             </div>
           </div>
         )}

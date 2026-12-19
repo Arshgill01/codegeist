@@ -1,9 +1,8 @@
 import type { Id, Permit } from '../../../../src/domain/zeroenergy/types';
-import type {
-
-  SiteViewPayload,
-} from '../../../../src/handlers/resolverContract';
-
+import type {BootstrapResponse,SiteViewPayload} from '../../../../src/handlers/resolverContract';
+import {navigateToStudio} from '../bridge';
+import {nextAction,permitStatus,restricted} from '../components/evidence';
+import {human} from '../utils/cryptoAndFormat';
 
 export interface IssueContextLozengeView {
   label: string;
@@ -71,19 +70,16 @@ export function resolveFrontendIssueContextLozenge(
   return { label: 'ISOLATING', tone: 'inprogress' };
 }
 
-import type {BootstrapResponse} from '../../../../src/handlers/resolverContract';
-import {navigateToStudio} from '../bridge';
-import {permitStatus,scopedResiduals,restricted} from '../components/evidence';
-import {checkBleedUnderPressure} from '../../../../src/domain/zeroenergy/runbook';
 export function IssueContextView({bootstrap,issueKey}:{bootstrap:BootstrapResponse;issueKey:string}){
  const site=bootstrap.activeSite,p=site&&Object.values(site.snapshot.permits).find(v=>v.issueKey===issueKey);
  if(!site||!p||restricted(p))return <button onClick={()=>navigateToStudio()}>No permit linked · Bind in Studio</button>;
- const e=site.permitEvaluations[p.id];
  const status=permitStatus(site,p);
- const lozenge=resolveFrontendIssueContextLozenge(site,p).label;
- const vents=scopedResiduals(site,p).filter(r=>e?.unresolvedResidualIds.includes(r.id)).flatMap(r=>r.bleedDeviceIds).filter(id=>site.snapshot.observations[id]?.position==='CLOSED');
- const vent=vents.length&&!vents.some(id=>checkBleedUnderPressure(site.snapshot,id).blocked)&&!e.missingIsolators.length;
- return <button className="list-row context" onClick={()=>navigateToStudio(site.snapshot.projectKey)}><b data-rank={status.rank}>{lozenge}</b>
- <span>{p.scope.targetNodeId} · {status.rank<=2?'Blocked · ':''}{status.label} {status.rank===2?e.unresolvedResidualIds.join(', '):''}</span>
- <span>Next: {vent&&status.rank===2?'vent '+vents.join(', ')+', then 0.0 at '+e.missingMeterIds.join(', '):status.next}</span></button>
+ const lozenge=resolveFrontendIssueContextLozenge(site,p);
+ const rank={removed:0,new:1,success:2,moved:3,inprogress:4}[lozenge.tone];
+ return <button className="context" onClick={()=>navigateToStudio(site.snapshot.projectKey,site.snapshot.siteId)}>
+  <b data-rank={rank}>{human(lozenge.label)}</b>
+  <span className="context-scope">{p.scope.targetNodeId} · {status.label==='Stored energy'?status.next:status.label}
+   <small>Next: {nextAction(site,p).replace(/\.$/,'')}.</small></span>
+  <span className="focus">Open Studio ↗</span>
+ </button>
 }

@@ -16,6 +16,7 @@ import { CommandStudio } from './surfaces/CommandStudio';
 import { GadgetView } from './surfaces/GadgetView';
 import { IssueContextView } from './surfaces/IssueContextView';
 import { IssuePanelView } from './surfaces/IssuePanelView';
+import {human,prose} from './utils/cryptoAndFormat';
 
 export interface AppProps {
   surfaceContext: ResolvedSurfaceContext;
@@ -96,7 +97,9 @@ function Surface({ surfaceContext }: AppProps): React.ReactElement {
   // Subscribe to global bridge alerts (NEEDS_AUTHENTICATION, STALE_SNAPSHOT, GUARD_BLOCKED live meter, RATE_LIMITED, ROVO_FALLBACK)
   useEffect(() => {
     return onBridgeAlert((alert) => {
-      setActiveAlert(alert);
+      const meterRefusal=alert.code==='EVIDENCE_IMPLAUSIBLE'||alert.details?.eventType==='METER_LIVE_DETECTED';
+      // The form owns the structured refusal. Refresh the committed audit block without covering the inputs.
+      setActiveAlert(meterRefusal?null:alert);
       if (alert.code === 'RATE_LIMITED' && alert.retryAfterSeconds) {
         setRetryCountdown(alert.retryAfterSeconds);
       }
@@ -110,7 +113,7 @@ function Surface({ surfaceContext }: AppProps): React.ReactElement {
       ) {
         const sid = activeSiteIdRef.current;
         if (sid) {
-          void callResolver('getSiteState', { siteId: sid }, { silent: true }).then((res) => {
+          void callResolver('getSiteState', { siteId: sid, includeOutbox: true }, { silent: true }).then((res) => {
             if (res.ok && activeSiteIdRef.current===sid) {
               handleSiteUpdated(res.data, { preserveAlert: true });
             }
@@ -143,7 +146,7 @@ function Surface({ surfaceContext }: AppProps): React.ReactElement {
     >
       <div className="ze-col">
         <span className="ze-mono">
-          [{activeAlert.code}] {activeAlert.message}
+          {human(activeAlert.code)} · {prose(activeAlert.message)}
           {activeAlert.code === 'RATE_LIMITED' && retryCountdown > 0
             ? ` (Retry-After: ${retryCountdown}s)`
             : ''}
@@ -229,6 +232,7 @@ function Surface({ surfaceContext }: AppProps): React.ReactElement {
           {alertBanner}
           <CommandStudio
             bootstrap={bootstrap}
+            initialView={surfaceContext.studioView}
             onRefreshBootstrap={loadBootstrap}
             onSiteUpdated={handleSiteUpdated}
           />
@@ -241,6 +245,7 @@ function Surface({ surfaceContext }: AppProps): React.ReactElement {
           {alertBanner}
           <CommandStudio
             bootstrap={bootstrap}
+            initialView={surfaceContext.studioView}
             scopedProjectKey={
               surfaceContext.projectKey ?? (surfaceContext.inForgeIframe ? undefined : 'DC')
             }

@@ -1,11 +1,12 @@
-import {useState,useEffect,lazy,Suspense} from 'react';
-import type {Permit,IsolationPlan,IsolationCertificate,NormalPhase,LiveDeadLiveCheck} from '../../../../src/domain/zeroenergy/types';
-import type {CurrentUserInfo,SiteViewPayload,ResolverMethodMap} from '../../../../src/handlers/resolverContract';
-import {evaluateResidualDecay} from '../../../../src/domain/zeroenergy/decay';
-import {residualBleedOpenedAt} from '../../../../src/domain/zeroenergy/reachability';
+import {useState,useEffect,useMemo,lazy,Suspense} from 'react';
+import type {Permit,IsolationPlan,IsolationCertificate,NormalPhase,LiveDeadLiveCheck,Meter} from '../../../../src/domain/zeroenergy/types';
+import type {CurrentUserInfo,SiteViewPayload,ResolverMethodMap,ResolverErrorPayload} from '../../../../src/handlers/resolverContract';
+import {implausibleZeroResidual} from '../../../../src/domain/zeroenergy/reachability';
 import {activeClaims,requiredDevices,pendingReturnToWorkHolds,validatePersonalLockRelease} from '../../../../src/domain/zeroenergy/lockbox';
 import {checkBleedUnderPressure} from '../../../../src/domain/zeroenergy/runbook';
 import {callResolver,makeCommandId} from '../bridge';
+import {human,plural,prose,units,utc} from '../utils/cryptoAndFormat';
+import {decayAt,useDecayClock} from './decay';
 import {meterChecks,proof,scopedResiduals,restricted} from './evidence';
 import {HandoverAndE3Modal} from './HandoverAndE3Modal';
 const Runbook=lazy(()=>import('./RunbookAndCertificateModal').then(m=>({default:m.RunbookAndCertificateModal})));
@@ -13,41 +14,109 @@ const Runbook=lazy(()=>import('./RunbookAndCertificateModal').then(m=>({default:
 type Props={site:SiteViewPayload;permit:Permit;user:CurrentUserInfo;update:(v:SiteViewPayload)=>void;showProof?:(c?:IsolationCertificate)=>void};
 const steps=['Isolate','Lock','Release stored energy','Verify 0.0','Work','Clear','Restore'];
 type Write='transitionPermitPhase'|'affixPersonalLock'|'releasePersonalLock'|'recordMeterEvidence'|'toggleBleedValve'|'acknowledgeEmergencyRemoval'|'releaseEquipmentLock';
+
+export function useRecording(site:SiteViewPayload,update:Props['update']){
+ const [busy,setBusy]=useState(false);
+ const [failure,setFailure]=useState<{meterId?:string;error:ResolverErrorPayload}>();
+ async function write<M extends Write>(method:M,body:Omit<ResolverMethodMap[M]['req'],'expectedStamp'|'commandId'|'siteId'>){
+  if(busy)return;
+  const {siteId,stamp}=site.snapshot;
+  setBusy(true);setFailure(undefined);
+  const result=await callResolver(method,{...body,siteId,expectedStamp:stamp,commandId:makeCommandId(method)} as ResolverMethodMap[M]['req']);
+  setBusy(false);
+  if(result.ok)update(result.data);
+  else setFailure({meterId:'meterId'in body?String(body.meterId):undefined,error:result});
+ }
+ return {busy,write,failure,clearFailure:()=>setFailure(undefined)};
+}
+type Recording=ReturnType<typeof useRecording>;
+
+export function ReturnHolds({site,user,record}:{site:SiteViewPayload;user:CurrentUserInfo;record:Recording}){
+ return pendingReturnToWorkHolds(site.snapshot,user.accountId).map(h=><section className="return-hold" key={h.id}>
+  <b className="hazard">Return-to-work hold · {h.issueKey} · {h.removedLockSerial}</b>
+  <p>Supervisor: {h.supervisorDisplayName}<br/>Witness: {h.witnessName}<br/>{utc(h.removedAt)}</p>
+  <button disabled={record.busy} onClick={()=>record.write('acknowledgeEmergencyRemoval',{removalId:h.id})}>Acknowledge</button>
+ </section>);
+}
+
+export function EquipmentRelease({site,user,deviceId,record}:{site:SiteViewPayload;user:CurrentUserInfo;deviceId:string;record:Recording}){
+ const s=site.snapshot;
+ const locks=Object.values(s.equipmentLocks).filter(l=>!l.removedAt&&l.deviceId===deviceId);
+ if(!locks.length||!site.deviceLocks[deviceId]?.canReleaseEquipmentLock)return null;
+ const permitted=s.isExample||locks.every(l=>s.lockboxes[l.boxId]?.coordinatorId===user.accountId);
+ return <>
+  <button disabled={record.busy||!permitted}
+   onClick={()=>record.write('releaseEquipmentLock',{deviceId})}>Release Equipment Lock · {deviceId}</button>
+  {!permitted&&<small>Only the group lockbox coordinator can release this lock.</small>}
+ </>;
+}
+
+const clockTime=(ms:number)=>utc(Math.ceil(ms/1000)*1000).slice(11);
+function refusal(error:ResolverErrorPayload,m:Meter){
+ const d=error.details;
+ if(error.code==='EVIDENCE_IMPLAUSIBLE'&&typeof d?.earliestZeroAt==='string'){
+  const modeled=typeof d.modeledResidualValue==='number'?` · modeled value ${units(d.modeledResidualValue.toFixed(m.precision)+' '+m.unit)}`:'';
+  return `Refused until ${clockTime(Date.parse(d.earliestZeroAt))}${modeled} · logged as implausible`;
+ }
+ if(d?.eventType==='METER_LIVE_DETECTED')return `Live energy detected · ${units(`${d.reading} ${m.unit}`)} · logged, zero-energy verification refused`;
+ return prose(error.message);
+}
+
+function MeterForm({site,permitId,m,now,record,decay}:{site:SiteViewPayload;permitId:string;m:Meter;now:number;record:Recording;decay:ReturnType<typeof decayAt>[]}){
+ const [reading,setReading]=useState('');
+ const [confirm,setConfirm]=useState<string>();
+ const {id,precision,unit}=m;
+ const zero=precision?'0.'+'0'.repeat(precision):'0';
+ const early=reading.trim()===zero&&implausibleZeroResidual(site.snapshot,m,now);
+ const until=early&&early.decay.earliestZeroAt;
+ const confirming=!!until&&confirm===site.snapshot.stamp;
+ const error=record.failure?.meterId===id?record.failure.error:undefined;
+ return <form data-meter={id} onInput={()=>{
+  setConfirm(undefined);
+  if(error)record.clearFailure();
+ }} onSubmit={event=>{
+  event.preventDefault();
+  if(until&&!confirming){setConfirm(site.snapshot.stamp);return}
+  setConfirm(undefined);
+  const data=new FormData(event.currentTarget);
+  const field=(k:string)=>String(data.get(k)??'').trim();
+  const liveDeadLiveCheck:LiveDeadLiveCheck|undefined=field('live')?{knownLiveSourceLabel:field('live'),preTestLiveReading:field('pre'),targetDeadReading:reading.trim(),postTestLiveReading:field('post'),unit}:undefined;
+  void record.write('recordMeterEvidence',{permitId,meterId:id,reading:reading.trim(),instrumentId:field('instrument'),liveDeadLiveCheck});
+ }}>
+ <label>Instrument ID<input required name="instrument"/></label>
+ {unit==='V'&&<><small>NFPA 70E · Live-Dead-Live</small><label>Known live source<input name="live" required/></label><label>Before · V<input name="pre" required inputMode="decimal"/></label></>}
+ {decay.filter(d=>d.r.meterIds.includes(id)).map(d=><b key={d.r.id} className="decay">{d.r.id} · {d.label}</b>)}
+ <label>Field reading · {unit}<input name="reading" required inputMode="decimal" value={reading} onChange={e=>setReading(e.target.value)}/></label>
+ {unit==='V'&&<label>After · V<input name="post" required inputMode="decimal"/></label>}
+ {until&&!error&&<p className="hazard" role="status">Refused until {clockTime(Date.parse(until))} (logged as implausible)</p>}
+ {error&&<p className="hazard" role="alert">{refusal(error,m)}</p>}
+ <button disabled={record.busy}>{confirming?'Confirm logged refusal':'Record reading'} · {id}</button></form>;
+}
+
 export function Protection({site,id,user,permit}:{site:SiteViewPayload;id:string;user:CurrentUserInfo;permit?:Permit}) {
  const d=site.deviceLocks[id];if(!d)return null;
  const leaving=d.activePersonalLocks.filter(l=>l.holderAccountId===user.accountId&&l.permitIds.length===1&&l.permitIds[0]===permit?.id);
- return <div className="ruled"><b>{id} · {d.lockCount} locks</b>{leaving.length>0&&<span> → {d.lockCount-leaving.length} after my release</span>}
+ return <div className="ruled"><b>{id} · {plural(d.lockCount,'lock')}</b>{leaving.length>0&&<span> → {d.lockCount-leaving.length} after my release</span>}
  <p>{d.activeIssueKeys.join(' · ')||'No dependent permits'}</p>
  {d.activePersonalLocks.map((l,i)=><div key={i}>{l.holderAccountId==='restricted'?'Restricted holder':l.serial+' · '+l.holderDisplayName} · {l.issueKeys.join(', ')}</div>)}
- {d.releaseBlockReasons.map((reason,i)=><small key={i}>{reason}</small>)}</div>
+ {d.releaseBlockReasons.map((reason,i)=><small key={i}>{prose(reason)}</small>)}</div>
 }
 export function PermitStepper({site,permit:p,user,update,showProof}:Props) {
  const s=site.snapshot,e=site.permitEvaluations[p.id];
- const [busy,setBusy]=useState(false),[error,setError]=useState('');
+ const record=useRecording(site,update);
+ const {busy,write,failure}=record;
  const [modal,setModal]=useState<'handover'|'e3'|'print'>();
  const [barriers,setBarriers]=useState<1|2>(1);
- const [plan,setPlan]=useState<IsolationPlan>();
+ const [result,setPlan]=useState<IsolationPlan>();
+ const [planError,setPlanError]=useState('');
+ const plan=result&&result.snapshotRevision===s.revision&&result.topologyHash===s.topologyHash&&result.targetNodeId===p.scope.targetNodeId&&result.minBarriers===barriers?result:undefined;
  const [open,setOpen]=useState<number>();
- const [elapsed,setElapsed]=useState(0);
- const [start]=useState(()=>Date.parse(site.evaluatedAt??'')||Date.now());
- const now=start+elapsed;
+ const now=useDecayClock(site,undefined,e?.gate?.validUntilMs);
  const residuals=scopedResiduals(site,p);
  const decay=residuals.map(r=>{
-  const since=residualBleedOpenedAt(s,r);
-  const precision=Math.max(0,...s.topology.meters.filter(m=>r.meterIds.includes(m.id)).map(m=>m.precision));
-  const status=e?.residualDecay?.find(d=>d.residualId===r.id);
-  const model=evaluateResidualDecay(r,since,now,precision);
-  const gate=status?.earliestZeroAt?Math.max(0,(Date.parse(status.earliestZeroAt)-now)/1000):0;
-  const remaining=Math.ceil(Math.max(gate,model.remainingSeconds));
-  return {r,since,model,remaining,ready:since!==undefined&&(!r.discharge||!!status?.earliestZeroAt)&&remaining===0};
+  const d=decayAt(site,r,now,e?.residualDecay?.find(status=>status.residualId===r.id));
+  return e&&!e.unresolvedResidualIds.includes(r.id)?{...d,label:'Discharged · evidence accepted'}:d;
  });
- const timed=decay.some(d=>d.since!==undefined&&d.remaining>0);
- useEffect(()=>{
-  if(!timed)return;
-  const anchor=performance.now()-elapsed;
-  const timer=setInterval(()=>setElapsed(performance.now()-anchor),1000);
-  return ()=>clearInterval(timer);
- },[timed]);
  const claims=activeClaims(s).filter(c=>c.permitId===p.id);
  const devices=requiredDevices(p);
  const isolators=devices.filter(id=>p.isolationRequirements.find(r=>r.deviceId===id)?.purpose!=='DISSIPATE');
@@ -55,13 +124,20 @@ export function PermitStepper({site,permit:p,user,update,showProof}:Props) {
  const active=p.phase==='RESTORED'?6:p.phase==='CLEARANCE_REQUESTED'?claims.length?5:6:p.phase==='WORK_ACTIVE'?4:
   !s.topology.verified||missing.some(r=>!s.observations[r.deviceId]?.position.endsWith(r.requiredPosition))?0:
   !claims.length||missing.length||p.phase==='DRAFT'?1:decay.some(d=>!d.ready)?2:!e?.zeroEnergyVerified||p.phase==='ISOLATION_LOCKED'?3:4;
- const step=open??active;
- const cert=proof(site,plan?plan.certificate:barriers===1?e?.certificate:undefined);
+ const step=open??(failure?.meterId?3:active);
+ const singleFallback=barriers===2&&plan?.doubleBlockProven===false&&plan.status==='OPTIMAL'&&plan.certificate?.minBarriers===1;
+ // A failed DBB search can return a valid one-barrier cut. Verify and label only that weaker claim.
+ const cert=useMemo(()=>plan?proof(site,plan.certificate,{
+  targetNodeId:p.scope.targetNodeId,barriers:singleFallback?1:barriers,isolators:plan.isolators.map(a=>a.deviceId),
+ }):barriers===1?proof(site,e?.certificate,{permit:p}):undefined,[site,p,plan,barriers,e,singleFallback]);
  useEffect(()=>{
   if(step!==0||restricted(p))return;
   let current=true;
+  setPlanError('');
   void callResolver('computeMinCut',{siteId:s.siteId,equipmentId:p.scope.targetNodeId,minBarriers:barriers}).then(r=>{
-   if(current&&r.ok&&r.data.topologyHash===s.topologyHash&&r.data.snapshotRevision===s.revision)setPlan(r.data);
+   if(!current)return;
+   if(r.ok&&r.data.topologyHash===s.topologyHash&&r.data.snapshotRevision===s.revision&&r.data.targetNodeId===p.scope.targetNodeId&&r.data.minBarriers===barriers)setPlan(r.data);
+   else setPlanError(r.ok?'Scope or revision changed. Refresh required.':prose(r.message));
   });
   return ()=>{current=false};
  },[step,barriers,s.siteId,s.stamp,p.id]);
@@ -74,40 +150,43 @@ export function PermitStepper({site,permit:p,user,update,showProof}:Props) {
  const own=claims.some(c=>c.workerAccountId===user.accountId);
  const release=validatePersonalLockRelease(s,p.id,user.accountId);
  const coordinator=p.coordinatorId===user.accountId;
- async function write<M extends Write>(method:M,body:Omit<ResolverMethodMap[M]['req'],'expectedStamp'|'commandId'|'siteId'>){
-  if(busy)return;
-  setBusy(true);setError('');
-  const result=await callResolver(method,{...body,siteId:s.siteId,expectedStamp:s.stamp,commandId:makeCommandId(method)} as ResolverMethodMap[M]['req']);
-  setBusy(false);
-  if(result.ok)update(result.data);
-  else setError(result.code+' · '+result.message+(result.details?.earliestZeroAt?' · '+result.details.earliestZeroAt:''));
- }
+ const expired=e.gate?.validUntilMs!=null&&e.gate.validUntilMs<=now;
+ const allowed=e.gate?.workActiveAllowed&&!expired;
  const transition=(phase:NormalPhase,label:string)=>{
   const gate=e.canTransitionTo[phase];
-  return <><button disabled={!controls||!gate.allowed||phase==='WORK_ACTIVE'&&(!e.gate?.workActiveAllowed||holds.length>0)} onClick={()=>write('transitionPermitPhase',{permitId:p.id,targetPhase:phase})}>{label}</button>
-   {!gate.allowed&&<small>{gate.reasons.join(' ')}</small>}</>
+  return <><button disabled={!controls||!gate.allowed||phase==='WORK_ACTIVE'&&(!allowed||holds.length>0)} onClick={()=>write('transitionPermitPhase',{permitId:p.id,targetPhase:phase})}>{label}</button>
+   {!gate.allowed&&<small>{prose(gate.reasons.join(' '))}</small>}</>
  };
- const divergence=plan?.observedVsProofDivergence??e.observedVsProofDivergence;
+ const divergence=plan?.observedVsProofDivergence;
+ const live=e.observedVsProofDivergence;
  const evidence=meterChecks(site,p,now);
- const summary=[devices.join(', ')||'Review scope',e.lockCount+' personal locks',decay.map(d=>d.r.id).join(', ')||'None in scope',e.missingMeterIds.length?e.missingMeterIds.join(', ')+' due':e.zeroEnergyVerified?'Evidence accepted':'Review coverage',p.phase==='WORK_ACTIVE'?'Active':'Jira gate',claims.length+' claims',p.phase==='RESTORED'?'Recorded':'After clearance'];
+ const summary=[isolators.join(', ')||'Review scope',plural(e.lockCount,'personal lock'),decay.map(d=>`${d.r.id} · ${d.label}`).join('\n')||'None in scope',e.missingMeterIds.length?e.missingMeterIds.join(', ')+' due':e.zeroEnergyVerified?'Evidence accepted':'Review coverage',p.phase==='WORK_ACTIVE'?'Active':'Jira gate',plural(claims.length,'claim'),p.phase==='RESTORED'?'Recorded':'After clearance'];
  return <section className="stepper">
  <small>OSHA 1910.147(d)–(e) · {p.scope.procedureId}</small>
  {unacknowledged?.map(h=><p className="hazard" key={h.id}>E3 return-to-work hold · {h.absentHolderDisplayName} · acknowledgement pending</p>)}
- {holds.map(h=><div className="hazard" key={h.id}>Return-to-work hold · {h.issueKey} · {h.removedLockSerial}
- <button disabled={busy} onClick={()=>write('acknowledgeEmergencyRemoval',{removalId:h.id})}>Acknowledge emergency removal</button></div>)}
- {error&&<p className="hazard" role="alert">{error}</p>}
+ <ReturnHolds {...{site,user,record}}/>
+ {failure&&!failure.meterId&&<p className="hazard" role="alert">{prose(failure.error.message)}</p>}
  {steps.map((name,i)=><section className="step" key={i} data-current={i===active}>
  <button className="step-head" aria-expanded={step===i} onClick={()=>setOpen(step===i?-1:i)}><span>{i+1}</span><b>{name}</b><small>{summary[i]}</small></button>
  {step===i&&<div className="step-body">
  {i===0&&<>
- <p>Prepare, notify affected employees and shut down under the site procedure. Review field positions before locking.</p>
- <div className="ze-row">{([1,2] as const).map(k=><button key={k} aria-pressed={barriers===k} onClick={()=>{setPlan(undefined);setBarriers(k)}}>{k}-Barrier{k===2?' DBB':''}</button>)}</div>
- {plan&&<b>{plan.status.replaceAll('_',' ')}{plan.doubleBlockProven?' · Double block proven':''}</b>}
- {barriers===2&&plan?.unavoidableSingleBarriers?.length?<p>Single barriers · {plan.unavoidableSingleBarriers.join(', ')}</p>:null}
- {(plan?.isolators??p.isolationRequirements).map(a=><p key={a.deviceId}>{a.deviceId} · require {a.requiredPosition} · recorded {s.observations[a.deviceId]?.position??'Unknown'}</p>)}
- {cert?<details><summary className="verified">{cert.k} independent paths → ≥{cert.k} locks · verified in browser</summary>
- {cert.paths.map((path,j)=><p key={j}>P{j+1} · {path.portKeys.join(' → ')} · ⟂ {path.deviceIds.filter(id=>cert.cutDeviceIds.includes(id)).join(', ')}</p>)}</details>:<p>{plan?.certificate?'Certificate unconfirmed':'Solver result only'}</p>}
- {divergence?.diverges&&<><b>Observed vs proven</b><p>Observed · {divergence.differingDevices.join(', ')} admits forward flow only</p><p>Proven · reverse leakage cannot be excluded</p><p>{divergence.witnessPath.join(' → ')}</p><details><summary>Why the cut changes</summary>{divergence.explanation}</details></>}
+ <p>Notify workers. Verify shutdown and positions.</p>
+ <div className="barrier-choice" role="group" aria-label="Required barriers">{([1,2] as const).map(k=><button key={k} aria-pressed={barriers===k} onClick={()=>setBarriers(k)}>{k===1?'1 barrier':'2 barriers · DBB'}</button>)}</div>
+ {planError&&<p className="hazard">{planError}</p>}
+ {barriers===2&&plan&&(!plan.doubleBlockProven||cert?.minBarriers!==2?<div className="dbb">
+  <strong className="hazard">Double isolation not proven</strong>
+  {singleFallback&&cert&&<div>A single-barrier minimum is available</div>}
+  {!!plan.unavoidableSingleBarriers?.length&&<small>Unavoidable single barriers: {plan.unavoidableSingleBarriers.map(prose).join(', ')}</small>}
+ </div>:<strong className="verified">Double isolation proven</strong>)}
+ <table className="isolation"><thead><tr><th>Device</th><th>Required</th><th>Recorded</th></tr></thead>
+ <tbody>{(plan?.isolators??p.isolationRequirements).map(a=><tr key={a.deviceId}><td>{a.deviceId}</td><td>{human(a.requiredPosition)}</td><td>{human(s.observations[a.deviceId]?.position??'Unknown')}</td></tr>)}</tbody></table>
+ {cert&&cert.k!==null?<details className="proof-result"><summary className="verified">
+  {plural(cert.k,'independent path')} · ≥{plural(cert.minBarriers*cert.k,'equipment lock')}
+  <span>{cert.optimalityCertified?'Optimal':'Sufficient'} · verified in browser</span></summary>
+ {cert.paths.map((path,j)=><p key={j}>P{j+1} · {path.portKeys.join(' → ')} · ⟂ {path.deviceIds.filter(id=>cert.cutDeviceIds.includes(id)).join(', ')}</p>)}</details>:
+ <p>{plan?.certificate?'Certificate unconfirmed':plan?human(plan.status):planError?'Solver unavailable':'Checking proof…'}</p>}
+ {divergence?.diverges&&<details><summary>Check valve · observed vs proven</summary><p>{divergence.explanation}</p></details>}
+ {live?.diverges&&<div className="hazard"><b>Recorded state · proof differs</b><p>{live.differingDevices.join(', ')} · No isolation credit</p><p>{live.witnessPath.join(' → ')}</p></div>}
  </>}
  {i===1&&<>
  <h3>Who remains protected</h3>{devices.map(id=><Protection key={id} {...{site,id,user,permit:p}}/>)}
@@ -117,39 +196,30 @@ export function PermitStepper({site,permit:p,user,update,showProof}:Props) {
  {coordinator&&p.phase!=='WORK_ACTIVE'&&<button onClick={()=>setModal('e3')}>Emergency removal · E3</button>}
  </>}
  {i===2&&<>{!decay.length&&<p>No stored energy in scope</p>}
- {decay.map(({r,since,remaining,model,ready})=><div key={r.id} className="ruled" data-discharging={since!==undefined&&remaining>0}>
- <b>{r.id} · {r.nominalReading} {r.unit} nominal</b>
- <p>{since===undefined?'Trapped':!e.unresolvedResidualIds.includes(r.id)?'Discharged · evidence accepted':ready?'Awaiting field test':remaining?'Test eligible in '+String(Math.floor(remaining/60)).padStart(2,'0')+':'+String(remaining%60).padStart(2,'0'):'Timing evidence unavailable'}</p>
+ {decay.map(({r,since,remaining,label,until})=><div key={r.id} className="ruled" data-discharging={since!==undefined&&remaining>0}>
+ <b className="decay">{r.id} · {label}</b>
  <small>Epoch {s.residuals[r.id]?.dischargeEpoch} · {r.dischargeProcedureId}{r.reaccumulationPossible?' · monitor for reaccumulation':''}</small>
- {model.earliestZeroAt&&<small>Earliest test · {model.earliestZeroAt}</small>}
+ {until>0&&<small>Earliest test · {utc(Math.ceil(until/1000)*1000)}</small>}
  {r.bleedDeviceIds.map(deviceId=>{
   const guard=checkBleedUnderPressure(s,deviceId);
-  return <div key={deviceId}>{deviceId} · {s.observations[deviceId]?.position}
+  return <div key={deviceId} className="ze-row-wrap discharge">{deviceId} · {human(s.observations[deviceId]?.position??'Unknown')}
    {since===undefined&&<button disabled={!controls||guard.blocked||!s.topology.verified||!!missing.length||site.proofReachability.status!=='COMPLETE'} onClick={()=>write('toggleBleedValve',{deviceId,desiredPosition:'OPEN'})}>{r.unit==='V'?'Record ground engaged':'Record vent opening'} · {deviceId}</button>}
-   {guard.blocked&&<p className="hazard">{guard.reason}</p>}</div>
+   {guard.blocked&&<p className="hazard">{prose(guard.reason??'Discharge route blocked')}</p>}</div>
  })}</div>)}</>}
  {i===3&&<>
- {evidence.map(({id,m,checks,valid,latest})=><div className="ruled" key={id}><b>{id} · {latest?latest.reading+' '+latest.unit:'No reading'} {valid?'✓':''}</b>
- <details><summary>Freshness · {m?.procedureId}</summary>{latest&&<p>{latest.instrumentId} · {latest.measuredAt} · {latest.verifiedByName}</p>}
- {Object.entries(checks).map(([label,pass])=><div key={label}>{pass?'✓':'×'} {label}</div>)}
+ {evidence.map(({id,m,checks,valid,latest})=><div className="ruled" key={id}><b>{id} · {latest?units(latest.reading+' '+latest.unit):'No reading'} {valid?'✓':''}</b>
+ <details><summary>Freshness · {m?.procedureId}</summary>{latest&&<p>{latest.instrumentId} · {utc(latest.measuredAt)} · {latest.verifiedByName}</p>}
+ {Object.entries(checks).map(([label,pass])=><div key={label}>{label} · {typeof pass==='string'?pass:pass?'Verified':'Not verified'}</div>)}
  {e.evidenceSustained&&<p>Proof sustained during active work</p>}</details>
- {m&&notCleared&&<form onSubmit={event=>{
-  event.preventDefault();
-  const data=new FormData(event.currentTarget);
-  const field=(k:string)=>String(data.get(k)??'').trim();
-  const reading=field('reading');
-  const liveDeadLiveCheck:LiveDeadLiveCheck|undefined=field('live')?{knownLiveSourceLabel:field('live'),preTestLiveReading:field('pre'),targetDeadReading:reading,postTestLiveReading:field('post'),unit:m.unit}:undefined;
-  void write('recordMeterEvidence',{permitId:p.id,meterId:id,reading,instrumentId:field('instrument'),liveDeadLiveCheck});
- }}>
- <label>Instrument ID<input required name="instrument"/></label>
- {m.unit==='V'&&<><small>NFPA 70E · Live-Dead-Live</small><label>Known live source<input name="live" required/></label><label>Before · V<input name="pre" required inputMode="decimal"/></label></>}
- <label>Field reading · {m.unit}<input name="reading" required inputMode="decimal"/></label>
- {m.unit==='V'&&<label>After · V<input name="post" required inputMode="decimal"/></label>}
- <button disabled={busy}>Record reading · {id}</button></form>}
+ {m&&notCleared&&<MeterForm {...{site,m,now,record,decay}} permitId={p.id}/>}
  </div>)}
  {p.phase==='ISOLATION_LOCKED'&&transition('ZERO_ENERGY_VERIFIED','Confirm zero energy')}
  </>}
- {i===4&&<><b>Jira workflow validator</b><p>{e.gate?.reason??'Gate unavailable'}</p>
+ {i===4&&<><b className={allowed?'verified':'hazard'}>Jira workflow validator · {allowed?'ALLOW':'BLOCK'}</b>
+ <p>{expired?'Evidence expired. Refresh and verify the readings.':prose(e.gate?.reason??'Gate unavailable')}</p>
+ <small>Proof digest</small><code>{e.gate?.proofDigest??'Unavailable'}</code>
+ <p>Expires · {e.gate?.validUntilMs!=null?utc(e.gate.validUntilMs):e.evidenceSustained?'Evidence sustained':'Not supplied'}</p>
+ {!!holds.length&&<p className="hazard">Return-to-work hold · Acknowledge the emergency removal for {holds.map(h=>h.issueKey).join(', ')} before recording the start of work.</p>}
  {p.phase==='ZERO_ENERGY_VERIFIED'&&transition('WORK_ACTIVE','Record start of work')}
  {p.phase==='WORK_ACTIVE'&&transition('CLEARANCE_REQUESTED','Request clearance')}</>}
  {i===5&&<><p>Inspect equipment and clear personnel under the site procedure.</p>
@@ -158,7 +228,7 @@ export function PermitStepper({site,permit:p,user,update,showProof}:Props) {
  {i===6&&<><p>Confirm clearance and notify affected employees. Remove grounds and close discharge routes before re-energizing.</p>
  {devices.filter(id=>Object.values(s.equipmentLocks).some(l=>l.deviceId===id&&!l.removedAt)).map(deviceId=><div key={deviceId}>
  <Protection {...{site,id:deviceId,user,permit:p}}/>
- {site.deviceLocks[deviceId]?.canReleaseEquipmentLock&&<button disabled={busy||!!holds.length||!!unacknowledged?.length||!s.isExample&&Object.values(s.equipmentLocks).some(l=>!l.removedAt&&l.deviceId===deviceId&&s.lockboxes[l.boxId]?.coordinatorId!==user.accountId)} onClick={()=>write('releaseEquipmentLock',{deviceId})}>Release Equipment Lock · {deviceId}</button>}</div>)}
+ <EquipmentRelease {...{site,user,deviceId,record}}/></div>)}
  {residuals.flatMap(r=>r.bleedDeviceIds).filter(id=>s.observations[id]?.position==='OPEN').map(deviceId=><button key={deviceId} disabled={busy||!['CLEARANCE_REQUESTED','RESTORED'].includes(p.phase)} onClick={()=>write('toggleBleedValve',{deviceId,desiredPosition:'CLOSED'})}>Record discharge route closed · {deviceId}</button>)}
  {p.phase==='CLEARANCE_REQUESTED'&&transition('RESTORED','Record restoration')}</>}
  </div>}</section>)}

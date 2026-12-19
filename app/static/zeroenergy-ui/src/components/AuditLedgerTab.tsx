@@ -1,14 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import {useEffect,useState} from 'react';
 import type {
   AuditEventRecord,
-  Id,
   LedgerVerificationResult,
 } from '../../../../src/domain/zeroenergy/types';
+import type {SiteViewPayload} from '../../../../src/handlers/resolverContract';
 import { callResolver } from '../bridge';
 import {
   GENESIS_HASH,
   canonicalJsonBrowser,
-
+  human,prose,plural,utc,
   sha256HexBrowser,
 } from '../utils/cryptoAndFormat';
 
@@ -223,8 +223,6 @@ export async function verifyAuditChainWithWebCrypto(
   };
 }
 
-import type {SiteViewPayload} from '../../../../src/handlers/resolverContract';
-
 type Ledger={key:string;status:string;events:AuditEventRecord[];errors?:string[]};
 const pending=new Map<string,Promise<Ledger>>();
 export function useLedger(site:SiteViewPayload) {
@@ -249,9 +247,25 @@ export function useLedger(site:SiteViewPayload) {
  return ledger?.key===key?ledger:{key,status:'Checking',events:[]};
 }
 export function AuditLedgerTab({ledger,replay}:{ledger:Ledger;replay:(n:number)=>void}){
- return <div className="audit"><div className="ze-row-wrap"><b>SHA-256 · {ledger.status}</b><span>{ledger.events.filter(e=>!e.redacted).length} bodies checked</span>
+ const [summary,setSummary]=useState('');
+ const head=ledger.events.at(-1);
+ useEffect(()=>{
+  let current=true;
+  setSummary('');
+  if(!head)return;
+  const siteId=head.body.siteId;
+  void callResolver('inspectAuditForensics',{siteId,maxEvents:10},{silent:true}).then(r=>{
+   if(!current)return;
+   if(!r.ok)setSummary('Unavailable · '+prose(r.message));
+   else if(r.data.siteId!==siteId||r.data.headEventHash!==head.eventHash)setSummary('Ledger changed. Refresh to inspect this revision.');
+   else setSummary(prose(r.data.summary));
+  });
+  return ()=>{current=false};
+ },[head]);
+ return <div className="audit"><div className="ze-row-wrap"><b>SHA-256 · {ledger.status}</b><span>{plural(ledger.events.filter(e=>!e.redacted).length,'body','bodies')} checked</span>
  <button disabled={!ledger.events.length} onClick={()=>downloadClientFile('zeroenergy-ledger.json','application/json',JSON.stringify(ledger.events,null,2))}>Export ledger</button></div>
+ {head&&<p role="status">Audit forensics · {summary||'Checking…'}</p>}
  {ledger.errors?.map((msg,i)=><p key={i} className="hazard">{msg}</p>)}
- {ledger.events.map(e=><div className="ruled" key={e.sequence}><button onClick={()=>replay(e.sequence)}>#{e.sequence} · {e.redacted?'Restricted':e.body.eventType}</button> {e.body.timestamp} {!e.redacted&&e.body.summary}
+ {ledger.events.map(e=><div className="ruled" key={e.sequence}><button onClick={()=>replay(e.sequence)}>#{e.sequence} · {e.redacted?'Restricted':human(e.body.eventType)}</button> {utc(e.body.timestamp)} {!e.redacted&&prose(e.body.summary)}
  <details><summary>Block digests</summary><code>{e.eventHash}<br/>{e.previousHash}</code></details></div>)}</div>
 }
