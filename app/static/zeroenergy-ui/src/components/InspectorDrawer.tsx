@@ -92,7 +92,7 @@ export function FieldReview({site,user,actions,draft,recorded,update,cancel}:{si
  <button className="primary" disabled={busy||!attested||!!status} onClick={async()=>{
   setBusy(true);
   const req={siteId,expectedStamp:stamp,commandId:makeCommandId('field')};
-  const r=draft?await callResolver('dismissOrApplyDraft',{...req,draftId:draft.id,action:'APPLY'}):await callResolver('operateUnlockedDevice',{...req,...actions[recorded]});
+  const r=draft?await callResolver('dismissOrApplyDraft',{...req,draftId:draft.id,action:'APPLY',confirmedActionCount:checked.length}):await callResolver('operateUnlockedDevice',{...req,...actions[recorded]});
   if(r.ok)update(r.data);else{setStatus(prose(r.message));setBusy(false)}
  }}>{actions.length===1?'Record Field Operation':draft?`Record ${actions.length} field operations`:`Record operation ${recorded+1} of ${actions.length}`}</button></>
 }

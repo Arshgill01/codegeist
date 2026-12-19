@@ -70,7 +70,7 @@ Legend: **`S`** = conflict if permits share the **same zone**; **`A`** = conflic
 ## 3b. Audit Forensics (`inspect-audit-forensics`) & Self-Healing Outbox
 
 - `inspect-audit-forensics` re-verifies the full SHA-256 hash chain (`chainValid`, `checkedEventCount`, `failureSummary`), lists active `DRIFT_DETECTED` alarms (Jira status moved ahead of zero-energy proof), and reconstructs redacted deltas (device positions, lock counts, permit-state changes) for the most recent events from content-addressed manifests.
-- Jira projections run one batched live-issue fetch per sync, skip identical writes, and record failures in `ze-outbox`; `reconcilePendingOutbox` retries `SYNC_FAILED` / `SYNC_CONFLICT` items against the current authoritative snapshot and re-posts failed evidence receipts.
+- Jira projections run one batched live-issue fetch per sync, skip identical writes, and record failures in `ze-outbox`; `reconcilePendingOutbox` retries all non-`SYNCED` items (`PENDING`, `SYNC_FAILED`, `SYNC_CONFLICT`) against the current authoritative snapshot and re-posts failed evidence receipts.
 
 ## 4. Fail-Closed Permission Redaction Rules (`403` / `404`)
 
