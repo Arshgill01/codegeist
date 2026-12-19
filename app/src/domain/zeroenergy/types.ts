@@ -663,6 +663,7 @@ export interface PermitWorkGate {
   workActiveAllowed: boolean;
   reason: string;
   validUntilMs: number | null;
+  validUntilIso: string | null;
   proofDigest: string | null;
 }
 

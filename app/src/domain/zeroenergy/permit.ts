@@ -78,14 +78,16 @@ function workGate(
   const verifiedPhase = p.phase === 'ZERO_ENERGY_VERIFIED' || p.phase === 'WORK_ACTIVE';
   const workActiveAllowed = verifiedPhase && evaluation.zeroEnergyVerified && !evaluation.hasActiveHazard;
   if (workActiveAllowed) {
+    const validUntilIso = validUntilMs !== null ? new Date(validUntilMs).toISOString() : null;
     const proof = proofDigest ? `, Menger isolation proof ${proofDigest.slice(0, 16)}` : '';
-    const validity = validUntilMs !== null
-      ? `; zero-energy evidence valid until ${new Date(validUntilMs).toISOString()}`
+    const validity = validUntilIso !== null
+      ? `; zero-energy evidence valid until ${validUntilIso}`
       : evaluation.evidenceSustained ? '; WORK_ACTIVE evidence sustained (no re-accumulating residual)' : '';
     return {
       workActiveAllowed,
       reason: `ALLOW: ${p.issueKey} zero energy verified on ${p.scope.targetNodeId} (${evaluation.lockCount} personal lock(s), ${evaluation.backfeedCount} backfeed path(s)${proof})${validity}.`,
       validUntilMs,
+      validUntilIso,
       proofDigest,
     };
   }
@@ -97,6 +99,7 @@ function workGate(
     workActiveAllowed,
     reason: [...new Set(reasons)].join('; ') || `Permit state ${evaluation.effectiveState} blocks WORK_ACTIVE`,
     validUntilMs: null,
+    validUntilIso: null,
     proofDigest,
   };
 }
@@ -253,7 +256,7 @@ export function buildPermitEntityProperty(
     hasActiveHazard: evaluation.hasActiveHazard ? 'true' : 'false',
     snapshotRevision: snapshot.revision, auditHash, updatedAt: nowIso,
     gate: evaluation.gate ?? {
-      workActiveAllowed: false, reason: 'Permit gate unavailable — re-evaluate in ZeroEnergy Studio.', validUntilMs: null, proofDigest: null,
+      workActiveAllowed: false, reason: 'Permit gate unavailable — re-evaluate in ZeroEnergy Studio.', validUntilMs: null, validUntilIso: null, proofDigest: null,
     },
   };
 }

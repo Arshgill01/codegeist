@@ -248,8 +248,8 @@ modules:
         let permit = issue.properties['com.zeroenergy.permit'];
         let gate = permit?.gate;
         permit == null ? true : (gate == null ? 'ZeroEnergy BLOCK: permit gate not yet projected - open ZeroEnergy Studio to re-sync this permit.' :
-        (gate.workActiveAllowed != true ? 'ZeroEnergy BLOCK: ' + gate.reason :
-        ((gate.validUntilMs != null && new Date(gate.validUntilMs) <= new Date()) ? 'ZeroEnergy BLOCK: zero-energy evidence expired at ' + new Date(gate.validUntilMs).toISOString() + ' - re-verify meters before WORK_ACTIVE.' : true)))
+        (gate.workActiveAllowed != true ? 'ZeroEnergy BLOCK: ' + (gate.reason || 'open ZeroEnergy Studio') :
+        ((gate.validUntilMs != null && new Date(gate.validUntilMs) <= new Date()) ? 'ZeroEnergy BLOCK: zero-energy evidence expired at ' + (gate.validUntilIso || 'expired') + ' - re-verify meters before WORK_ACTIVE.' : true)))
       errorMessage: ZeroEnergy blocked this transition - the bound LOTO permit has not
         proven zero energy. Open ZeroEnergy Studio for the live permit gate reason.
 

@@ -56,8 +56,8 @@ function extractZeProofGateExpression(manifestText: string): string {
 
 /**
  * Evaluates a Jira Expression using a strict Jira-Expression Date shim that intentionally
- * forbids JavaScript's `.getTime()` method (which does not exist on Jira Expressions' Date type)
- * while supporting `new Date()`, `new Date(ms)`, `.toISOString()`, and relational comparisons (`<=`).
+ * forbids JavaScript's `.getTime()` and `.toISOString()` methods (neither exists on Jira
+ * Expressions' Date type) while supporting `new Date()`, `new Date(ms)`, and relational comparisons (`<=`).
  */
 function evalJiraExpressionStrict(
   expression: string,
@@ -69,8 +69,8 @@ function evalJiraExpressionStrict(
     constructor(value?: number | string) {
       this.ms = value === undefined ? nowMs : typeof value === 'number' ? value : Date.parse(value);
     }
-    toISOString(): string {
-      return new Date(this.ms).toISOString();
+    toISOString(): never {
+      throw new TypeError('Jira Expressions Date does not implement .toISOString()');
     }
     valueOf(): number {
       return this.ms;
@@ -99,16 +99,23 @@ function evalJiraExpressionStrict(
   return fn(issue, JiraExprDate);
 }
 
-test('CP1.1 ze-proof-gate Jira Expression forbids .getTime() and evaluates all 4 gate states cleanly', () => {
+test('CP1.1 ze-proof-gate Jira Expression forbids .getTime()/.toISOString() and evaluates all gate states cleanly', () => {
   const manifest = readFileSync('manifest.yml', 'utf8');
   assert.equal(
     /\.getTime\s*\(/.test(manifest),
     false,
     'manifest.yml Jira Expressions must never call .getTime() (unsupported in Jira Expressions)',
   );
+  assert.equal(
+    /\.toISOString\s*\(/.test(manifest),
+    false,
+    'manifest.yml Jira Expressions must never call .toISOString() (unsupported in Jira Expressions)',
+  );
 
   const expr = extractZeProofGateExpression(manifest);
   assert.ok(expr.includes('new Date(gate.validUntilMs) <= new Date()'));
+  assert.ok(expr.includes("(gate.validUntilIso || 'expired')"));
+  assert.ok(expr.includes("(gate.reason || 'open ZeroEnergy Studio')"));
 
   const nowMs = Date.parse('2026-12-19T12:00:00.000Z');
 
@@ -125,6 +132,7 @@ test('CP1.1 ze-proof-gate Jira Expression forbids .getTime() and evaluates all 4
             workActiveAllowed: false,
             reason: 'Residual A4 still pressurized at 185.0 PSI',
             validUntilMs: null,
+            validUntilIso: null,
           },
         },
       },
@@ -132,6 +140,25 @@ test('CP1.1 ze-proof-gate Jira Expression forbids .getTime() and evaluates all 4
     nowMs,
   );
   assert.equal(draftResult, 'ZeroEnergy BLOCK: Residual A4 still pressurized at 185.0 PSI');
+
+  // 2b. Bound permit with null reason -> never interpolates "null"
+  const nullReasonResult = evalJiraExpressionStrict(
+    expr,
+    {
+      properties: {
+        'com.zeroenergy.permit': {
+          gate: {
+            workActiveAllowed: false,
+            reason: null,
+            validUntilMs: null,
+            validUntilIso: null,
+          },
+        },
+      },
+    },
+    nowMs,
+  );
+  assert.equal(nullReasonResult, 'ZeroEnergy BLOCK: open ZeroEnergy Studio');
 
   // 3. Bound ZERO_ENERGY_VERIFIED permit (unexpired) -> allowed (previously crashed on .getTime()!)
   const verifiedUnexpired = evalJiraExpressionStrict(
@@ -143,6 +170,7 @@ test('CP1.1 ze-proof-gate Jira Expression forbids .getTime() and evaluates all 4
             workActiveAllowed: true,
             reason: 'Verified zero energy',
             validUntilMs: nowMs + 15 * 60 * 1000,
+            validUntilIso: new Date(nowMs + 15 * 60 * 1000).toISOString(),
           },
         },
       },
@@ -151,8 +179,9 @@ test('CP1.1 ze-proof-gate Jira Expression forbids .getTime() and evaluates all 4
   );
   assert.equal(verifiedUnexpired, true);
 
-  // 4. Bound ZERO_ENERGY_VERIFIED permit (expired) -> blocked with ISO timestamp
+  // 4. Bound ZERO_ENERGY_VERIFIED permit (expired) -> blocked with projected validUntilIso (no .toISOString() call!)
   const expiredAtMs = nowMs - 60 * 1000;
+  const expiredAtIso = new Date(expiredAtMs).toISOString();
   const verifiedExpired = evalJiraExpressionStrict(
     expr,
     {
@@ -162,6 +191,7 @@ test('CP1.1 ze-proof-gate Jira Expression forbids .getTime() and evaluates all 4
             workActiveAllowed: true,
             reason: 'Verified zero energy',
             validUntilMs: expiredAtMs,
+            validUntilIso: expiredAtIso,
           },
         },
       },
@@ -170,7 +200,29 @@ test('CP1.1 ze-proof-gate Jira Expression forbids .getTime() and evaluates all 4
   );
   assert.equal(
     verifiedExpired,
-    `ZeroEnergy BLOCK: zero-energy evidence expired at ${new Date(expiredAtMs).toISOString()} - re-verify meters before WORK_ACTIVE.`,
+    `ZeroEnergy BLOCK: zero-energy evidence expired at ${expiredAtIso} - re-verify meters before WORK_ACTIVE.`,
+  );
+
+  // 4b. Bound expired permit without validUntilIso (legacy projected property) -> falls back to 'expired' cleanly
+  const verifiedExpiredLegacy = evalJiraExpressionStrict(
+    expr,
+    {
+      properties: {
+        'com.zeroenergy.permit': {
+          gate: {
+            workActiveAllowed: true,
+            reason: 'Verified zero energy',
+            validUntilMs: expiredAtMs,
+            validUntilIso: null,
+          },
+        },
+      },
+    },
+    nowMs,
+  );
+  assert.equal(
+    verifiedExpiredLegacy,
+    'ZeroEnergy BLOCK: zero-energy evidence expired at expired - re-verify meters before WORK_ACTIVE.',
   );
 
   // 5. Bound issue missing projected gate object -> fail closed
@@ -763,7 +815,7 @@ test('CP2.4 Word-boundary redaction avoids substring corruption (P-2 vs P-201, A
         missingIsolators: [], unresolvedResidualIds: [], missingMeterIds: [], backfeedWitnesses: [],
         blockingReasons: ['Secret reason mentioning P-2 on P-201'],
         canTransitionTo: {} as never,
-        gate: { workActiveAllowed: true, reason: 'ALLOW: P-2 on PDA', validUntilMs: null, proofDigest: null },
+        gate: { workActiveAllowed: true, reason: 'ALLOW: P-2 on PDA', validUntilMs: null, validUntilIso: null, proofDigest: null },
       },
     },
     deviceLocks: {

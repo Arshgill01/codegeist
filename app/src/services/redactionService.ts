@@ -32,24 +32,35 @@ function escapeRegex(raw: string): string {
 
 function replaceKeyToken(text: string, token: string, replacement: string): string {
   if (!token) return text;
-  const rx = new RegExp(`(?<![A-Za-z0-9])${escapeRegex(token)}(?![A-Za-z0-9])`, 'g');
+  const rx = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegex(token)}(?![A-Za-z0-9_-])`, 'g');
   return text.replace(rx, replacement);
 }
 
 function replaceNameToken(text: string, token: string, replacement: string): string {
   if (!token) return text;
-  const rx = new RegExp(`(?<![A-Za-z0-9_])${escapeRegex(token)}(?![A-Za-z0-9_])`, 'g');
+  const rx = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegex(token)}(?![A-Za-z0-9_-])`, 'g');
   return text.replace(rx, replacement);
+}
+
+function replaceEmbeddedIdKeyToken(text: string, token: string, replacement: string): string {
+  if (!token) return text;
+  const esc = escapeRegex(token);
+  const embeddedRx = new RegExp(
+    `((?:^|[^A-Za-z0-9_])(?:PRM|PL|CLM|SN|C|EV|HO|E3|WORK)-(?:PRM-)?)${esc}(?![A-Za-z0-9])`,
+    'g',
+  );
+  const withEmbeddedMasked = text.replace(embeddedRx, (_match, prefix: string) => prefix + replacement);
+  return replaceKeyToken(withEmbeddedMasked, token, replacement);
 }
 
 // Some legacy permit, lock and claim IDs embed Jira keys. Preserve distinct references
 // across maps and arrays even when several restricted tickets share one device.
-function maskReferences<T>(value: T, keys: string[]): T {
+export function maskReferences<T>(value: T, keys: string[]): T {
   if (!keys.length) return value;
   const aliases = [...new Set(keys.filter(Boolean))].sort((a, b) => b.length - a.length || a.localeCompare(b));
   function mask(text: string) {
     let out = text;
-    for (const [i, key] of aliases.entries()) out = replaceKeyToken(out, key, 'restricted-' + (i + 1));
+    for (const [i, key] of aliases.entries()) out = replaceEmbeddedIdKeyToken(out, key, 'restricted-' + (i + 1));
     return out;
   }
   function visit(item: unknown): unknown {
@@ -401,9 +412,9 @@ export function redactAuditEvents(
   });
 }
 
-function collectRestrictedIdentities(
+export function collectRestrictedIdentities(
   liveIssues: Record<string, JiraIssueLiveStatus>,
-  snapshot?: SiteSnapshot,
+  snapshot?: SiteSnapshot | SiteSnapshot[],
 ): { restrictedKeys: string[]; restrictedNames: string[] } {
   const restrictedKeys = new Set<string>();
   const restrictedNames = new Set<string>();
@@ -414,38 +425,61 @@ function collectRestrictedIdentities(
     }
   }
 
-  if (snapshot) {
+  const snapshots = Array.isArray(snapshot) ? snapshot : snapshot ? [snapshot] : [];
+  if (snapshots.length > 0) {
     const restrictedPermitIds = new Set<string>();
     const accessibleNames = new Set<string>();
-    for (const permit of Object.values(snapshot.permits)) {
-      if (!isLiveIssueAccessible(liveIssues, permit.jiraIssueId, permit.issueKey)) {
-        restrictedPermitIds.add(permit.id);
-        if (permit.issueKey) restrictedKeys.add(permit.issueKey);
+    for (const snap of snapshots) {
+      for (const permit of Object.values(snap.permits)) {
+        if (!isLiveIssueAccessible(liveIssues, permit.jiraIssueId, permit.issueKey)) {
+          restrictedPermitIds.add(permit.id);
+          if (permit.issueKey) restrictedKeys.add(permit.issueKey);
+        }
       }
     }
-    for (const claim of Object.values(snapshot.claims)) {
-      if (!restrictedPermitIds.has(claim.permitId)) {
-        const lock = snapshot.personalLocks[claim.personalLockId];
-        if (lock?.holderDisplayName) accessibleNames.add(lock.holderDisplayName);
+    for (const snap of snapshots) {
+      for (const claim of Object.values(snap.claims)) {
+        if (!restrictedPermitIds.has(claim.permitId)) {
+          const lock = snap.personalLocks[claim.personalLockId];
+          if (lock?.holderDisplayName) accessibleNames.add(lock.holderDisplayName);
+        }
+      }
+      for (const entries of Object.values(snap.meters)) {
+        for (const e of entries) {
+          if ('permitId' in e && e.permitId && !restrictedPermitIds.has(String(e.permitId)) && e.verifiedByName) {
+            accessibleNames.add(e.verifiedByName);
+          }
+        }
       }
     }
-    for (const permit of Object.values(snapshot.permits)) {
-      if (!restrictedPermitIds.has(permit.id)) continue;
-      for (const h of permit.handoverHistory ?? []) {
-        if (h.outgoingDisplayName && !accessibleNames.has(h.outgoingDisplayName)) restrictedNames.add(h.outgoingDisplayName);
-        if (h.incomingDisplayName && !accessibleNames.has(h.incomingDisplayName)) restrictedNames.add(h.incomingDisplayName);
+    const pushRestricted = (name?: string) => {
+      if (name && name !== REDACTED_WORKER_LABEL && !accessibleNames.has(name)) {
+        restrictedNames.add(name);
       }
-      for (const r of permit.emergencyRemovals ?? []) {
-        if (r.absentHolderDisplayName && !accessibleNames.has(r.absentHolderDisplayName)) restrictedNames.add(r.absentHolderDisplayName);
-        if (r.supervisorDisplayName && !accessibleNames.has(r.supervisorDisplayName)) restrictedNames.add(r.supervisorDisplayName);
-        if (r.witnessName && !accessibleNames.has(r.witnessName)) restrictedNames.add(r.witnessName);
+    };
+    for (const snap of snapshots) {
+      for (const permit of Object.values(snap.permits)) {
+        if (!restrictedPermitIds.has(permit.id)) continue;
+        for (const h of permit.handoverHistory ?? []) {
+          pushRestricted(h.outgoingDisplayName);
+          pushRestricted(h.incomingDisplayName);
+        }
+        for (const r of permit.emergencyRemovals ?? []) {
+          pushRestricted(r.absentHolderDisplayName);
+          pushRestricted(r.supervisorDisplayName);
+          pushRestricted(r.witnessName);
+        }
       }
-    }
-    for (const claim of Object.values(snapshot.claims)) {
-      if (!restrictedPermitIds.has(claim.permitId)) continue;
-      const lock = snapshot.personalLocks[claim.personalLockId];
-      if (lock?.holderDisplayName && !accessibleNames.has(lock.holderDisplayName)) {
-        restrictedNames.add(lock.holderDisplayName);
+      for (const claim of Object.values(snap.claims)) {
+        if (!restrictedPermitIds.has(claim.permitId)) continue;
+        pushRestricted(snap.personalLocks[claim.personalLockId]?.holderDisplayName);
+      }
+      for (const entries of Object.values(snap.meters)) {
+        for (const e of entries) {
+          if ('permitId' in e && e.permitId && restrictedPermitIds.has(String(e.permitId))) {
+            pushRestricted(e.verifiedByName);
+          }
+        }
       }
     }
   }

@@ -40,6 +40,8 @@ const ISSUE_KEY_REGEX = /^[A-Za-z][A-Za-z0-9_]*-\d+$/;
 const MAX_RATIONALE_LENGTH = 4000;
 
 export interface ActionPayloadBase {
+  inputs?: Record<string, unknown>;
+  payload?: Record<string, unknown>;
   context?: {
     jira?: {
       issueKey?: unknown;
@@ -47,6 +49,38 @@ export interface ActionPayloadBase {
       projectKey?: unknown;
     };
   };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Unwraps Forge / Rovo / MCP / Automation action payloads across flat objects,
+ * `{ inputs: { ... } }`, and `{ payload: { ... } }` envelopes while preserving `context`.
+ */
+export function unwrapActionInput<T extends Record<string, unknown> = Record<string, unknown>>(
+  raw: unknown,
+): ActionPayloadBase & Partial<T> {
+  if (!isPlainRecord(raw)) {
+    return {} as ActionPayloadBase & Partial<T>;
+  }
+  const topContext = isPlainRecord(raw.context) ? raw.context : undefined;
+  let inner: Record<string, unknown> = raw;
+  if (isPlainRecord(raw.inputs)) {
+    inner = { ...raw, ...raw.inputs };
+  } else if (isPlainRecord(raw.payload)) {
+    const payloadRec = raw.payload;
+    if (isPlainRecord(payloadRec.inputs)) {
+      inner = { ...raw, ...payloadRec, ...payloadRec.inputs };
+    } else {
+      inner = { ...raw, ...payloadRec };
+    }
+  }
+  if (topContext && !isPlainRecord(inner.context)) {
+    inner = { ...inner, context: topContext };
+  }
+  return inner as ActionPayloadBase & Partial<T>;
 }
 
 export interface ComputeSafeIsolationActionOutput {
@@ -364,11 +398,12 @@ export function createSafetyActionHandlers(
   service: SafetyCommandService = defaultSafetyCommandService,
 ) {
   async function computeSafeIsolationAction(
-    payload?: ActionPayloadBase & { siteId?: unknown; equipmentId?: unknown; minBarriers?: unknown },
+    rawPayload?: ActionPayloadBase & { siteId?: unknown; equipmentId?: unknown; minBarriers?: unknown },
   ): Promise<ComputeSafeIsolationActionOutput> {
-    const requestedSiteId = readOptionalString(payload?.siteId);
-    const equipmentId = readOptionalString(payload?.equipmentId);
-    const rawBarriers = payload?.minBarriers;
+    const payload = unwrapActionInput<{ siteId?: unknown; equipmentId?: unknown; minBarriers?: unknown }>(rawPayload);
+    const requestedSiteId = readOptionalString(payload.siteId);
+    const equipmentId = readOptionalString(payload.equipmentId);
+    const rawBarriers = payload.minBarriers;
     const minBarriers = rawBarriers === 2 || rawBarriers === '2' ? 2 : 1;
 
     const failClosed = (reason: string): ComputeSafeIsolationActionOutput => ({
@@ -449,17 +484,23 @@ export function createSafetyActionHandlers(
   }
 
   async function simulateSwitchActionHandler(
-    payload?: ActionPayloadBase & {
+    rawPayload?: ActionPayloadBase & {
       siteId?: unknown;
       deviceId?: unknown;
       desiredPosition?: unknown;
       restoreTargetNodeId?: unknown;
     },
   ): Promise<SimulateSwitchActionOutput> {
-    const requestedSiteId = readOptionalString(payload?.siteId);
-    const deviceId = readOptionalString(payload?.deviceId);
-    const rawPosition = readOptionalString(payload?.desiredPosition)?.toUpperCase();
-    const restoreTargetNodeId = readOptionalString(payload?.restoreTargetNodeId);
+    const payload = unwrapActionInput<{
+      siteId?: unknown;
+      deviceId?: unknown;
+      desiredPosition?: unknown;
+      restoreTargetNodeId?: unknown;
+    }>(rawPayload);
+    const requestedSiteId = readOptionalString(payload.siteId);
+    const deviceId = readOptionalString(payload.deviceId);
+    const rawPosition = readOptionalString(payload.desiredPosition)?.toUpperCase();
+    const restoreTargetNodeId = readOptionalString(payload.restoreTargetNodeId);
 
     const failClosed = (reason: string): SimulateSwitchActionOutput => ({
       decision: 'UNKNOWN',
@@ -573,10 +614,11 @@ export function createSafetyActionHandlers(
   }
 
   async function evaluatePermitGateAction(
-    payload?: ActionPayloadBase & { issueKey?: unknown; requestedTransition?: unknown },
+    rawPayload?: ActionPayloadBase & { issueKey?: unknown; requestedTransition?: unknown },
   ): Promise<EvaluatePermitGateActionOutput> {
-    const issueKey = readOptionalString(payload?.issueKey) ?? readContextIssueKey(payload);
-    const rawTransition = readOptionalString(payload?.requestedTransition)?.toUpperCase();
+    const payload = unwrapActionInput<{ issueKey?: unknown; requestedTransition?: unknown }>(rawPayload);
+    const issueKey = readOptionalString(payload.issueKey) ?? readContextIssueKey(payload);
+    const rawTransition = readOptionalString(payload.requestedTransition)?.toUpperCase();
 
     const failClosed = (blockingReason: string): EvaluatePermitGateActionOutput => ({
       gateDecision: 'UNKNOWN',
@@ -625,11 +667,12 @@ export function createSafetyActionHandlers(
   }
 
   async function inspectGroupLockboxAction(
-    payload?: ActionPayloadBase & { siteId?: unknown; deviceId?: unknown; issueKey?: unknown },
+    rawPayload?: ActionPayloadBase & { siteId?: unknown; deviceId?: unknown; issueKey?: unknown },
   ): Promise<InspectGroupLockboxActionOutput> {
-    const requestedSiteId = readOptionalString(payload?.siteId);
-    const deviceId = readOptionalString(payload?.deviceId);
-    const explicitIssueKey = readOptionalString(payload?.issueKey);
+    const payload = unwrapActionInput<{ siteId?: unknown; deviceId?: unknown; issueKey?: unknown }>(rawPayload);
+    const requestedSiteId = readOptionalString(payload.siteId);
+    const deviceId = readOptionalString(payload.deviceId);
+    const explicitIssueKey = readOptionalString(payload.issueKey);
     const issueKey =
       explicitIssueKey ?? (!deviceId && !requestedSiteId ? readContextIssueKey(payload) : undefined);
 
@@ -682,9 +725,10 @@ export function createSafetyActionHandlers(
   }
 
   async function optimizeSimopsScheduleAction(
-    payload?: ActionPayloadBase & { siteId?: unknown },
+    rawPayload?: ActionPayloadBase & { siteId?: unknown },
   ): Promise<OptimizeSimopsScheduleActionOutput> {
-    const requestedSiteId = readOptionalString(payload?.siteId);
+    const payload = unwrapActionInput<{ siteId?: unknown }>(rawPayload);
+    const requestedSiteId = readOptionalString(payload.siteId);
 
     const failClosed = (summary: string): OptimizeSimopsScheduleActionOutput => ({
       status: 'UNKNOWN',
@@ -745,7 +789,7 @@ export function createSafetyActionHandlers(
   }
 
   async function stageIsolationRemediationAction(
-    payload?: ActionPayloadBase & {
+    rawPayload?: ActionPayloadBase & {
       siteId?: unknown;
       issueKey?: unknown;
       remediationType?: unknown;
@@ -756,6 +800,16 @@ export function createSafetyActionHandlers(
       restoreTargetNodeId?: unknown;
     },
   ): Promise<StageIsolationRemediationActionOutput> {
+    const payload = unwrapActionInput<{
+      siteId?: unknown;
+      issueKey?: unknown;
+      remediationType?: unknown;
+      rationale?: unknown;
+      confirmStage?: unknown;
+      deviceId?: unknown;
+      desiredPosition?: unknown;
+      restoreTargetNodeId?: unknown;
+    }>(rawPayload);
     const rejected = (reason: string, verification?: StagedActionVerification): StageIsolationRemediationActionOutput => ({
       staged: false,
       draftId: '',
@@ -769,36 +823,33 @@ export function createSafetyActionHandlers(
       ...(verification ? { verification } : {}),
     });
 
-    if (payload?.confirmStage !== true) {
+    if (payload.confirmStage !== true) {
       return rejected(
         'Confirmation required: confirmStage must be explicitly boolean true to stage a remediation draft. No state was modified.',
       );
     }
 
-    const rawType = readOptionalString(payload?.remediationType)?.toUpperCase();
+    const rawType = readOptionalString(payload.remediationType)?.toUpperCase();
     if (!rawType || !VALID_REMEDIATION_TYPES.has(rawType as StagedRemediationDraft['remediationType'])) {
       return rejected('Invalid remediationType. Allowed values: SAFE_RESTORATION, SIMOPS_REPAIR, ISOLATION_CHECKLIST.');
     }
 
-    const rationale = readOptionalString(payload?.rationale);
+    const rationale = readOptionalString(payload.rationale);
     if (!rationale || rationale.length > MAX_RATIONALE_LENGTH) {
       return rejected(`rationale is required and must be 1-${MAX_RATIONALE_LENGTH} characters.`);
     }
 
-    const requestedSiteId = readOptionalString(payload?.siteId);
-    if (requestedSiteId && !isValidId(requestedSiteId)) {
-      return rejected('Invalid siteId.');
-    }
+    const requestedSiteId = readOptionalString(payload.siteId);
 
-    const issueKey = readOptionalString(payload?.issueKey) ?? readContextIssueKey(payload);
+    const issueKey = readOptionalString(payload.issueKey) ?? readContextIssueKey(payload);
     if (issueKey && !ISSUE_KEY_REGEX.test(issueKey)) {
       return rejected('Invalid Jira issueKey.');
     }
 
     // Optional closed-loop switching proposal (re-verified server-side before an executable draft is stored).
-    const deviceId = readOptionalString(payload?.deviceId);
-    const desiredPosition = readOptionalString(payload?.desiredPosition)?.toUpperCase();
-    const restoreTargetNodeId = readOptionalString(payload?.restoreTargetNodeId);
+    const deviceId = readOptionalString(payload.deviceId);
+    const desiredPosition = readOptionalString(payload.desiredPosition)?.toUpperCase();
+    const restoreTargetNodeId = readOptionalString(payload.restoreTargetNodeId);
     if ((deviceId || desiredPosition || restoreTargetNodeId) && rawType !== 'SAFE_RESTORATION') {
       return rejected('deviceId / desiredPosition / restoreTargetNodeId are only valid for SAFE_RESTORATION drafts.');
     }
@@ -868,12 +919,13 @@ export function createSafetyActionHandlers(
   }
 
   async function inspectAuditForensicsAction(
-    payload?: ActionPayloadBase & { siteId?: unknown; issueKey?: unknown; maxEvents?: unknown },
+    rawPayload?: ActionPayloadBase & { siteId?: unknown; issueKey?: unknown; maxEvents?: unknown },
   ): Promise<InspectAuditForensicsActionOutput> {
-    const requestedSiteId = readOptionalString(payload?.siteId);
-    const explicitIssueKey = readOptionalString(payload?.issueKey);
+    const payload = unwrapActionInput<{ siteId?: unknown; issueKey?: unknown; maxEvents?: unknown }>(rawPayload);
+    const requestedSiteId = readOptionalString(payload.siteId);
+    const explicitIssueKey = readOptionalString(payload.issueKey);
     const issueKey = explicitIssueKey ?? (!requestedSiteId ? readContextIssueKey(payload) : undefined);
-    const rawMax = typeof payload?.maxEvents === 'string' ? Number(payload.maxEvents) : payload?.maxEvents;
+    const rawMax = typeof payload.maxEvents === 'string' ? Number(payload.maxEvents) : payload.maxEvents;
     const failClosed = (summary: string): InspectAuditForensicsActionOutput => ({
       siteId: requestedSiteId ?? '',
       chainValid: false,
@@ -888,7 +940,6 @@ export function createSafetyActionHandlers(
       details: { reason: summary },
     });
 
-    if (requestedSiteId && !isValidId(requestedSiteId)) return failClosed('Invalid siteId.');
     if (issueKey && !ISSUE_KEY_REGEX.test(issueKey)) return failClosed('Invalid Jira issueKey.');
     if (rawMax !== undefined && (typeof rawMax !== 'number' || !Number.isFinite(rawMax) || rawMax < 1)) {
       return failClosed('maxEvents must be a positive integer.');
@@ -937,9 +988,10 @@ export function createSafetyActionHandlers(
   }
 
   async function analyzeN1ResilienceAction(
-    payload?: ActionPayloadBase & { siteId?: unknown },
+    rawPayload?: ActionPayloadBase & { siteId?: unknown },
   ): Promise<AnalyzeN1ResilienceActionOutput> {
-    const requestedSiteId = readOptionalString(payload?.siteId);
+    const payload = unwrapActionInput<{ siteId?: unknown }>(rawPayload);
+    const requestedSiteId = readOptionalString(payload.siteId);
 
     const failClosed = (reason: string): AnalyzeN1ResilienceActionOutput => ({
       status: 'INCOMPLETE',
@@ -955,10 +1007,6 @@ export function createSafetyActionHandlers(
         reason,
       },
     });
-
-    if (requestedSiteId && !isValidId(requestedSiteId)) {
-      return failClosed('Invalid siteId.');
-    }
 
     try {
       const siteId = await service.resolveDefaultSiteId(requestedSiteId);
@@ -1002,15 +1050,20 @@ export function createSafetyActionHandlers(
   }
 
   async function generateSwitchingRunbookAction(
-    payload?: ActionPayloadBase & {
+    rawPayload?: ActionPayloadBase & {
       siteId?: unknown;
       equipmentId?: unknown;
       mode?: unknown;
     },
   ): Promise<GenerateSwitchingRunbookActionOutput> {
-    const requestedSiteId = readOptionalString(payload?.siteId);
-    const equipmentId = readOptionalString(payload?.equipmentId);
-    const rawMode = readOptionalString(payload?.mode)?.toUpperCase();
+    const payload = unwrapActionInput<{
+      siteId?: unknown;
+      equipmentId?: unknown;
+      mode?: unknown;
+    }>(rawPayload);
+    const requestedSiteId = readOptionalString(payload.siteId);
+    const equipmentId = readOptionalString(payload.equipmentId);
+    const rawMode = readOptionalString(payload.mode)?.toUpperCase();
 
     const failClosed = (blockingReason: string): GenerateSwitchingRunbookActionOutput => ({
       status: 'UNKNOWN_UNVERIFIED',
@@ -1029,9 +1082,6 @@ export function createSafetyActionHandlers(
       },
     });
 
-    if (requestedSiteId && !isValidId(requestedSiteId)) {
-      return failClosed('Invalid siteId.');
-    }
     if (!equipmentId || !isValidId(equipmentId)) {
       return failClosed('Missing or invalid equipmentId.');
     }
@@ -1099,9 +1149,10 @@ export function createSafetyActionHandlers(
   }
 
   async function listSitesAction(
-    payload?: ActionPayloadBase & { projectKey?: unknown },
+    rawPayload?: ActionPayloadBase & { projectKey?: unknown },
   ): Promise<ListSitesActionOutput> {
-    const projectKey = readOptionalString(payload?.projectKey);
+    const payload = unwrapActionInput<{ projectKey?: unknown }>(rawPayload);
+    const projectKey = readOptionalString(payload.projectKey);
     const empty = (summary: string): ListSitesActionOutput => ({
       siteCount: 0,
       defaultSiteId: '',
@@ -1149,14 +1200,19 @@ export function createSafetyActionHandlers(
   }
 
   async function auditProposedMopSequenceAction(
-    payload?: ActionPayloadBase & {
+    rawPayload?: ActionPayloadBase & {
       siteId?: unknown;
       stepsJson?: unknown;
       restoreTargetNodeId?: unknown;
     },
   ): Promise<AuditProposedMopSequenceActionOutput> {
-    const requestedSiteId = readOptionalString(payload?.siteId);
-    const restoreTargetNodeId = readOptionalString(payload?.restoreTargetNodeId);
+    const payload = unwrapActionInput<{
+      siteId?: unknown;
+      stepsJson?: unknown;
+      restoreTargetNodeId?: unknown;
+    }>(rawPayload);
+    const requestedSiteId = readOptionalString(payload.siteId);
+    const restoreTargetNodeId = readOptionalString(payload.restoreTargetNodeId);
 
     const failClosed = (summary: string): AuditProposedMopSequenceActionOutput => ({
       verdict: 'UNKNOWN',

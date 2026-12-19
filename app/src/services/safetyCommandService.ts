@@ -150,6 +150,8 @@ import { SafetyStore, SafetyStoreError, defaultSafetyStore } from '../storage/sa
 import type { OutboxRecord, SiteHeadRecord, SiteJqlContribution } from '../storage/safetyStore';
 import {
   REDACTED_ISSUE_LABEL,
+  collectRestrictedIdentities,
+  maskReferences,
   redactAuditEvents,
   redactDeviceLockSummaryForUser,
   redactResilienceReportForUser,
@@ -1062,10 +1064,13 @@ export class SafetyCommandService {
 
   async cleanupExampleSite(req: CleanupSiteRequest): Promise<CleanupSiteResponse> {
     const startMs = Date.now();
+    const currentUser = await this.jira.getCurrentUser();
     const loaded = await this.store.loadSiteSnapshot(req.siteId);
     if (!loaded) {
       throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
     }
+
+    await this.requireSiteCoordinator(loaded.snapshot, currentUser.accountId, 'example site cleanup');
 
     if (loaded.snapshot.isExample !== true) {
       throw new SafetyCommandError('FORBIDDEN', 'Cleanup is available only on example sites.');
@@ -1309,6 +1314,7 @@ export class SafetyCommandService {
   }
 
   async computeMinCut(req: ComputeMinCutRequest): Promise<IsolationPlan> {
+    await this.jira.getCurrentUser();
     const loaded = await this.store.loadSiteSnapshot(req.siteId);
     if (!loaded) {
       throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
@@ -2245,6 +2251,9 @@ export class SafetyCommandService {
       return { plan: visiblePlan };
     }
 
+    const currentUser = currentUserForCommit ?? (await this.jira.getCurrentUser());
+    await this.requireSiteCoordinator(snapshot, currentUser.accountId, 'SIMOPS schedule commit');
+
     if (plan.status !== 'OPTIMAL' && plan.status !== 'FEASIBLE_UNPROVEN') {
       throw new SafetyCommandError(
         'GUARD_BLOCKED',
@@ -2252,7 +2261,6 @@ export class SafetyCommandService {
       );
     }
 
-    const currentUser = currentUserForCommit ?? (await this.jira.getCurrentUser());
     const ts = this.nowIso();
     const nextSnapshot = structuredClone(snapshot);
     const updatedAllocations: Array<{ jiraIssueId: string; endMinute: number }> = [];
@@ -2943,6 +2951,11 @@ export class SafetyCommandService {
     if (!loaded) {
       throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
     }
+    await this.requireSiteCoordinator(
+      loaded.snapshot,
+      currentUser.accountId,
+      req.action === 'APPLY' ? 'staged remediation application' : 'staged remediation dismissal',
+    );
     const drafts = await this.store.listStagedDrafts(req.siteId);
     const draft = drafts.find((d) => d.id === req.draftId);
     if (!draft) {
@@ -3579,7 +3592,19 @@ export class SafetyCommandService {
     deviceId?: Id;
     issueKey?: string;
   }): Promise<GroupLockboxInspectionResult> {
-    let siteId = input.siteId;
+    const resolvedRequestedSiteId = input.siteId
+      ? await this.resolveDefaultSiteId(input.siteId)
+      : undefined;
+    if (input.siteId && !resolvedRequestedSiteId) {
+      return {
+        devices: [],
+        summary: input.issueKey
+          ? 'Unknown or inaccessible issue or site for this lockbox.'
+          : 'Requested site not found.',
+        snapshotRevision: 0,
+      };
+    }
+    let siteId = resolvedRequestedSiteId;
     let targetPermitId: Id | undefined;
 
     if (input.issueKey) {
@@ -3699,9 +3724,15 @@ export class SafetyCommandService {
     }
 
     if (input.issueKey) {
+      const opaquePermitDenied = 'Permit not found or inaccessible for this site.';
       const permit = Object.values(loaded.snapshot.permits).find(p => p.issueKey === input.issueKey);
-      if (!permit) return { staged: false, reason: 'No matching permit for this site.' };
-      await this.requirePermitAccess(permit);
+      if (!permit) return { staged: false, reason: opaquePermitDenied };
+      try {
+        await this.requirePermitAccess(permit);
+      } catch (err) {
+        if (isForgeAuthChallenge(err)) throw err;
+        return { staged: false, reason: opaquePermitDenied };
+      }
     }
 
     // Closed-loop staging: executable switch actions are re-verified server-side via simulateSwitchAction.
@@ -4012,6 +4043,17 @@ export class SafetyCommandService {
       (await this.store.getIssueBinding(jiraIssueId)) ??
       (await this.store.getIssueBindingByKey(jiraIssueId));
     if (!binding) {
+      return {
+        status: {
+          type: 'lozenge',
+          value: { label: 'LOTO PERMIT', type: 'default' },
+        },
+      };
+    }
+
+    // Verify caller's asUser() access & propagate NEEDS_AUTHENTICATION_ERR before exposing permit state.
+    const live = (await this.jira.bulkFetchLiveIssues([binding.jiraIssueId]))[binding.jiraIssueId];
+    if (!live?.accessible || live.issueId !== binding.jiraIssueId) {
       return {
         status: {
           type: 'lozenge',
@@ -4356,7 +4398,17 @@ export class SafetyCommandService {
       { nowIso: frameNowIso, recentEvents: [event] },
     );
 
-    // Collect every restricted Jira key referenced in afterSnapshot, beforeSnapshot, or event body.
+    const currentSnapshot =
+      head.manifestHash !== event.body.afterManifestHash
+        ? await this.store.loadSnapshotByManifestHash(req.siteId, head.manifestHash).catch(() => undefined)
+        : undefined;
+    const replaySnapshots = [
+      afterSnapshot,
+      ...(beforeSnapshot ? [beforeSnapshot] : []),
+      ...(currentSnapshot ? [currentSnapshot] : []),
+    ];
+
+    // Collect every restricted Jira key & worker identity referenced across replay snapshots or event body.
     const candidateKeys = new Set<string>(issueIdByKey.keys());
     if (event.body.issueKey) candidateKeys.add(event.body.issueKey);
     if (Array.isArray(event.body.details?.createdIssueKeys)) {
@@ -4364,34 +4416,21 @@ export class SafetyCommandService {
         if (typeof k === 'string') candidateKeys.add(k);
       }
     }
-    const restrictedKeys = [...candidateKeys].filter((key) => {
+    const { restrictedKeys: snapshotRestrictedKeys, restrictedNames } = collectRestrictedIdentities(
+      liveIssues,
+      replaySnapshots,
+    );
+    const restrictedKeySet = new Set<string>(snapshotRestrictedKeys);
+    for (const key of candidateKeys) {
       const id = issueIdByKey.get(key);
       const status = liveIssues[id ?? key];
-      return !status?.accessible || (id ? status.issueId !== id : status.issueKey !== key);
-    });
-    const restrictedKeySet = new Set(restrictedKeys);
-
-    const [redactedEvent] = redactAuditEvents([event], restrictedKeys);
-
-    const aliasMap = new Map(
-      [...restrictedKeySet]
-        .sort((a, b) => b.length - a.length || a.localeCompare(b))
-        .map((k, idx) => [k, `restricted-${idx + 1}`]),
-    );
-    const maskId = (val: string): string => {
-      let out = val;
-      for (const [k, alias] of aliasMap.entries()) {
-        out = out.split(k).join(alias);
+      if (!status?.accessible || (id ? status.issueId !== id : status.issueKey !== key)) {
+        restrictedKeySet.add(key);
       }
-      return out;
-    };
-    const sanitizeHighlight = (text: string): string => {
-      let out = text;
-      for (const k of restrictedKeys) {
-        if (k) out = out.split(k).join(REDACTED_ISSUE_LABEL);
-      }
-      return out;
-    };
+    }
+    const restrictedKeys = [...restrictedKeySet];
+
+    const [redactedEvent] = redactAuditEvents([event], restrictedKeys, restrictedNames);
 
     const redactedDelta: ReplayFrameDelta = {
       ...rawDelta,
@@ -4399,12 +4438,14 @@ export class SafetyCommandService {
         restrictedKeySet.has(change.issueKey)
           ? {
               ...change,
-              permitId: maskId(change.permitId),
+              permitId: maskReferences(change.permitId, restrictedKeys),
               issueKey: REDACTED_ISSUE_LABEL,
             }
           : change,
       ),
-      highlights: rawDelta.highlights.map(sanitizeHighlight),
+      highlights: rawDelta.highlights.map((text) =>
+        sanitizeText(text, restrictedKeys, restrictedNames),
+      ),
     };
 
     return {
@@ -4505,6 +4546,11 @@ export class SafetyCommandService {
     if (!loaded) {
       throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
     }
+    await this.requireSiteCoordinator(
+      loaded.snapshot,
+      currentUser.accountId,
+      'unlocked switchgear operation',
+    );
 
     return this.executeSafeSwitchActions(
       loaded.snapshot,
@@ -4537,6 +4583,7 @@ export class SafetyCommandService {
       throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
     }
     const { snapshot } = loaded;
+    await this.requireSiteCoordinator(snapshot, currentUser.accountId, 'schematic layout update');
     const nextSnapshot = structuredClone(snapshot);
     const nodeById = new Map(nextSnapshot.topology.nodes.map((n) => [n.id, n]));
     const zoneById = new Map(nextSnapshot.topology.zones.map((z) => [z.id, z]));
@@ -4656,6 +4703,11 @@ export class SafetyCommandService {
       throw new SafetyCommandError('NOT_FOUND', `Site ${req.siteId} not found`);
     }
     const { snapshot } = loaded;
+    await this.requireSiteCoordinator(
+      snapshot,
+      currentUser.accountId,
+      'permit topology re-baselining',
+    );
     if (!snapshot.topology.verified) {
       throw new SafetyCommandError(
         'GUARD_BLOCKED',
@@ -5518,7 +5570,18 @@ export class SafetyCommandService {
    * event deltas (device / lock / permit-state changes reconstructed from content-addressed manifests).
    */
   async inspectAuditForensics(req: InspectAuditForensicsRequest): Promise<AuditForensicsReport> {
-    let siteId = req.siteId;
+    const resolvedRequestedSiteId = req.siteId
+      ? await this.resolveDefaultSiteId(req.siteId)
+      : undefined;
+    if (req.siteId && !resolvedRequestedSiteId) {
+      throw new SafetyCommandError(
+        'NOT_FOUND',
+        req.issueKey
+          ? 'Requested issue is not bound to an accessible ZeroEnergy permit.'
+          : `Site ${req.siteId} not found.`,
+      );
+    }
+    let siteId = resolvedRequestedSiteId;
     if (req.issueKey) {
       const binding = (await this.store.getIssueBindingByKey(req.issueKey)) ?? (await this.store.getIssueBinding(req.issueKey));
       if (!binding || (siteId && binding.siteId !== siteId)) {
