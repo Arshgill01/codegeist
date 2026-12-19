@@ -350,6 +350,14 @@ export interface StagedActionVerification {
   restoresTarget?: boolean;
 }
 
+export interface WorkflowGateStatus {
+  attached: boolean;
+  mode: 'AUTO_WIRED' | 'EXISTING' | 'FALLBACK_DRIFT_ONLY';
+  detail: string;
+  workflowName?: string;
+  transitionNames?: string[];
+}
+
 export interface SiteSnapshot {
   siteId: Id;
   projectKey: string;
@@ -367,6 +375,7 @@ export interface SiteSnapshot {
   personalLocks: Record<Id, PersonalLock>;
   claims: Record<Id, ProtectionClaim>;
   turnaroundAnchorIso: string;
+  workflowGateStatus?: WorkflowGateStatus;
 }
 
 // --- Algorithm A: Reachability & Witnesses ---

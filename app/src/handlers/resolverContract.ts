@@ -24,9 +24,10 @@ import type {
   SwitchAction,
   SwitchingRunbook,
   Topology,
+  WorkflowGateStatus,
 } from '../domain/zeroenergy/types';
 
-export type { PresetId };
+export type { PresetId, WorkflowGateStatus };
 
 export interface CurrentUserInfo {
   accountId: string;
@@ -124,12 +125,15 @@ export interface SeedPresetRequest {
   presetId: PresetId;
   projectKey: string;
   issueTypeId?: string;
+  /** Attempt to auto-attach `ze-proof-gate` onto the project's In Progress transitions (defaults to true). */
+  autoWireWorkflowGate?: boolean;
 }
 
 export interface SeedPresetResponse {
   site: SiteViewPayload;
   createdIssueKeys: string[];
   durationMs: number;
+  workflowGateStatus?: WorkflowGateStatus;
 }
 
 export interface CleanupSiteRequest {

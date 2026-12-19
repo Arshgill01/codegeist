@@ -84,6 +84,7 @@ import type {
   SwitchAction,
   SwitchingRunbook,
   Topology,
+  WorkflowGateStatus,
 } from '../domain/zeroenergy/types';
 import type {
   AcknowledgeEmergencyRemovalRequest,
@@ -745,6 +746,7 @@ export class SafetyCommandService {
 
     const currentUser = await this.jira.getCurrentUser();
     let issueTypeId = req.issueTypeId;
+    let projectId: string | undefined;
     if (!issueTypeId) {
       const { projects } = await this.jira.discoverCompatibleProjects();
       const matched = projects.find((p) => p.key === req.projectKey);
@@ -755,6 +757,7 @@ export class SafetyCommandService {
         );
       }
       issueTypeId = matched.issueTypeId;
+      projectId = matched.id;
     }
 
     const ts = this.nowIso();
@@ -801,13 +804,32 @@ export class SafetyCommandService {
       propertiesByPermitId,
     );
 
-    const finalSnapshot = buildFixture({
-      siteId,
-      projectKey: req.projectKey,
-      currentUser: { accountId: currentUser.accountId, displayName: currentUser.displayName },
-      jiraIssues: created,
-      nowIso: ts,
-    });
+    const autoWire = req.autoWireWorkflowGate !== false;
+    const workflowGateStatus: WorkflowGateStatus =
+      autoWire && typeof this.jira.ensureWorkflowProofGate === 'function'
+        ? await this.jira.ensureWorkflowProofGate({
+            projectKey: req.projectKey,
+            projectId,
+            issueTypeId,
+          })
+        : {
+            attached: false,
+            mode: 'FALLBACK_DRIFT_ONLY',
+            detail: autoWire
+              ? 'Workflow gate auto-wiring unavailable on this Jira adapter; DRIFT_DETECTED monitoring remains active.'
+              : 'Workflow gate auto-wiring disabled (autoWireWorkflowGate=false); DRIFT_DETECTED monitoring remains active.',
+          };
+
+    const finalSnapshot: SiteSnapshot = {
+      ...buildFixture({
+        siteId,
+        projectKey: req.projectKey,
+        currentUser: { accountId: currentUser.accountId, displayName: currentUser.displayName },
+        jiraIssues: created,
+        nowIso: ts,
+      }),
+      workflowGateStatus,
+    };
 
     const commandId = `seed-${siteId}`;
     const commitResult = await this.store.commitSiteCommand({
@@ -886,6 +908,7 @@ export class SafetyCommandService {
       site,
       createdIssueKeys: created.map((c) => c.issueKey),
       durationMs: Date.now() - startMs,
+      workflowGateStatus,
     };
   }
 

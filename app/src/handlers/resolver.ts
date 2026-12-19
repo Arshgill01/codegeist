@@ -289,6 +289,9 @@ export function createResolverDefinitions(service: SafetyCommandService = defaul
         presetId,
         projectKey: requireNonEmptyString(obj, 'projectKey'),
         issueTypeId: optionalNonEmptyString(obj.issueTypeId),
+        ...(typeof obj.autoWireWorkflowGate === 'boolean'
+          ? { autoWireWorkflowGate: obj.autoWireWorkflowGate }
+          : {}),
       };
       return service.seedPresetSite(req);
     }),

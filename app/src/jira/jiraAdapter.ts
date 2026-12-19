@@ -1,10 +1,10 @@
-import api, { NeedsAuthenticationError, route } from '@forge/api';
+import api, { NeedsAuthenticationError, getAppContext, route } from '@forge/api';
 import type { Route } from '@forge/api';
 import { createJqlSharingLockHandler, jqlBackfeedHazardHandler, jqlUnverifiedIsolationHandler } from '../handlers/jqlFunctions';
 import type { JqlFunctionClause } from '../handlers/jqlFunctions';
 import type { JqlPrecomputedIndex } from '../storage/safetyStore';
 import type { PresetPermitBlueprint } from '../domain/zeroenergy/fixtures';
-import type { JiraPermitEntityProperty, PermitEvidenceReceipt } from '../domain/zeroenergy/types';
+import type { JiraPermitEntityProperty, PermitEvidenceReceipt, WorkflowGateStatus } from '../domain/zeroenergy/types';
 import type {
   CompatibleProjectInfo,
   CurrentUserInfo,
@@ -14,6 +14,10 @@ import type {
 
 export const PERMIT_PROPERTY_KEY = 'com.zeroenergy.permit';
 export const RECEIPT_COMMENT_PROPERTY_KEY = 'com.zeroenergy.receipt';
+export const WORKFLOW_VALIDATOR_MODULE_KEY = 'ze-proof-gate';
+const RECEIPT_HEADING_PREFIX = 'ZeroEnergy Evidence Receipt — ';
+const RECEIPT_FOOTER_MARKER = 'Authoritative record: ZeroEnergy SHA-256 audit ledger';
+const DEFAULT_APP_UUID = '3cb16b03-18e1-4c7d-b278-2c47a0098622';
 const NEEDS_AUTHENTICATION_ERR_CODE = 'NEEDS_AUTHENTICATION_ERR';
 
 type AdfNode = Record<string, unknown>;
@@ -254,6 +258,167 @@ interface RawJiraCreateField {
   hasDefaultValue?: boolean;
 }
 
+export interface RawJiraComment {
+  id?: string;
+  body?: unknown;
+  properties?: Array<{ key?: string; value?: unknown }>;
+}
+
+function extractAdfPlainText(node: unknown, depth = 0): string {
+  if (depth > 16 || node == null) return '';
+  if (typeof node === 'string') return node;
+  if (Array.isArray(node)) {
+    return node.map((item) => extractAdfPlainText(item, depth + 1)).filter(Boolean).join('\n');
+  }
+  if (typeof node === 'object') {
+    const rec = node as Record<string, unknown>;
+    if (typeof rec.text === 'string') return rec.text;
+    if (Array.isArray(rec.content)) {
+      return rec.content.map((child) => extractAdfPlainText(child, depth + 1)).filter(Boolean).join('\n');
+    }
+  }
+  return '';
+}
+
+/**
+ * Returns true iff a Jira issue comment is solely a ZeroEnergy-authored ADF evidence receipt
+ * (tagged with `com.zeroenergy.receipt` or matching ZeroEnergy's exact receipt heading + footer).
+ */
+export function isZeroEnergyReceiptComment(comment: RawJiraComment | undefined | null): boolean {
+  if (!comment || typeof comment !== 'object') return false;
+  if (Array.isArray(comment.properties)) {
+    const hasReceiptProp = comment.properties.some(
+      (prop) =>
+        prop?.key === RECEIPT_COMMENT_PROPERTY_KEY &&
+        prop.value != null &&
+        (typeof prop.value === 'object' || (typeof prop.value === 'string' && prop.value.length > 0)),
+    );
+    if (hasReceiptProp) return true;
+  }
+  const text = extractAdfPlainText(comment.body).trim();
+  return text.startsWith(RECEIPT_HEADING_PREFIX) && text.includes(RECEIPT_FOOTER_MARKER);
+}
+
+interface RawWorkflowValidator {
+  id?: string;
+  ruleKey?: string;
+  parameters?: Record<string, string>;
+}
+
+interface RawWorkflowTransition {
+  id?: string;
+  name?: string;
+  type?: string;
+  toStatusReference?: string;
+  to?: { statusReference?: string };
+  validators?: RawWorkflowValidator[];
+  [key: string]: unknown;
+}
+
+interface RawWorkflowStatus {
+  id?: string;
+  statusReference?: string;
+  name?: string;
+  statusCategory?: string;
+  [key: string]: unknown;
+}
+
+interface RawJiraWorkflow {
+  id?: string;
+  name?: string;
+  description?: string;
+  version?: { id?: string; versionNumber?: number };
+  statuses?: RawWorkflowStatus[];
+  transitions?: RawWorkflowTransition[];
+  [key: string]: unknown;
+}
+
+function isZeProofGateValidator(validator: RawWorkflowValidator | undefined | null): boolean {
+  if (!validator || typeof validator !== 'object') return false;
+  const haystack = [
+    validator.ruleKey ?? '',
+    validator.id ?? '',
+    validator.parameters?.appKey ?? '',
+    validator.parameters?.key ?? '',
+  ].join(' ');
+  return haystack.includes(WORKFLOW_VALIDATOR_MODULE_KEY);
+}
+
+function resolveDefaultProofGateRule(): { ruleKey: string; parameters: Record<string, string> } {
+  let appId = DEFAULT_APP_UUID;
+  let envId: string | undefined;
+  try {
+    const ctx = getAppContext();
+    const appStr = ctx?.appAri?.toString?.() ?? '';
+    const appMatch = appStr.match(/\/([^/]+)$/);
+    if (appMatch?.[1]) appId = appMatch[1];
+    const envStr = ctx?.environmentAri?.toString?.() ?? '';
+    const envMatch = envStr.match(/\/([^/]+)$/);
+    if (envMatch?.[1]) envId = envMatch[1];
+  } catch {
+    // Non-Forge test runtime: fall back to manifest app UUID.
+  }
+  const appKey = envId
+    ? `ari:cloud:ecosystem::extension/${appId}/${envId}/static/${WORKFLOW_VALIDATOR_MODULE_KEY}`
+    : `ari:cloud:ecosystem::extension/${appId}/static/${WORKFLOW_VALIDATOR_MODULE_KEY}`;
+  return {
+    ruleKey: 'forge:expression-validator',
+    parameters: { appKey },
+  };
+}
+
+function extractProofGateRuleFromCapabilities(
+  payload: unknown,
+): { ruleKey: string; parameters: Record<string, string> } | undefined {
+  if (!payload || typeof payload !== 'object') return undefined;
+  const candidates: Array<Record<string, unknown>> = [];
+  const visit = (node: unknown, depth = 0) => {
+    if (depth > 5 || node == null) return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, depth + 1);
+      return;
+    }
+    if (typeof node === 'object') {
+      const rec = node as Record<string, unknown>;
+      if (typeof rec.ruleKey === 'string' || typeof rec.id === 'string') {
+        candidates.push(rec);
+      }
+      for (const val of Object.values(rec)) {
+        if (val && typeof val === 'object') visit(val, depth + 1);
+      }
+    }
+  };
+  visit(payload);
+  for (const item of candidates) {
+    const ruleKey = typeof item.ruleKey === 'string' ? item.ruleKey : '';
+    const id = typeof item.id === 'string' ? item.id : '';
+    const name = typeof item.name === 'string' ? item.name : '';
+    const params =
+      item.parameters && typeof item.parameters === 'object' && !Array.isArray(item.parameters)
+        ? (item.parameters as Record<string, unknown>)
+        : undefined;
+    const paramAppKey = typeof params?.appKey === 'string' ? params.appKey : undefined;
+    const paramKey = typeof params?.key === 'string' ? params.key : undefined;
+    const matches =
+      ruleKey.includes(WORKFLOW_VALIDATOR_MODULE_KEY) ||
+      id.includes(WORKFLOW_VALIDATOR_MODULE_KEY) ||
+      (paramAppKey?.includes(WORKFLOW_VALIDATOR_MODULE_KEY) ?? false) ||
+      (paramKey?.includes(WORKFLOW_VALIDATOR_MODULE_KEY) ?? false) ||
+      name.toLowerCase().includes('zeroenergy zero-energy proof gate');
+    if (!matches) continue;
+    const resolvedRuleKey = ruleKey || 'forge:expression-validator';
+    const resolvedParams: Record<string, string> = {};
+    if (paramAppKey) resolvedParams.appKey = paramAppKey;
+    else if (paramKey) resolvedParams.key = paramKey;
+    else if (id.includes(WORKFLOW_VALIDATOR_MODULE_KEY)) resolvedParams.appKey = id;
+    else if (resolvedRuleKey === 'forge:expression-validator') {
+      return resolveDefaultProofGateRule();
+    }
+    return { ruleKey: resolvedRuleKey, parameters: resolvedParams };
+  }
+  return undefined;
+}
+
 interface RawBulkIssue {
   id: string;
   key: string;
@@ -266,7 +431,7 @@ interface RawBulkIssue {
     duedate?: string | null;
     subtasks?: unknown[];
     issuelinks?: unknown[];
-    comment?: { total?: number };
+    comment?: { total?: number; comments?: RawJiraComment[] };
     project?: { key?: string };
   };
 }
@@ -761,6 +926,225 @@ export class JiraAdapter {
     return created;
   }
 
+  /**
+   * Attempts to auto-wire the `ze-proof-gate` Jira workflow validator onto transitions entering
+   * In Progress for the seeded project + issue type. Always degrades cleanly and non-fatally to
+   * `FALLBACK_DRIFT_ONLY` when the caller lacks Jira workflow-admin permissions or the workflow
+   * cannot be modified.
+   */
+  async ensureWorkflowProofGate(opts: {
+    projectKey: string;
+    projectId?: string;
+    issueTypeId: string;
+  }): Promise<WorkflowGateStatus> {
+    try {
+      let projectId = opts.projectId;
+      if (!projectId) {
+        const projRes = await this.request(route`/rest/api/3/project/${opts.projectKey}`);
+        if (!projRes.ok) {
+          return {
+            attached: false,
+            mode: 'FALLBACK_DRIFT_ONLY',
+            detail: `Could not resolve project ${opts.projectKey} metadata (${projRes.status}); DRIFT_DETECTED monitoring remains active.`,
+          };
+        }
+        const proj = (await projRes.json()) as { id?: string };
+        projectId = proj?.id ? String(proj.id) : undefined;
+      }
+
+      if (!projectId) {
+        return {
+          attached: false,
+          mode: 'FALLBACK_DRIFT_ONLY',
+          detail: `Project ${opts.projectKey} returned no numeric ID; DRIFT_DETECTED monitoring remains active.`,
+        };
+      }
+
+      const wfRes = await this.request(route`/rest/api/3/workflows`, {
+        method: 'POST',
+        body: {
+          projectAndIssueTypes: [{ projectId, issueTypeId: opts.issueTypeId }],
+        },
+      });
+      if (wfRes.status === 401 || wfRes.status === 403) {
+        return {
+          attached: false,
+          mode: 'FALLBACK_DRIFT_ONLY',
+          detail: `Caller lacks Jira workflow-admin permission (${wfRes.status}) on ${opts.projectKey}; DRIFT_DETECTED monitoring remains active.`,
+        };
+      }
+      if (!wfRes.ok) {
+        return {
+          attached: false,
+          mode: 'FALLBACK_DRIFT_ONLY',
+          detail: `Workflow inspection unavailable on ${opts.projectKey} (${wfRes.status}); DRIFT_DETECTED monitoring remains active.`,
+        };
+      }
+
+      const wfPayload = (await wfRes.json()) as {
+        workflows?: RawJiraWorkflow[];
+        statuses?: RawWorkflowStatus[];
+      };
+      const workflow = Array.isArray(wfPayload?.workflows) ? wfPayload.workflows[0] : undefined;
+      if (!workflow || !Array.isArray(workflow.transitions)) {
+        return {
+          attached: false,
+          mode: 'FALLBACK_DRIFT_ONLY',
+          detail: `No editable workflow found for ${opts.projectKey} (issue type ${opts.issueTypeId}); DRIFT_DETECTED monitoring remains active.`,
+        };
+      }
+
+      const topStatuses = Array.isArray(wfPayload.statuses) ? wfPayload.statuses : [];
+      const allStatuses = [...topStatuses, ...(Array.isArray(workflow.statuses) ? workflow.statuses : [])];
+      const inProgressRefs = new Set<string>();
+      for (const st of allStatuses) {
+        const ref = st.statusReference ?? st.id;
+        if (!ref) continue;
+        const cat = String(st.statusCategory ?? '').toUpperCase();
+        const name = String(st.name ?? '');
+        if (cat === 'IN_PROGRESS' || cat === 'INDETERMINATE' || /\bin\s*progress\b/i.test(name)) {
+          inProgressRefs.add(ref);
+        }
+      }
+
+      const targetTransitionIndices: number[] = [];
+      for (let i = 0; i < workflow.transitions.length; i += 1) {
+        const tr = workflow.transitions[i];
+        const trType = String(tr.type ?? '').toUpperCase();
+        if (trType === 'INITIAL') continue;
+        const toRef = tr.toStatusReference ?? tr.to?.statusReference;
+        const name = String(tr.name ?? '');
+        if (
+          (toRef && inProgressRefs.has(toRef)) ||
+          (!/^create$/i.test(name) && /\b(in\s*progress|start\s*(work|progress))\b/i.test(name))
+        ) {
+          targetTransitionIndices.push(i);
+        }
+      }
+
+      if (targetTransitionIndices.length === 0) {
+        return {
+          attached: false,
+          mode: 'FALLBACK_DRIFT_ONLY',
+          workflowName: workflow.name,
+          detail: `Workflow "${workflow.name ?? workflow.id ?? 'default'}" has no In Progress transition to gate; DRIFT_DETECTED monitoring remains active.`,
+        };
+      }
+
+      const transitionNames = targetTransitionIndices.map(
+        (idx) => workflow.transitions![idx].name ?? `transition-${workflow.transitions![idx].id ?? idx}`,
+      );
+
+      const alreadyWired = targetTransitionIndices.every((idx) =>
+        (workflow.transitions![idx].validators ?? []).some(isZeProofGateValidator),
+      );
+      if (alreadyWired) {
+        return {
+          attached: true,
+          mode: 'EXISTING',
+          workflowName: workflow.name,
+          transitionNames,
+          detail: `ze-proof-gate already active on "${workflow.name ?? 'project workflow'}" (${transitionNames.join(', ')}).`,
+        };
+      }
+
+      let ruleSpec = resolveDefaultProofGateRule();
+      try {
+        const capParams = new URLSearchParams({ projectId, issueTypeId: opts.issueTypeId });
+        const capRes = await this.request(route`/rest/api/3/workflows/capabilities?${capParams}`);
+        if (capRes.ok) {
+          const capJson = await capRes.json();
+          const discovered = extractProofGateRuleFromCapabilities(capJson);
+          if (discovered) ruleSpec = discovered;
+        }
+      } catch (capErr) {
+        if (isForgeAuthChallenge(capErr)) throw capErr;
+      }
+
+      const updatedTransitions = workflow.transitions.map((tr, idx) => {
+        if (!targetTransitionIndices.includes(idx)) return tr;
+        const existing = Array.isArray(tr.validators) ? tr.validators : [];
+        if (existing.some(isZeProofGateValidator)) return tr;
+        return {
+          ...tr,
+          validators: [...existing, { ruleKey: ruleSpec.ruleKey, parameters: ruleSpec.parameters }],
+        };
+      });
+
+      const updateRes = await this.request(route`/rest/api/3/workflows/update`, {
+        method: 'POST',
+        body: {
+          statuses: topStatuses,
+          workflows: [
+            {
+              ...workflow,
+              transitions: updatedTransitions,
+            },
+          ],
+        },
+      });
+
+      if (updateRes.ok) {
+        return {
+          attached: true,
+          mode: 'AUTO_WIRED',
+          workflowName: workflow.name,
+          transitionNames,
+          detail: `Auto-wired ze-proof-gate onto "${workflow.name ?? 'project workflow'}" (${transitionNames.join(', ')}).`,
+        };
+      }
+
+      return {
+        attached: false,
+        mode: 'FALLBACK_DRIFT_ONLY',
+        workflowName: workflow.name,
+        detail: `Workflow update declined (${updateRes.status}) on "${workflow.name ?? opts.projectKey}"; DRIFT_DETECTED monitoring remains active.`,
+      };
+    } catch (err) {
+      if (isForgeAuthChallenge(err)) throw err;
+      return {
+        attached: false,
+        mode: 'FALLBACK_DRIFT_ONLY',
+        detail: `Workflow gate auto-wiring skipped (${err instanceof Error ? err.message : String(err)}); DRIFT_DETECTED monitoring remains active.`,
+      };
+    }
+  }
+
+  private async hasOnlyZeroEnergyReceiptComments(
+    issueId: string,
+    commentField: { total?: number; comments?: RawJiraComment[] } | undefined,
+  ): Promise<boolean> {
+    const total = commentField?.total ?? 0;
+    if (total <= 0) return true;
+
+    const inlineComments = Array.isArray(commentField?.comments) ? commentField.comments : undefined;
+    if (inlineComments && inlineComments.length === total && inlineComments.every(isZeroEnergyReceiptComment)) {
+      return true;
+    }
+
+    const collected: RawJiraComment[] = [];
+    let startAt = 0;
+    const maxPages = 5;
+    for (let page = 0; page < maxPages && collected.length < total; page += 1) {
+      const params = new URLSearchParams({
+        expand: 'properties',
+        startAt: String(startAt),
+        maxResults: '100',
+      });
+      const res = await this.request(route`/rest/api/3/issue/${issueId}/comment?${params}`);
+      if (!res.ok) {
+        return false;
+      }
+      const data = (await res.json()) as { comments?: RawJiraComment[]; total?: number };
+      const batch = Array.isArray(data?.comments) ? data.comments : [];
+      if (batch.length === 0) break;
+      collected.push(...batch);
+      startAt += batch.length;
+    }
+
+    return collected.length >= total && collected.every(isZeroEnergyReceiptComment);
+  }
+
   async deleteOrUnbindIssues(
     issues: Array<{ jiraIssueId: string; issueKey: string; isExample: boolean }>,
   ): Promise<{ deletedIssueKeys: string[]; unboundIssueKeys: string[]; skippedIssueKeys: string[] }> {
@@ -796,7 +1180,8 @@ export class JiraAdapter {
       }
     }
 
-    // Step 2: Process in parallel waves of 4 — NEVER delete user-bound or modified tickets.
+    // Step 2: Process in parallel waves of 4 — NEVER delete user-bound or human-modified tickets.
+    // Example issues whose comments are solely ZeroEnergy's own ADF evidence receipts delete cleanly.
     const outcomes = await runInWaves(issues, CLEANUP_WAVE_SIZE, async (issue) => {
       const live = liveById.get(issue.jiraIssueId) ?? liveById.get(issue.issueKey);
       if (!live) {
@@ -805,8 +1190,14 @@ export class JiraAdapter {
 
       const subtaskCount = Array.isArray(live.fields?.subtasks) ? live.fields.subtasks.length : 0;
       const linkCount = Array.isArray(live.fields?.issuelinks) ? live.fields.issuelinks.length : 0;
-      const safeToDelete = issue.isExample === true && live.fields?.summary?.startsWith(EXAMPLE_PREFIX) &&
-        subtaskCount === 0 && linkCount === 0 && (live.fields.comment?.total ?? 0) === 0;
+      const eligibleExample =
+        issue.isExample === true &&
+        Boolean(live.fields?.summary?.startsWith(EXAMPLE_PREFIX)) &&
+        subtaskCount === 0 &&
+        linkCount === 0;
+      const safeToDelete =
+        eligibleExample &&
+        (await this.hasOnlyZeroEnergyReceiptComments(issue.jiraIssueId, live.fields?.comment));
 
       if (safeToDelete) {
         const delRes = await this.request(route`/rest/api/3/issue/${issue.jiraIssueId}`, {

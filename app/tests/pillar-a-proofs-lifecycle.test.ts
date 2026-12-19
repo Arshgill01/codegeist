@@ -1078,9 +1078,9 @@ test('S6. inspect-audit-forensics: SHA-256 chain verification, DRIFT_DETECTED al
   assert.match(tampered.summary, /BROKEN/);
 });
 
-test('S7. Manifest & contracts: 6 OAuth scopes, 4 untouched entities, ze-proof-gate validator, Action #9 wired 1:1 across agent/skill/MCP/automation', () => {
+test('S7. Manifest & contracts: 7 Jira-only OAuth scopes, 4 untouched entities, ze-proof-gate validator, Action #9 wired 1:1 across agent/skill/MCP/automation', () => {
   const manifest = readFileSync('manifest.yml', 'utf8');
-  assert.deepEqual(items(block(manifest, '  scopes:')), ['read:jira-user', 'read:jira-work', 'write:jira-work', 'storage:app', 'read:app-data:jira', 'write:app-data:jira']);
+  assert.deepEqual(items(block(manifest, '  scopes:')), ['read:jira-user', 'read:jira-work', 'write:jira-work', 'manage:jira-configuration', 'storage:app', 'read:app-data:jira', 'write:app-data:jira']);
   const storage = block(manifest, '    entities:');
   assert.deepEqual([...storage.matchAll(/- name: (\S+)/g)].map((m) => m[1]), ['ze-head', 'ze-event', 'ze-command', 'ze-outbox']);
   assert.deepEqual([...block(storage, '      - name: ze-outbox').matchAll(/^ {10}(\w+):$/gm)].map((m) => m[1]), ['stamp', 'status', 'payload']);
@@ -1214,7 +1214,7 @@ test('R1. Manifest truth: every automation:actionProvider action, incl. inspect-
     assert.match(action, /^ {6}config:\n {8}resource: zeroenergy-ui$/m, `${key} config`);
     assert.match(action, /^ {6}resolver:\n {8}function: zeroenergy-resolver$/m, `${key} resolver`);
   }
-  assert.equal(items(block(manifest, '  scopes:')).length, 6);
+  assert.equal(items(block(manifest, '  scopes:')).length, 7);
   assert.deepEqual([...block(manifest, '    entities:').matchAll(/- name: (\S+)/g)].map((m) => m[1]), ['ze-head', 'ze-event', 'ze-command', 'ze-outbox']);
 });
 

@@ -16,6 +16,7 @@ import type {
   SiteSnapshot,
   StagedRemediationDraft,
   Topology,
+  WorkflowGateStatus,
 } from '../domain/zeroenergy/types';
 import { buildAuditEventRecord } from './auditLedger';
 
@@ -527,6 +528,7 @@ interface SiteManifestDocument {
   topologyDocHash: string;
   chunkHashes: string[];
   turnaroundAnchorIso: string;
+  workflowGateStatus?: WorkflowGateStatus;
 }
 
 interface SiteBindingSummary {
@@ -922,6 +924,7 @@ export class SafetyStore {
       personalLocks,
       claims,
       turnaroundAnchorIso: manifest.turnaroundAnchorIso,
+      ...(manifest.workflowGateStatus ? { workflowGateStatus: manifest.workflowGateStatus } : {}),
     };
   }
 
@@ -1016,6 +1019,9 @@ export class SafetyStore {
       topologyDocHash,
       chunkHashes: stateChunks.map((c) => c.hash),
       turnaroundAnchorIso: normalizedSnapshot.turnaroundAnchorIso,
+      ...(normalizedSnapshot.workflowGateStatus
+        ? { workflowGateStatus: normalizedSnapshot.workflowGateStatus }
+        : {}),
     };
     assertPartitionByteLimit('Manifest partition', manifest);
     const afterManifestHash = hashCanonical(manifest);
