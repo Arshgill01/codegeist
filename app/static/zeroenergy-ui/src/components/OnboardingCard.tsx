@@ -101,6 +101,7 @@ export function OnboardingCard({
     effectiveProjects.find(p=>p.key===defaultProjectKey)?.key || effectiveProjects[0]?.key || '',
   );
   const [blueprint, setBlueprint] = useState<PresetId>('hall-4');
+  const [autoWireGate, setAutoWireGate] = useState<boolean>(true);
   const [seeding, setSeeding] = useState<boolean>(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
@@ -226,16 +227,22 @@ export function OnboardingCard({
       }
 
 
-      setStatusNote('Creating Jira permits…');
+      setStatusNote(autoWireGate ? 'Creating Jira permits & auto-wiring ze-proof-gate…' : 'Creating Jira permits…');
       const res = await callResolver('seedPresetSite', {
         presetId: choice,
         projectKey: cleanProjectKey,
         issueTypeId: selectedProject?.issueTypeId,
+        autoWireWorkflowGate: autoWireGate,
       });
 
       if (res.ok) {
+        const gateNote = res.data.workflowGateStatus
+          ? res.data.workflowGateStatus.attached
+            ? ' · ze-proof-gate auto-wired'
+            : ' · drift-alarm fallback active'
+          : '';
         setStatusNote(
-          `Seeded ${res.data.createdIssueKeys.join(', ')} in ${(res.data.durationMs / 1000).toFixed(2)}s.`,
+          `Seeded ${res.data.createdIssueKeys.join(', ')} in ${(res.data.durationMs / 1000).toFixed(2)}s${gateNote}.`,
         );
         onSiteReady(res.data.site, 1);
       } else {
@@ -262,6 +269,16 @@ export function OnboardingCard({
  {!effectiveProjects.length&&<><p>Choose a Jira project where you can create issues.</p><button onClick={openCreateJiraProject}>Open Jira projects</button></>}
  <h3>Choose an incident</h3>
  {options.map(([id,label,description,count])=><button key={id} disabled={seeding} className="list-row" aria-pressed={blueprint===id} onClick={()=>setBlueprint(id)}><b><span>{label}</span><small>{count} issues</small></b><span>{description}</span></button>)}
+ <div className="gate-wire-box" data-testid="ze-proof-gate-indicator">
+  <div className="ze-row">
+   <b>1-Click Workflow Gate</b>
+   <span className="ze-pill" data-tone={autoWireGate?'verified':'warning'}>{autoWireGate?'Auto-wire ON':'Drift-only'}</span>
+  </div>
+  <label className="attest">
+   <input type="checkbox" checked={autoWireGate} disabled={seeding} onChange={e=>setAutoWireGate(e.target.checked)}/>
+   <span>Auto-wire <code>ze-proof-gate</code> onto Jira <b>In Progress</b> transition (falls back to live drift alarms if non-admin)</span>
+  </label>
+ </div>
  {selectedProject&&<p>Creates {Object.keys(drawing.snapshot.permits).length} example issues in {selectedProjectKey}.<br/>Remove via More → Reset Demo Site.</p>}
  <button className="primary" disabled={seeding||!selectedProject} onClick={()=>handleLaunch(blueprint)}>{seeding?'Creating…':'Seed example facility'}</button>
  <button className="text" disabled={seeding||!selectedProject} onClick={()=>handleLaunch('custom-blank')}>Start blank</button>

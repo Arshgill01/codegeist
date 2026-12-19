@@ -70,7 +70,8 @@ export function RunbookAndCertificateModal({site,targetNodeId,permit:p,onClose}:
   Number.isFinite(Date.parse(item.person.appliedAt))&&entries.every(([,v])=>v&&v.length<=29)&&ledger.status==='Verified in browser';
  const ready=!!book&&ledger.status!=='Checking';
  const tooLong=entries.filter(([,value])=>value&&value.length>29).map(([label])=>label);
- const runbookStatus=book?book.status==='PROVEN'?'Modeled sequence verified':book.status==='CANNOT_PROVE'?'Proof incomplete':'Unverified':error||'Checking…';
+ const heldBySharedLocks=book?.status==='CANNOT_PROVE'&&(valid||(!!ev?.zeroEnergyVerified&&(p?.phase==='ZERO_ENERGY_VERIFIED'||p?.phase==='WORK_ACTIVE')))&&(book.blockingReasons.length===0||book.blockingReasons.every(r=>/shared|lock/i.test(r)));
+ const runbookStatus=book?book.status==='PROVEN'?'Modeled sequence verified':heldBySharedLocks?'Isolation verified (restoration held by shared locks)':book.status==='CANNOT_PROVE'?'Proof incomplete':'Unverified':error||'Checking…';
  return <Dialog title="Switching runbook and danger tag" close={onClose} actions={<>
   <h2>Runbook &amp; danger tag</h2>
   <button disabled={!complete} onClick={()=>download('danger-tag.svg','image/svg+xml',new XMLSerializer().serializeToString(tag.current!))}>Download tag SVG</button>

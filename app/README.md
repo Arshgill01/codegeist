@@ -40,9 +40,9 @@ app/
 │   └── actions/safetyActions.ts       # 11 shared deterministic External MCP / Rovo Agent / Jira Automation handlers
 ├── skills/zeroenergy-loto-skill/      # Native rovo:skill SKILL.md + Vendor MOP red-teaming & OSHA reference tables
 ├── static/zeroenergy-ui/              # Bespoke v3.0 React 19 + Vite 6 One-Line Drawing UI (plain-English backplates,
-│                                      # 4-beat guided bar, simultaneous dual overlay, KPI gadget, Cmd+K schematic/audit,
-│                                      # 3-min MCP console, 20 IEEE/ISA symbols, Dark/Light parity)
-└── tests/                             # 147 backend/domain/security tests + ui-smoke.spec.mjs (real Chrome Playwright)
+│                                      # responsive 4-beat guided bar, simultaneous dual overlay, KPI gadget, Cmd+K
+│                                      # schematic/audit, top-bar 3-min MCP console, 20 IEEE/ISA symbols, Dark/Light)
+└── tests/                             # 157 backend/domain/security tests + ui-smoke.spec.mjs (real Chrome Playwright)
 ```
 
 ---
@@ -56,7 +56,7 @@ Run all scripts from the repository root (`../`) so `./scripts/forge-env.sh` aut
 npm run app:ci
 
 # Full local verification gate:
-# ui:build -> app:test (147 tests) -> tsc --noEmit -> @forge/manifest -> @forge/bundler -> ui:smoke
+# ui:build -> app:test (157 tests) -> tsc --noEmit -> @forge/manifest -> @forge/bundler -> ui:smoke
 npm run app:verify
 
 # Individual checks
