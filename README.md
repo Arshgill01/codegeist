@@ -63,7 +63,7 @@ The frontend (`app/static/zeroenergy-ui/`) was designed from scratch around a si
 
 - **3-Zone Spatial Discipline:** `48px` single-row command rail (`Facility` · `Live / What-if / Barriers / Topology / Permits` lenses · readiness counter · `Ask Rovo` · `More`) + **~70% drafting viewport** (inline IEEE 315 / ISA symbols, continuous busbars, orthogonal routing, interactive selectable Menger proof lanes `P1..P5`, `≥4 px` conductor and `≥6 px` label clearances across `1680 px → 390 px`) + `clamp(300px, 25vw, 360px)` evidence sheet (7-step OSHA vertical stepper, What-if counterfactual cards, N-1 barrier list) + `56px` unified **Bottom Time Rail** (`Ledger ← NOW → SIMOPS`, expanding into Time-Travel Replay or the 0px-aligned SIMOPS Gantt with Lock Holdover envelopes).
 - **Zero-Inline-Style Strict CSP & Native Dark/Light Sync:** Driven by semantic `--ze-*` tokens synchronized to Jira's native theme (`data-ze-theme`, `60/60` contrast pairs ≥ `5.57:1`), `<meta name="darkreader-lock" />` to prevent browser-extension SVG inversion, zero CDN fonts/assets, zero inline `style={{}}`, and zero emojis.
-- **Authentic Offline Prints:** Zero-egress client-side **OSHA Danger Tag `.svg`** (red-oval DANGER header + deterministic 16×16 SHA-256 verification grid) and **Printable Zero-Energy Certificate + Runbook `.html`** with server-anchored UTC timestamps.
+- **Authentic Offline Prints:** Zero-egress client-side **OSHA Danger Tag `.svg`** (red-oval DANGER header + bordered 64-character SHA-256 ledger digest block) and **Printable Zero-Energy Certificate + Runbook `.html`** with server-anchored UTC timestamps.
 
 | Forge Module | Key & Purpose in Jira |
 |---|---|
