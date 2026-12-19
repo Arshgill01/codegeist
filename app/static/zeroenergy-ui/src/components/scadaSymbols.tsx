@@ -3,14 +3,14 @@ import type { NodeKind, SwitchState, TopologyNode } from '../../../../src/domain
 export function SymbolBody({kind, position, dc, zoom=1}: {kind:NodeKind; position?:SwitchState; dc?:boolean; zoom?:number}) {
  const open = position === 'OPEN' || position === 'LOCKED_OPEN' || position === 'FAILED_OPEN';
  const unknown = !position || position === 'UNKNOWN';
- const blade = unknown ? <text y="4" fontSize={11/zoom}>?</text> : null;
+ const blade = unknown ? <g className="unknown"><path d="M-10 0H10" strokeDasharray="2 4"/><text y="4" fontSize={11/zoom}>?</text></g> : null;
  const ac = <path d="M-11 0 Q-6 -14 0 0 T11 0"/>;
  const plates = <path d="M-5 -8V8 M5 -8V8 M-15 0H-5 M5 0H15"/>;
  switch(kind) {
  case 'BUS': return <path d="M-32 0H32" strokeWidth="5"/>;
  case 'BREAKER': case 'TIE_BREAKER': case 'DISCONNECT':
   return <><path d="M-24 0H-10 M10 0H24"/><circle cx="-10" r="2"/><circle cx="10" r="2"/>
-    {blade ?? <path d={open?'M-10 0L7 -11':'M-10 0H10'}/>}
+    {blade ?? <path d={open?'M-10 0L7 -8':'M-10 0H10'}/>}
     {kind!=='DISCONNECT' && <path fill="none" d="M-6 -10Q0 -18 6 -10"/>}
     {kind==='TIE_BREAKER' && <path fill="none" d="M-6 -15Q0 -23 6 -15"/>}</>;
  case 'BLEED_VALVE':

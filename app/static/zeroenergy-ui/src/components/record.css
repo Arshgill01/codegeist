@@ -1,0 +1,48 @@
+/* Shared by the dialog, the standalone HTML record and both print paths. */
+.record-file{margin:0;padding:0}
+@media screen{
+ .record-file{background:#FCFDFB}
+ .record-file[data-theme=dark]{background:#192229}
+ .record-file .print-layout{width:calc(96vw - 2px)}
+}
+.print-layout,.print-layout *{box-sizing:border-box}
+.print-layout{
+ display:grid;grid-template-columns:minmax(0,360px) minmax(0,1fr);gap:16px;align-items:start;
+ max-width:1118px;margin:0 auto;padding:0 16px 16px;overflow-wrap:anywhere;color:#10171A;color-scheme:light;
+ font:13px/18px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+ font-variant-numeric:tabular-nums slashed-zero;print-color-adjust:exact;-webkit-print-color-adjust:exact
+}
+.danger-tag{display:block;width:360px;max-width:100%;height:auto;justify-self:center}
+.certificate{background:#fff;color:#10171A;border:1px solid #485A64;padding:14px;min-width:0}
+.print-layout .certificate :is(h2,h3,b,strong,th){font-weight:650}
+.print-layout .certificate h2{font-size:20px;line-height:24px;letter-spacing:-.025em;margin:0 0 12px}
+.print-layout .certificate h3{font-size:16px;line-height:20px;letter-spacing:-.015em;margin:16px 0 8px}
+.certificate p{margin:6px 0 10px}
+.certificate code{font:600 12px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.015em}
+.certificate table{width:100%;border-collapse:collapse;text-align:left;margin:10px 0}
+.certificate th,.certificate td{border-bottom:1px solid #CBD5DC;padding:6px 8px;vertical-align:top}
+.certificate th{background:#F1F4F6}
+.certificate ol{margin:12px 0;padding-left:22px}
+.certificate li{padding:4px 0;border-top:1px solid #CBD5DC}
+@media (width<900px){
+ .print-layout{grid-template-columns:minmax(0,1fr);padding:0 8px 8px}
+ .certificate{padding:10px}
+ .certificate th,.certificate td{padding:5px 4px}
+}
+@media print{
+ @page{margin:12mm}
+ html:has(.print-layout),body:has(.print-layout){background:white!important;color-scheme:light}
+ .ze-surface:has(dialog[open] .print-layout)>:not(dialog),
+ .record-actions,.record-controls,dialog:has(.print-layout)::backdrop{display:none!important}
+ .ze-surface dialog[open]:has(.print-layout),.record-scroll,.print-layout{
+  display:block!important;position:static!important;margin:0!important;padding:0!important;
+  width:100%!important;max-width:none!important;height:auto!important;max-height:none!important;
+  overflow:visible!important;border:0!important;background:white;outline:none
+ }
+ /* The native dialog and body round percentage page widths differently. */
+ .print-layout{width:100vw!important}
+ .danger-tag{margin:auto;break-after:page;break-inside:avoid}
+ .certificate tr,.certificate li{break-inside:avoid}
+ .certificate thead{display:table-header-group}
+ .certificate h3{break-after:avoid}
+}

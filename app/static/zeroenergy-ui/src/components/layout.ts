@@ -3,7 +3,8 @@ import type { LayoutCoord, Topology, PresetId } from '../../../../src/domain/zer
 // Original fixture centers allow existing operator edits to survive the new drawing.
 const sheets: Record<PresetId, {
   centers: Record<string, [number, number, number, number]>;
-  zones: Record<string, [number, number]>;
+  // New left/right edges followed by the original fixture x and width.
+  zones: Record<string, [number, number, number, number]>;
 }> = {
   'hall-4': {
     centers: {
@@ -32,7 +33,7 @@ const sheets: Record<PresetId, {
       'DRAIN4': [980, 480, 950, 545],
       'R4': [1120, 330, 1105, 315],
     },
-    zones: {'Z-SWGR': [0, 560],'Z-COOL': [580, 1020],'Z-POD': [1040, 1200]},
+    zones: {'Z-SWGR': [0, 560, 0, 580],'Z-COOL': [580, 1020, 590, 430],'Z-POD': [1040, 1200, 1030, 150]},
   },
   'process-200': {
     centers: {
@@ -57,7 +58,7 @@ const sheets: Record<PresetId, {
       'BY': [790, 550, 785, 550],
       'H': [1120, 320, 1105, 325],
     },
-    zones: {'Z-MCC': [0, 200],'Z-PROC': [220, 1020],'Z-FAB': [1040, 1200]},
+    zones: {'Z-MCC': [0, 200, 0, 230],'Z-PROC': [220, 1020, 240, 780],'Z-FAB': [1040, 1200, 1030, 150]},
   },
   'microgrid-500': {
     centers: {
@@ -84,7 +85,7 @@ const sheets: Record<PresetId, {
       'GND-DC': [960, 570, 845, 540],
       'GEN-PV': [1120, 580, 1110, 515],
     },
-    zones: {'Z-GRID': [0, 350],'Z-XFMR': [370, 760],'Z-BESS': [780, 1200]},
+    zones: {'Z-GRID': [0, 350, 0, 380],'Z-XFMR': [370, 760, 390, 370],'Z-BESS': [780, 1200, 770, 410]},
   },
 };
 
@@ -99,7 +100,9 @@ export function drawingLayout(topology: Topology) {
     }),
     zones: topology.zones.map(zone => {
       const z = sheet.zones[zone.id];
-      return z ? { ...zone, bounds: { x: z[0], y: 0, width: z[1]-z[0], height: 640 } } : zone;
+      const {x,y,width,height}=zone.bounds;
+      return z && x===z[2] && width===z[3] && y===0 && height===620
+        ? { ...zone, bounds: { x: z[0], y: 0, width: z[1]-z[0], height: 640 } } : zone;
     }),
   };
 }

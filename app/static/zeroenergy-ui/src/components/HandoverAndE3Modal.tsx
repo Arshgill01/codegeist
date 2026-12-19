@@ -5,6 +5,8 @@ import type {
   SiteViewPayload,
 } from '../../../../src/handlers/resolverContract';
 import { callResolver, makeCommandId } from '../bridge';
+import {human,prose,utc} from '../utils/cryptoAndFormat';
+import {Dialog} from './Dialog';
 
 export interface HandoverAndE3ModalProps {
   site: SiteViewPayload;
@@ -95,14 +97,6 @@ export function HandoverAndE3Modal({
     }
   }, [permitPersonalLocks, targetLockId, defaultTargetLock]);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
-
   const handleSubmitHandover = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanIncomingId = incomingAccountId.trim();
@@ -139,7 +133,7 @@ export function HandoverAndE3Modal({
 
   const handleSubmitE3 = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!targetLockId || permit.phase === 'WORK_ACTIVE') return;
+    if (busy || !e3Ready) return;
     const combinedContactLog = statutoryJustification.trim()
       ? `${contactAttemptLog.trim()} | Statutory Justification: ${statutoryJustification.trim()}`
       : contactAttemptLog.trim();
@@ -185,33 +179,24 @@ export function HandoverAndE3Modal({
     statutoryJustification.trim().length >= 8;
 
   return (
-    <div
-      className="ze-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="OSHA 1910.147 Shift Handover and Emergency Lock Removal"
-      data-testid="handover-e3-modal"
-    >
-      <div className="ze-modal">
+    <Dialog title="OSHA 1910.147 Shift Handover and Emergency Lock Removal" close={onClose}>
+      <div data-testid="handover-e3-modal">
         <div className="ze-row">
           <div>
             <h3 className="ze-brand-title">
               OSHA 1910.147 Shift Handover &amp; Absent-Worker E3 Exception
             </h3>
             <p className="ze-help-text ze-mono">
-              Permit {permit.issueKey} · Equipment {permit.scope.targetNodeId} · Phase {permit.phase}
+              Permit {permit.issueKey} · Equipment {permit.scope.targetNodeId} · Phase {human(permit.phase)}
             </p>
           </div>
-          <button type="button" className="ze-btn ze-btn-sm" onClick={onClose}>
-            Close
-          </button>
         </div>
 
         <div className="ze-row-wrap">
           <button
             type="button"
             className="ze-tab-btn"
-            data-active={activeTab === 'handover' ? 'true' : 'false'}
+            aria-pressed={activeTab === 'handover'}
             onClick={() => {
               setActiveTab('handover');
               setFeedback(null);
@@ -222,7 +207,7 @@ export function HandoverAndE3Modal({
           <button
             type="button"
             className="ze-tab-btn"
-            data-active={activeTab === 'e3' ? 'true' : 'false'}
+            aria-pressed={activeTab === 'e3'}
             onClick={() => {
               setActiveTab('e3');
               setFeedback(null);
@@ -234,7 +219,7 @@ export function HandoverAndE3Modal({
 
         {feedback && (
           <div className="ze-card" data-tone={feedback.tone}>
-            <span className="ze-mono">{feedback.text}</span>
+            <span className="ze-mono">{prose(feedback.text)}</span>
           </div>
         )}
 
@@ -346,7 +331,7 @@ export function HandoverAndE3Modal({
                 </div>
                 {permit.handoverHistory?.map((h) => (
                   <div key={h.id} className="ze-help-text ze-mono">
-                    {h.completedAt}: {h.outgoingDisplayName} → {h.incomingDisplayName} ({h.incomingLockSerial}) · Zero-Gap {h.zeroGapProven ? '✓' : '✗'}
+                    {utc(h.completedAt)}: {h.outgoingDisplayName} → {h.incomingDisplayName} ({h.incomingLockSerial}) · Zero-Gap {h.zeroGapProven ? '✓' : '✗'}
                   </div>
                 ))}
               </section>
@@ -360,11 +345,11 @@ export function HandoverAndE3Modal({
                 <span className="ze-pill" data-tone="danger">29 CFR 1910.147(e)(3)</span>
               </div>
               <p className="ze-help-text">
-                Permits removing an absent employee&apos;s personal padlock ONLY under supervisor control after completing all 3 statutory gates. Permanently logged as <code>EMERGENCY_LOCK_REMOVAL_E3</code> in the tamper-evident SHA-256 audit ledger.
+                Only a supervisor may authorize removal of an absent worker&apos;s padlock after all three checks. The audit ledger records the E3 removal.
               </p>
               {permit.phase === 'WORK_ACTIVE' && (
                 <p className="ze-field-error" data-testid="e3-work-active-block">
-                  HARD BLOCK: Permit {permit.issueKey} is currently WORK_ACTIVE. Emergency lock removal is strictly prohibited until active work stops and the permit transitions to CLEARANCE_REQUESTED.
+                  Work is active on {permit.issueKey}. Stop work and request clearance before emergency lock removal.
                 </p>
               )}
             </div>
@@ -489,7 +474,7 @@ export function HandoverAndE3Modal({
                 </div>
                 {permit.emergencyRemovals?.map((rem) => (
                   <div key={rem.id} className="ze-help-text ze-mono">
-                    {rem.removedAt}: Removed {rem.removedLockSerial} ({rem.absentHolderDisplayName}) · Witness: {rem.witnessName} · RTW Hold {rem.acknowledgedAt ? 'ACKNOWLEDGED' : rem.returnToWorkNotificationHold ? 'ACTIVE' : 'NONE'}
+                    {utc(rem.removedAt)}: Removed {rem.removedLockSerial} ({rem.absentHolderDisplayName}) · Witness: {rem.witnessName} · Return hold: {rem.acknowledgedAt ? 'Acknowledged' : rem.returnToWorkNotificationHold ? 'Active' : 'None'}
                   </div>
                 ))}
               </section>
@@ -497,6 +482,6 @@ export function HandoverAndE3Modal({
           </form>
         )}
       </div>
-    </div>
+    </Dialog>
   );
 }

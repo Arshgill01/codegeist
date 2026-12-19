@@ -1,3 +1,5 @@
+import type {TopologyNode,Topology} from '../../../../src/domain/zeroenergy/types';
+
 /**
  * Pure browser-safe cryptographic canonicalization, Web Crypto SHA-256 hashing,
  * and decimal/clock formatting helpers extracted from mockData.ts so production
@@ -80,12 +82,42 @@ export function formatMinutesAsClock(minuteOfDay: number): string {
   return `${hh}:${mm}`;
 }
 
-import type {TopologyNode,Topology} from '../../../../src/domain/zeroenergy/types';
+export function human(value: string) {
+  const words = value.replaceAll('_', ' ').toLowerCase();
+  return (words.charAt(0).toUpperCase() + words.slice(1))
+    .replace(/\b(ac|dc|dbb|mcp|pdu|cdu|ups|psi|simops|ldl|e3)\b/gi, s => s.toUpperCase())
+    .replace(/\b(jira|rovo)\b/gi, s => s[0].toUpperCase() + s.slice(1));
+}
+
+export function prose(value: string) {
+  return value.replace(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g, human)
+    .replace(/\b\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\b/g, utc);
+}
+
+export function plural(n: number, noun: string, many = noun + 's') {
+  return `${n} ${n === 1 ? noun : many}`;
+}
+
+export function utc(value?: string | number | null) {
+  if (value == null) return 'Not supplied';
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 19).replace('T', ' ') + ' UTC' : 'Unavailable';
+}
+
+export function units(text: string) {
+  return text.replace(/(\d)\s*(kV|V|PSI|kPa|bar|A|kW|MW|Hz)\b/g, '$1\u00A0$2');
+}
+
+export function feedStatus(count: number) {
+  return plural(count,'feed') + (count === 0 ? ' · Blackout' : count === 1 ? ' · Degraded' : ' · Full');
+}
+
 export function equipmentHeading(n:TopologyNode) {
  let label=n.label.trim();
  if(label.slice(0,n.id.length).toLowerCase()===n.id.toLowerCase() && !/\w/.test(label.charAt(n.id.length)))
    label=label.slice(n.id.length).replace(/^[\s:·–—-]+/,'');
- return label && label.toLowerCase()!==n.id.toLowerCase()?n.id+' · '+label:n.id;
+ if(label.toLowerCase().endsWith(' '+n.id.toLowerCase()))label=label.slice(0,-n.id.length).trim();
+ return label && label.toLowerCase()!==n.id.toLowerCase()?n.id+' · '+units(label):n.id;
 }
 export function facility(t:Topology) {
  return ({'hall-4':'Hall 4 — AI Data Center','microgrid-500':'Substation 500','process-200':'Process Unit 200'} as Record<string,string>)[t.id]??t.name;

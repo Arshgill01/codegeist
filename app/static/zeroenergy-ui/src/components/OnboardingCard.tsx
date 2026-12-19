@@ -95,7 +95,7 @@ export function OnboardingCard({
   const [selectedProjectKey, setSelectedProjectKey] = useState<string>(
     compatibleProjects.find(p=>p.key===defaultProjectKey)?.key || compatibleProjects[0]?.key || '',
   );
-  const [blueprint, setBlueprint] = useState<BlueprintChoice>('hall-4');
+  const [blueprint, setBlueprint] = useState<PresetId>('hall-4');
   const [seeding, setSeeding] = useState<boolean>(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
@@ -103,16 +103,16 @@ export function OnboardingCard({
   const skippedProjectNotes = filteredProjectNotes.filter(isSkippedProjectNote);
   const activeProjectNotes = filteredProjectNotes.filter((note) => !isSkippedProjectNote(note));
 
-  const handleLaunch = async () => {
+  const handleLaunch = async (choice:BlueprintChoice) => {
     const cleanProjectKey = selectedProjectKey.trim().toUpperCase();
     if (!cleanProjectKey) return;
 
     setSeeding(true);
 
-    setStatusNote('Validating project issue schema & initializing atomic CAS facility head…');
+    setStatusNote('Checking project and preparing the facility…');
 
     try {
-      if (blueprint === 'custom-blank') {
+      if (choice === 'custom-blank') {
 
         const customSiteId = makeCustomFacilitySiteId(cleanProjectKey);
         const blankTopology = {
@@ -199,7 +199,7 @@ export function OnboardingCard({
 
       setStatusNote('Creating Jira permits…');
       const res = await callResolver('seedPresetSite', {
-        presetId: blueprint,
+        presetId: choice,
         projectKey: cleanProjectKey,
         issueTypeId: selectedProject?.issueTypeId,
       });
@@ -218,25 +218,24 @@ export function OnboardingCard({
   };
 
  const drawing=useMemo(()=>{
-  if(blueprint==='custom-blank')return;
   const build={'hall-4':buildHall4Fixture,'process-200':buildProcess200Fixture,'microgrid-500':buildMicrogrid500Fixture}[blueprint];
   const snapshot=build({siteId:'preview',projectKey:'EX',currentUser:{accountId:'example',displayName:'Example'}});
   return {snapshot,observedReachability:evaluateReachability(snapshot,'OBSERVED'),deviceLocks:computeAllDeviceLocks(snapshot)};
  },[blueprint]);
- const options: [BlueprintChoice,string,string][]=[
- ['hall-4','Hall 4 — AI Data Center','Rack R4 is dark. Closing TB-1 could expose three protected permits.'],
- ['process-200','Process Unit 200','A failed-open bypass leaves the pump exposed even with the inlet shut.'],
- ['microgrid-500','Substation 500','Closing the battery tie could backfeed a line crew through the step-up transformer.'],
- ['custom-blank','Custom netlist','Start with a feed and a breaker, then import or draw the facility.']];
- return <main className="onboard"><aside><div className="ze-row"><Mark/><h2>ZeroEnergy</h2>{onCancel&&<button onClick={onCancel}>Back</button>}</div>
+ const options: [PresetId,string,string,number][]=[
+ ['hall-4','Hall 4 · AI Data Center','Rack R4 is dark. Closing TB-1 could expose three protected permits.',4],
+ ['process-200','Process Unit 200','A failed-open bypass exposes the pump even with the inlet shut.',3],
+ ['microgrid-500','Substation 500','Closing the battery tie could backfeed a line crew through the step-up transformer.',3]];
+ return <main className="onboard"><aside><div className="ze-row"><Mark/><h2>ZeroEnergy</h2>{onCancel&&<button disabled={seeding} onClick={onCancel}>Back</button>}</div>
  <label>Jira project<select value={selectedProjectKey} onChange={e=>setSelectedProjectKey(e.target.value)}>{compatibleProjects.map(p=><option key={p.key} value={p.key}>{p.key} · {p.name}</option>)}</select></label>
  {activeProjectNotes.map((n,i)=><p key={i}>{formatSkippedProjectNote(n)}</p>)}
  {!!skippedProjectNotes.length&&<details open={!compatibleProjects.length}><summary>Skipped projects · {skippedProjectNotes.length}</summary>{skippedProjectNotes.map((n,i)=><p key={i}>{formatSkippedProjectNote(n)}</p>)}</details>}
  {!compatibleProjects.length&&<><p>Choose a Jira project where you can create issues.</p><button onClick={openCreateJiraProject}>Open Jira projects</button></>}
  <h3>Choose an incident</h3>
- {options.map(([id,label,description])=><button key={id} disabled={seeding} className="list-row" aria-pressed={blueprint===id} onClick={()=>setBlueprint(id)}><b>{label}</b><span>{description}</span></button>)}
- {drawing&&<p>Creates {Object.keys(drawing.snapshot.permits).length} example issues in {selectedProjectKey} · removable from More</p>}
- <button className="primary" disabled={seeding||!selectedProject} onClick={handleLaunch}>{seeding?'Creating…':drawing?'Seed example facility':'Start blank'}</button>
+ {options.map(([id,label,description,count])=><button key={id} disabled={seeding} className="list-row" aria-pressed={blueprint===id} onClick={()=>setBlueprint(id)}><b><span>{label}</span><small>{count} issues</small></b><span>{description}</span></button>)}
+ {selectedProject&&<p>Creates {Object.keys(drawing.snapshot.permits).length} example issues in {selectedProjectKey}.<br/>Remove via More → Reset Demo Site.</p>}
+ <button className="primary" disabled={seeding||!selectedProject} onClick={()=>handleLaunch(blueprint)}>{seeding?'Creating…':'Seed example facility'}</button>
+ <button className="text" disabled={seeding||!selectedProject} onClick={()=>handleLaunch('custom-blank')}>Start blank</button>
  <p role="status">{statusNote}</p></aside>
- {drawing?<SchematicCanvas site={drawing} preview/>:<div className="blank">FEED-1 ─── o╱ o ─── BKR-1</div>}</main>
+ <SchematicCanvas site={drawing} preview/></main>
 }

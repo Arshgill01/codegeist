@@ -447,7 +447,8 @@ export async function mockInvoke<M extends ResolverMethodName>(
       if (premature && decimal.isExactZero) {
         rec.snapshot.stamp='stamp-'+r.siteId+'-r'+(++rec.snapshot.revision);
         await appendAuditEvent(rec,{actor:CURRENT_USER.accountId,commandId:r.commandId,eventType:'EVIDENCE_IMPLAUSIBLE',equipmentId:meter.id,summary:premature.decay.explanation});
-        return { ok:false, code:'EVIDENCE_IMPLAUSIBLE', message: premature.decay.explanation, details:{earliestZeroAt: premature.decay.earliestZeroAt} };
+        return { ok:false, code:'EVIDENCE_IMPLAUSIBLE', message: premature.decay.explanation,
+          details:{...premature.decay,eventType:'EVIDENCE_IMPLAUSIBLE',meterId:meter.id,unit:meter.unit,residualId:premature.residual.id} };
       }
       if(decimal.isExactZero&&r.liveDeadLiveCheck&&!validateLiveDeadLiveCheck(r.liveDeadLiveCheck,meter.unit,meter.precision).valid)
         return {ok:false,code:'VALIDATION_ERROR',message:'Live-Dead-Live test failed.'};
@@ -1358,7 +1359,7 @@ export async function mockInvoke<M extends ResolverMethodName>(
         const frame=await mockInvoke('getReplayFrame',{siteId,sequence:event.sequence});
         return {...event.body,eventHash:event.eventHash,redacted:false,...(frame.ok?frame.data.delta:{})};
       }));
-      return {ok:true,data:{siteId,snapshotRevision:rec.snapshot.revision,headEventHash:ledger.data.verification.headEventHash,verification:ledger.data.verification,activeDriftAlerts:[],recentEvents,eventDeltas,summary:recentEvents.length+' recent events'} as ResolverMethodMap[M]['res']};
+      return {ok:true,data:{siteId,snapshotRevision:rec.snapshot.revision,headEventHash:ledger.data.verification.headEventHash,verification:ledger.data.verification,activeDriftAlerts:[],recentEvents,eventDeltas,summary:recentEvents.length===1?'1 recent event':recentEvents.length+' recent events'} as ResolverMethodMap[M]['res']};
     }
     default:
       return {

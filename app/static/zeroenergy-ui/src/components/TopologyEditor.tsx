@@ -9,6 +9,7 @@ import type {
 } from '../../../../src/domain/zeroenergy/types';
 import type { SiteViewPayload } from '../../../../src/handlers/resolverContract';
 import { callResolver, makeCommandId } from '../bridge';
+import {human,prose} from '../utils/cryptoAndFormat';
 import { ScadaSymbolPreview } from './scadaSymbols';
 
 const ALL_NODE_KINDS: NodeKind[] = [
@@ -256,7 +257,7 @@ export function TopologyEditor({
           text:
             faultMode === 'NONE'
               ? `Cleared fault on ${faultDeviceId}. Normal isolation eligibility restored.`
-              : `Injected ${faultMode} on ${faultDeviceId}. Switch to Tab 1 and run Compute Min-Cut to observe fail-closed solver response!`,
+              : `${faultDeviceId} · ${human(faultMode)}. Open the permit in Live and review Step 1 to see how isolation changes.`,
         });
       } else {
         setStatusMessage({ tone: 'danger', text: res.message });
@@ -312,7 +313,7 @@ export function TopologyEditor({
         onSiteUpdated(res.data);
         setStatusMessage({
           tone: 'success',
-          text: `Re-baselined active permits to topology revision ${res.data.snapshot.topology.revision} (${res.data.snapshot.topologyHash.slice(0, 12)}…) and committed TOPOLOGY_REBASELINED audit block ✓`,
+          text: `Re-baselined active permits to topology revision ${res.data.snapshot.topology.revision} (${res.data.snapshot.topologyHash.slice(0, 12)}…). Recorded in the audit ledger.`,
         });
       } else {
         setStatusMessage({ tone: 'danger', text: res.message });
@@ -541,7 +542,7 @@ export function TopologyEditor({
       {!topology.verified && (
         <div className="ze-banner" data-tone="warning">
           <span>
-            UNVERIFIED TOPOLOGY HOLD: Imported or edited topology starts unverified (<code>UNKNOWN_UNVERIFIED</code>) until reviewed by a safety engineer.
+            Topology hold: a safety engineer must review imported or edited topology before it can be verified.
           </span>
           <button
             type="button"
@@ -579,7 +580,7 @@ export function TopologyEditor({
 
       {statusMessage && (
         <div className="ze-card" data-tone={statusMessage.tone}>
-          <span className="ze-mono">{statusMessage.text}</span>
+          <span className="ze-mono">{prose(statusMessage.text)}</span>
         </div>
       )}
 
@@ -591,7 +592,7 @@ export function TopologyEditor({
             <span className="ze-pill" data-tone="danger">DEMO / PROOF TEST</span>
           </div>
           <p className="ze-help-text">
-            Inject physical device faults (e.g. <code>STUCK_CLOSED</code> or <code>FAILED_OPEN</code>) to verify real-time graph re-evaluation and fail-closed <code>CANNOT_ISOLATE</code> proofs.
+            Model a stuck breaker or failed valve to see whether isolation can still be proven.
           </p>
           <div className="ze-row-wrap">
             <select
@@ -602,7 +603,7 @@ export function TopologyEditor({
             >
               {lockableDevices.map((d) => (
                 <option key={d.id} value={d.id}>
-                  {d.id} — {d.label} ({snapshot.observations[d.id]?.fault ?? 'NONE'})
+                  {d.id} · {d.label} ({human(snapshot.observations[d.id]?.fault ?? 'NONE')})
                 </option>
               ))}
             </select>
@@ -614,10 +615,10 @@ export function TopologyEditor({
                 setFaultMode(e.target.value as 'NONE' | 'STUCK_CLOSED' | 'STUCK_OPEN' | 'FAILED_OPEN')
               }
             >
-              <option value="STUCK_CLOSED">STUCK_CLOSED (Welded Contacts)</option>
-              <option value="FAILED_OPEN">FAILED_OPEN (Uncuttable Valve)</option>
-              <option value="STUCK_OPEN">STUCK_OPEN</option>
-              <option value="NONE">NONE (Clear Fault)</option>
+              <option value="STUCK_CLOSED">Stuck closed (welded contacts)</option>
+              <option value="FAILED_OPEN">Failed open (valve)</option>
+              <option value="STUCK_OPEN">Stuck open</option>
+              <option value="NONE">Clear fault</option>
             </select>
             <button
               type="button"
@@ -688,7 +689,7 @@ export function TopologyEditor({
               >
                 {ALL_NODE_KINDS.map((k) => (
                   <option key={k} value={k}>
-                    {k}
+                    {human(k)}
                   </option>
                 ))}
               </select>
@@ -702,7 +703,7 @@ export function TopologyEditor({
               >
                 {ALL_CARRIERS.map((c) => (
                   <option key={c} value={c}>
-                    {c}
+                    {human(c)}
                   </option>
                 ))}
               </select>
@@ -769,8 +770,8 @@ export function TopologyEditor({
               value={edgeDirection}
               onChange={(e) => setEdgeDirection(e.target.value as 'FORWARD' | 'BOTH')}
             >
-              <option value="FORWARD">FORWARD</option>
-              <option value="BOTH">BIDIRECTIONAL</option>
+              <option value="FORWARD">Forward</option>
+              <option value="BOTH">Bidirectional</option>
             </select>
             <button type="submit" className="ze-btn ze-btn-sm" disabled={busy}>
               + Connect Ports
@@ -794,7 +795,7 @@ export function TopologyEditor({
               onClick={() => handleSelectNodeKind(kind)}
             >
               <ScadaSymbolPreview kind={kind} />
-              <span className="ze-mono">{kind}</span>
+              <span className="ze-mono">{human(kind)}</span>
             </button>
           ))}
         </div>
@@ -863,7 +864,7 @@ export function TopologyEditor({
         </div>
 
         <p className="ze-help-text">
-          Imported topologies begin unverified (<code>UNKNOWN_UNVERIFIED</code>); review and click <strong>Mark Topology Verified</strong> after commit.
+          Imported topologies begin unverified. Review and click <strong>Mark Topology Verified</strong> after commit.
         </p>
 
         <div className="ze-card" data-tone={validationPreview.valid ? 'success' : 'warning'}>

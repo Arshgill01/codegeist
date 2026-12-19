@@ -2,6 +2,9 @@ import {useMemo,useState,useEffect} from 'react';
 import type {Hazard,Id,TopologyNode} from '../../../../src/domain/zeroenergy/types';
 import type {BootstrapResponse,SiteViewPayload} from '../../../../src/handlers/resolverContract';
 import {callResolver,navigateToStudio} from '../bridge';
+import {requiredDevices} from '../../../../src/domain/zeroenergy/lockbox';
+import {human,units,utc} from '../utils/cryptoAndFormat';
+import {useGateRefresh} from '../components/decay';
 import {proof,restricted,permitStatus,meterChecks} from '../components/evidence';
 import {PermitStepper} from '../components/PermitStepper';
 import {EnergyStrip,EmbeddedSimulation} from '../components/SimulationVerdictCard';
@@ -61,6 +64,7 @@ export function IssuePanelView({
   onSiteUpdated,
 }: IssuePanelViewProps): React.ReactElement {
   const site = bootstrap.activeSite;
+  useGateRefresh(site,onSiteUpdated);
   const permit = useMemo(() => {
     if (!site) return undefined;
     if (bootstrap.boundPermitForIssue?.permitId) {
@@ -165,7 +169,7 @@ export function IssuePanelView({
             >
               {ALL_HAZARDS.map((hz) => (
                 <option key={hz} value={hz}>
-                  {hz}
+                  {human(hz)}
                 </option>
               ))}
             </select>
@@ -193,15 +197,18 @@ export function IssuePanelView({
 
   const e=site.permitEvaluations[permit.id];
   if(!e||restricted(permit))return <p>Evidence unavailable</p>;
-  const path=proof(site,e.certificate)?.paths.slice().sort((a,b)=>b.nodeIds.length-a.nodeIds.length||Number(b.nodeIds.includes('TB-1'))-Number(a.nodeIds.includes('TB-1')))[0];
+  const cert=proof(site,e.certificate,{permit});
+  const path=cert?.paths[0];
+  const isolators=requiredDevices(permit).filter(id=>!permit.isolationRequirements.some(r=>r.deviceId===id&&r.purpose==='DISSIPATE'));
   const status=permitStatus(site,permit);
   const checks=meterChecks(site,permit);
   return <main className="ze-surface-compact panel">
   <div className="ze-row"><b>{permit.issueKey} · {permit.scope.targetNodeId}</b><button onClick={()=>explore(!sim)}>{sim?'Return to Live':'What-if'}</button></div>
   {sim?<EmbeddedSimulation site={site} target={permit.scope.targetNodeId}/>:<>
-  <EnergyStrip site={site} label={path?'Proof':'Isolators'} ids={path?.nodeIds??permit.isolationRequirements.map(a=>a.deviceId)}/>
-  <p>{status.label} · {status.next}</p>
-  {e.zeroEnergyVerified&&checks.length>0&&checks.every(c=>c.valid)&&<details><summary className="verified">0.0 VERIFIED ✓</summary>{checks.map(c=><p key={c.id}>{c.id} · {c.latest.reading} {c.latest.unit} · {c.latest.verifiedByName} · {c.latest.measuredAt}</p>)}</details>}
-  <PermitStepper key={site.snapshot.stamp+permit.id} site={site} permit={permit} user={bootstrap.currentUser} update={onSiteUpdated}/></>}
+  <p className={status.rank<=2?'hazard':''}>{status.rank<=2?'Blocked':status.label} · {status.next}</p>
+  <EnergyStrip site={site} label={path?`Proof path · 1 of ${cert.paths.length}`:'Required isolators'} ids={path?.nodeIds??isolators}/>
+  {path&&<p>Isolators · {isolators.join(', ')}</p>}
+  {e.zeroEnergyVerified&&checks.length>0&&checks.every(c=>c.valid)&&<details><summary className="verified">Zero readings verified</summary>{checks.map(c=><p key={c.id}>{c.id} · {units(c.latest.reading+' '+c.latest.unit)} · {c.latest.verifiedByName} · {utc(c.latest.measuredAt)}</p>)}</details>}
+  <PermitStepper key={permit.id} site={site} permit={permit} user={bootstrap.currentUser} update={onSiteUpdated}/></>}
   </main>
 }

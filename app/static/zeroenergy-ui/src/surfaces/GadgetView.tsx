@@ -1,6 +1,6 @@
-import {rankedPermits,permitStatus,restricted} from '../components/evidence';
+import {rankedPermits,permitStatus,permitTotals,nextAction,restricted} from '../components/evidence';
 import {Lamp} from '../components/InspectorDrawer';
-import {facility} from '../utils/cryptoAndFormat';
+import {facility,plural} from '../utils/cryptoAndFormat';
 import React, { useCallback, useEffect, useState } from 'react';
 import type {
   BootstrapResponse,
@@ -178,18 +178,25 @@ export function GadgetView({
  const sites=all?bootstrap.sites.map(row=>allSiteStates[row.siteId]??(bootstrap.activeSite?.snapshot.siteId===row.siteId?bootstrap.activeSite:undefined)):[fetchedSite?.snapshot.siteId===selectedSiteId?fetchedSite:undefined];
  const rows=sites.flatMap(site=>{
   if(!site)return [];
-  const list=rankedPermits(site).map(p=>{
+  const totals=permitTotals(site);
+  const list=rankedPermits(site).filter(p=>p.phase!=='RESTORED').map(p=>{
    const status=permitStatus(site,p);
    const conflict=site.simopsPlan.initialConflicts.some(c=>c.permitA===p.id||c.permitB===p.id);
-   return {site,p,status:conflict&&status.rank>2?{rank:2.5,label:'Schedule conflict',next:'Inspect SIMOPS'}:status};
+   const scheduleConflict=conflict&&status.rank>2;
+   return {site,p,totals,status:scheduleConflict?{rank:2.5,label:'Schedule conflict'}:status,
+    action:restricted(p)?'Review access':scheduleConflict?'Inspect SIMOPS':nextAction(site,p,true)};
   }).sort((a,b)=>a.status.rank-b.status.rank);
   return all?list.slice(0,1):list;
  }).sort((a,b)=>a.status.rank-b.status.rank);
  return <main className="ze-surface-compact gadget"><div className="ze-row"><h2>Turnaround readiness</h2><button onClick={onRefresh}>Refresh</button></div>
  {sites.some(s=>!s)&&<p>Facility data incomplete</p>}
  <table><thead><tr><th>Facility / Permit</th><th>Hazard or readiness</th><th>Next action</th></tr></thead>
- <tbody>{rows.map(({site,p,status},i)=><tr key={i}><td>{all&&<b>{facility(site.snapshot.topology)}</b>}
- {restricted(p)?'[Restricted Permit]':<button className="text" onClick={()=>openJiraIssue(p.issueKey)}>{p.issueKey}</button>}</td>
- <td><Lamp rank={Math.floor(status.rank)}/>{status.label}<small>{site.permitEvaluations[p.id]?.lockCount} locks {all&&' · '+Object.values(site.permitEvaluations).filter(e=>e.zeroEnergyVerified).length+'/'+Object.keys(site.snapshot.permits).length+' proven'}</small><span className="narrow">{status.next}</span></td><td>{status.next}</td></tr>)}</tbody></table>
+ <tbody>{rows.map(({site,p,status,action,totals})=><tr key={site.snapshot.siteId+':'+p.id}>
+  <td><b>{facility(site.snapshot.topology)}</b> · {restricted(p)?'[Restricted Permit]':<button className="text" onClick={()=>openJiraIssue(p.issueKey)}>{p.issueKey}</button>}
+   {all&&totals.total>1&&<small>+{plural(totals.total-1,'permit')}</small>}</td>
+  <td><Lamp rank={Math.floor(status.rank)}/>{status.label}
+   <small>{plural(site.permitEvaluations[p.id]?.lockCount??0,'lock')}{all&&` · ${totals.proven}/${totals.total} proven · ${totals.blocked} blocked`}</small>
+   <span className="narrow">Next: {action}</span></td><td>{action}</td>
+ </tr>)}</tbody></table>
  {!rows.length&&<p>No permits to show</p>}<button onClick={()=>navigateToStudio()}>Open Studio</button></main>
 }

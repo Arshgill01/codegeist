@@ -2,23 +2,27 @@ import {useState,useEffect,useRef,useLayoutEffect,lazy,Suspense} from 'react';
 import type {BootstrapResponse,SiteViewPayload,ReplayFramePayload} from '../../../../src/handlers/resolverContract';
 import type {SwitchAction,DeviceFaultImpact,IsolationCertificate,SimopsPlan,StagedRemediationDraft} from '../../../../src/domain/zeroenergy/types';
 import {callResolver,makeCommandId,openRovoSafetyOfficer,setStudioReadOnly,inForgeIframe,emitBridgeAlert} from '../bridge';
-import {facility} from '../utils/cryptoAndFormat';
+import {facility,human,prose,plural} from '../utils/cryptoAndFormat';
 import {Icon,Mark} from '../components/icons';
 import {Dialog} from '../components/Dialog';
 import {McpConnect} from '../components/McpConnect';
 import {SchematicCanvas} from '../components/SchematicCanvas';
 import {InspectorDrawer,FieldReview} from '../components/InspectorDrawer';
+import {useGateRefresh} from '../components/decay';
+import {permitTotals} from '../components/evidence';
 import {SimulationVerdictCard,suggestion,verdict,useSimulation,witnessFor,alternative} from '../components/SimulationVerdictCard';
 import {ResilienceOverlayPanel} from '../components/ResilienceOverlayPanel';
 import {useLedger} from '../components/AuditLedgerTab';
-import {ScheduleReview,feasible,horizon} from '../components/SimopsTimeline';
+import {ScheduleReview,conflictLabel,feasible,horizon} from '../components/SimopsTimeline';
 import {TimeRail,ReplayDetail,type Time,type Expanded} from '../components/TimeRail';
-import {TopologyEditor} from '../components/TopologyEditor';
 import {PermitsTab} from '../components/PermitsTab';
+const TopologyEditor=lazy(()=>import('../components/TopologyEditor').then(m=>({default:m.TopologyEditor})));
 const Onboarding=lazy(()=>import('../components/OnboardingCard').then(m=>({default:m.OnboardingCard})));
 const lenses=['Live','What-if','Barriers','Topology','Permits'] as const;
+const dialogTitles={reset:'Reset demo site',preferences:'Motion and preferences',mcp:'MCP Connect',dismiss:'Dismiss Rovo draft',key:'Drawing key'};
 type Lens=typeof lenses[number];
 interface Props{
+ initialView?:'backfeed'|'simops';
  bootstrap:BootstrapResponse;scopedProjectKey?:string;onSiteUpdated:(site:SiteViewPayload)=>void;onRefreshBootstrap:(id?:string|null)=>Promise<void>;
 }
 export function CommandStudio(props:Props) {
@@ -39,20 +43,24 @@ export function CommandStudio(props:Props) {
  return <Instrument {...props} key={site.snapshot.siteId} site={site} seed={()=>setSeed(true)} created={created?.id===site.snapshot.siteId?created:undefined}/>;
 }
 
-function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:refresh,scopedProjectKey,seed,created}:Props&{site:SiteViewPayload;seed:()=>void;created?:{blank:boolean}}){
+function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:refresh,scopedProjectKey,seed,created,initialView}:Props&{site:SiteViewPayload;seed:()=>void;created?:{blank:boolean}}){
  const s=site.snapshot,{siteId,stamp}=s;
- const [lens,setLens]=useState<Lens>(created?.blank?'Topology':'Live');
+ const [lens,setLens]=useState<Lens>(created?.blank?'Topology':initialView==='backfeed'?'What-if':'Live');
  const [node,setNode]=useState<string>(),[permit,setPermit]=useState<string>();
- const [queue,setQueue]=useState<SwitchAction[]>([]),[compare,setCompare]=useState(false);
+ const [queue,setQueue]=useState<SwitchAction[]>(()=>initialView==='backfeed'?suggestion(site):[]),[compare,setCompare]=useState(false);
  const [impact,setImpact]=useState<DeviceFaultImpact>(),[cert,setCert]=useState<IsolationCertificate>();
  const [arrange,setArrange]=useState(false);
- const [time,setTime]=useState<Time>(),[expanded,expand]=useState<Expanded>();
+ const [time,setTime]=useState<Time>(initialView==='simops'?{minute:horizon(site).start}:undefined);
+ const [expanded,expand]=useState<Expanded>(initialView==='simops'?'schedule':undefined);
+ const [simopsPreview,setSimopsPreview]=useState<SimopsPlan>();
  const [frame,setFrame]=useState<ReplayFramePayload>(),[frameError,setFrameError]=useState('');
- const [menu,setMenu]=useState(false),[modal,setModal]=useState<'reset'|'preferences'|'mcp'|'dismiss'>();
+ const [menu,setMenu]=useState(false),[modal,setModal]=useState<keyof typeof dialogTitles>();
  const [motion,setMotion]=useState('system'),[mobile,sheet]=useState(0),[busy,setBusy]=useState(false);
- const [review,setReview]=useState<{actions:SwitchAction[];draft?:StagedRemediationDraft;stamp:string}>();
+ const [review,setReview]=useState<{actions:SwitchAction[];draft?:StagedRemediationDraft;stamp:string;recorded:number}>();
+ const [previewDraft,setPreviewDraft]=useState<StagedRemediationDraft>();
  const [repair,setRepair]=useState<{plan:SimopsPlan;stamp:string;draft?:StagedRemediationDraft}>();
  const [notice,setNotice]=useState(created?'Created · '+Object.values(s.permits).map(p=>p.issueKey).join(', '):'');
+ const [syncNote,setSyncNote]=useState('');
  const [reveal,showReveal]=useState(!!created&&!created.blank);
  const [draftInfo,setDraftInfo]=useState(false);
  const [rovo,watch]=useState(0);
@@ -60,6 +68,7 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  const sequence=time&&'sequence'in time?time.sequence:undefined;
  const schedule=time&&'minute'in time?time:undefined;
  const historical=!!sequence;
+ const replayFrame=historical&&frame?.sequence===sequence?frame:undefined;
  const readOnly=!!time||lens==='What-if'||lens==='Barriers';
  useLayoutEffect(()=>{setStudioReadOnly(readOnly);return ()=>setStudioReadOnly(false)},[readOnly]);
  const sandbox=lens==='What-if'&&!time;
@@ -75,13 +84,17 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  const version=useRef(0);
  const inFlight=useRef(false),cooldown=useRef(0);
  const filtered=b.sites.filter(row=>!scopedProjectKey||row.projectKey===scopedProjectKey);
- const open=Object.values(s.permits).filter(p=>p.phase!=='RESTORED');
- const verified=open.filter(p=>site.permitEvaluations[p.id]?.zeroEnergyVerified).length;
- const holds=open.filter(p=>['BACKFEED_BLOCKED','UNKNOWN_UNVERIFIED'].includes(site.permitEvaluations[p.id]?.effectiveState)).length;
- const stats=historical?(frame?.sequence===sequence?'Replay #'+sequence+' · read-only':'Loading #'+sequence+'…'):open.length?verified+'/'+open.length+' proven · '+holds+' hold':'No active permits';
+ const {total,proven,blocked}=permitTotals(site);
+ const stats=historical?(replayFrame?'Replay #'+sequence+' · read-only':'Loading #'+sequence+'…'):total?`${proven}/${total} · ${blocked} blocked`:'No active permits';
  useEffect(()=>{const timer=setTimeout(()=>showReveal(false),1150);return ()=>clearTimeout(timer)},[]);
  useLayoutEffect(()=>{drawer.current?.scrollTo(0,0)},[node,permit,lens,sequence,review,impact,repair]);
- useEffect(()=>{setCompare(false);setImpact(undefined);setCert(undefined);setReview(undefined);setRepair(undefined);setModal(undefined)},[stamp]);
+ useEffect(()=>{
+  if(previewDraft&&previewDraft.payload.stagedRevision!==s.revision){
+   setQueue([]);setNotice('Facility changed · request a new draft');
+  }
+  setCompare(false);setImpact(undefined);setCert(undefined);setReview(old=>old?.stamp===stamp?old:undefined);
+  setRepair(undefined);setModal(undefined);setSimopsPreview(undefined);setPreviewDraft(undefined);
+ },[stamp]);
  useEffect(()=>{
   setFrameError('');
   if(!sequence){setFrame(undefined);return}
@@ -107,7 +120,7 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
     if(!active)return;
     if(!head.ok){watch(0);cooldown.current=Date.now()+1000*(head.retryAfterSeconds??5);return}
     if(head.data.stamp===stamp&&head.data.headEventHash===site.headEventHash)return;
-    const r=await callResolver('getSiteState',{siteId});
+    const r=await callResolver('getSiteState',{siteId,includeOutbox:true});
     if(!active)return;
     if(!r.ok){watch(0);return}
     if(r.data.stagedDrafts.some(d=>d.status==='PENDING'&&!drafts.some(old=>old.id===d.id)))watch(0);
@@ -116,22 +129,37 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
   };
   const focus=()=>void poll();
   window.addEventListener('focus',focus);document.addEventListener('visibilitychange',focus);
-  const loop=rovo?window.setInterval(()=>{if(Date.now()>=rovo)watch(0);else void poll(true)},2500):undefined;
+  const loop=rovo?window.setInterval(async()=>{
+   await poll(true);
+   if(active&&Date.now()>=rovo)watch(0);
+  },2500):undefined;
   return ()=>{active=false;window.clearInterval(loop);window.removeEventListener('focus',focus);document.removeEventListener('visibilitychange',focus)};
  },[stamp,site.headEventHash,siteId,historical,rovo,update]);
+ useGateRefresh(time?undefined:site,update,true);
  useEffect(()=>{
-  if(time)return;
-  const now=Date.parse(site.evaluatedAt??'')||Date.now();
-  const expiry=Math.min(...Object.values(site.permitEvaluations).map(e=>e.gate?.validUntilMs??Infinity).filter(ms=>ms>now));
-  if(!Number.isFinite(expiry))return;
+  if(historical||site.failedOutboxCount!==undefined)return;
   let current=true;
-  const timer=setTimeout(async()=>{const r=await callResolver('getSiteState',{siteId});if(current&&r.ok)update(r.data)},Math.min(2147483647,expiry-now+50));
-  return ()=>{current=false;clearTimeout(timer)};
- },[site,time,siteId,update]);
- function clear(){
-  setImpact(undefined);setCompare(false);setReview(undefined);setRepair(undefined);setCert(undefined);setArrange(false);setMenu(false);setDraftInfo(false);
+  void callResolver('getSiteState',{siteId,includeOutbox:true},{silent:true}).then(r=>{
+   if(current&&r.ok&&r.data.failedOutboxCount!==undefined&&r.data.snapshot.revision>=s.revision)update(r.data);
+  });
+  return ()=>{current=false};
+ },[site,siteId,historical,update]);
+ async function resync(){
+  if(readOnly||busy)return;
+  setBusy(true);setSyncNote('');
+  const r=await callResolver('reconcilePendingOutbox',{siteId});
+  if(r.ok){
+   const reasons=r.data.items.filter(item=>item.status!=='SYNCED').flatMap(item=>item.reasons.map(prose));
+   setSyncNote([`${r.data.syncedCount} synced · ${r.data.stillFailingCount} outstanding`,...new Set(reasons)].join(' · '));
+   const next=await callResolver('getSiteState',{siteId,includeOutbox:true});
+   if(next.ok)update(next.data);
+  }else setSyncNote(prose(r.message));
+  setBusy(false);
  }
- function select(id?:string,p?:string){setNode(id);setPermit(p);sheet(id?1:0);setReview(undefined);setRepair(undefined)}
+ function clear(){
+  setImpact(undefined);setCompare(false);setReview(undefined);setRepair(undefined);setCert(undefined);setArrange(false);setMenu(false);setDraftInfo(false);setPreviewDraft(undefined);
+ }
+ function select(id?:string,p?:string){setNode(id);setPermit(p);sheet(p?2:id?1:0);setReview(undefined);setRepair(undefined)}
  function choose(next:Lens,actions?:SwitchAction[]){
   if(time||busy)return;
   clear();setLens(next);sheet(1);
@@ -139,19 +167,23 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  }
  async function change(next:Time){
   const request=++version.current;
-  if(next){clear();setTime(next);sheet(1);watch(0);return}
+  if(!next||'sequence'in next)setSimopsPreview(undefined);
+  if(next){
+   if(!('minute'in next&&schedule))clear();
+   setTime(next);sheet(1);watch(0);return;
+  }
   if(time){
    setBusy(true);
-   const r=await callResolver('getSiteState',{siteId});
+   const r=await callResolver('getSiteState',{siteId,includeOutbox:true});
    setBusy(false);if(!r.ok||request!==version.current)return;
-   update(r.data);setTime(undefined);setLens('Live');clear();
+   update(r.data);setTime(undefined);setSimopsPreview(undefined);setLens('Live');clear();
   }
  }
  async function ask(){
   if(time)return;
   const question=lens==='Barriers'?'Explain the worst single-point breach.':lens==='What-if'?'Trace the exposure and compare a safe restoration.':'Explain the next guarded step and who remains protected.';
   const result=await openRovoSafetyOfficer([facility(s.topology),'siteId '+siteId,'revision '+s.revision,lens,node??'',question].join(' · '));
-  if(result.opened)watch(Date.now()+45000);
+  if(result.opened)watch(Date.now()+60_000);
  }
  useEffect(()=>{
   const handler=(e:KeyboardEvent)=>{
@@ -170,16 +202,33 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
   window.addEventListener('keydown',handler);return ()=>window.removeEventListener('keydown',handler);
  });
  const bar=lens==='Barriers'&&!time?impact:undefined;
- const collision=schedule?.conflict;
+ const conflicts=simopsPreview?.repairedConflicts??site.simopsPlan.initialConflicts;
+ // A schedule can refresh while the inspector is open. Never reuse a conflict
+ // object (or its zone hatch) from the previous revision.
+ const picked=schedule?.conflict;
+ const collision=schedule&&(conflicts.find(c=>c.kind===picked?.kind&&c.permitA===picked.permitA&&c.permitB===picked.permitB)??
+  conflicts.find(c=>c.kind==='SPATIAL_HAZARD'&&schedule.minute>=c.overlapStartMinute!&&schedule.minute<c.overlapEndMinute!));
  const zones=collision?.kind==='SPATIAL_HAZARD'&&schedule&&schedule.minute>=collision.overlapStartMinute!&&schedule.minute<collision.overlapEndMinute!?collision.zonePair:undefined;
- const hud=sandbox?<><b>{verdict(sim.result)}</b> · {hazard?.nodeIds.join(' → ')??queue[0]?.deviceId}{alt&&<button onClick={()=>setCompare(!compare)}>{compare?'Hazard':'Compare '+alt.actions[0].deviceId}</button>}</>:bar?<>N−1 · {bar.deviceId} · {bar.breachedPermitIds.length} permits</>:undefined;
- const changeQueue=(v:SwitchAction[])=>{setCompare(false);setQueue(v)};
- const toLive=(actions:SwitchAction[],draft?:StagedRemediationDraft)=>{choose('Live');setReview({actions,draft,stamp})};
+ const blowout=sim.result?.bleedBlowoutHazards?.[0];
+ const affected=sim.result?.allBlockingPermits.length??0;
+ const hudTone=compare?'focus':bar?bar.breachedPermitIds.length?'hazard':'elec':
+  sim.result?.decision==='BLOCKED'?'hazard':sim.result?.decision==='NO_MODELED_CONFLICT'?'verified':'elec';
+ const hud=sandbox&&queue.length?compare&&alt?`Comparison · ${alt.actions[0].deviceId} · ${alt.energizedPathNodeIds.at(-1)}`:
+  ['What-if',sim.error?'Unavailable':verdict(sim.result),blowout&&!affected?blowout.bleedDeviceId:queue.at(-1)?.deviceId,
+   affected?plural(affected,'permit'):blowout?blowout.carrier.startsWith('ELECTRICAL')?'Bolted ground':'Open bleed':undefined].filter(Boolean).join(' · '):
+  bar?`N−1 · ${bar.deviceId} · ${plural(bar.breachedPermitIds.length,'permit')}`:undefined;
+ const changeQueue=(v:SwitchAction[])=>{setCompare(false);setPreviewDraft(undefined);setQueue(v)};
+ const toLive=(actions:SwitchAction[],draft?:StagedRemediationDraft)=>{choose('Live');setReview({actions,draft,stamp,recorded:0})};
+ function advance(next:SiteViewPayload){
+  update(next);
+  setReview(old=>old&&!old.draft&&old.recorded+1<old.actions.length?
+   {...old,recorded:old.recorded+1,stamp:next.snapshot.stamp}:undefined);
+ }
  const inspectSchedule=async(plan:SimopsPlan,draft?:StagedRemediationDraft)=>{
   if(!feasible(site,plan,stamp))return;
   const head=await callResolver('getSiteHeadStatus',{siteId});
-  if(!head.ok||head.data.stamp!==stamp){setNotice('Site changed · refresh schedule');return}
-  clear();setTime(undefined);setLens('Live');expand(undefined);setRepair({plan,stamp,draft});
+  if(!head.ok||head.data.stamp!==stamp||draft&&draft.payload.stagedRevision!==s.revision){setNotice('Site changed · refresh schedule');return}
+  clear();setTime(undefined);setSimopsPreview(undefined);setLens('Live');expand(undefined);setRepair({plan,stamp,draft});
  };
  async function commit(){
   if(!repair||!feasible(site,repair.plan,repair.stamp)||readOnly||busy)return;
@@ -194,13 +243,13 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
   }
   setBusy(false);setRepair(undefined);
  }
- const {clock}=horizon(site);
+ const {clock,start}=horizon(site,simopsPreview);
  return <main className="ze-studio" data-expanded={expanded} data-motion={motion}>
  <header className="command">
  <Mark/><div className="facility"><select aria-label="Facility" value={siteId} disabled={!!time||busy} onChange={async e=>{setBusy(true);await refresh(e.target.value);setBusy(false)}}>
  {filtered.some(a=>a.siteId===siteId)?null:<option value={siteId}>{facility(s.topology)}</option>}
  {filtered.map(row=><option key={row.siteId} value={row.siteId}>{row.siteId===siteId?facility(s.topology):row.name+' · '+row.projectKey}</option>)}</select><small>Digital twin · No physical actuation</small></div>
- <div className="lenses" role="radiogroup" aria-label="Drawing lens">{lenses.map((name,i)=><button key={name} disabled={!!time||busy} role="radio" aria-checked={name===lens} tabIndex={name===lens?0:-1} onClick={()=>choose(name)} onKeyDown={e=>{
+ <div className="lenses" role="radiogroup" aria-label="Drawing lens">{lenses.map((name,i)=><button key={name} disabled={!!time||busy} role="radio" aria-checked={!time&&name===lens} tabIndex={name===lens?0:-1} onClick={()=>choose(name)} onKeyDown={e=>{
   if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();const j=(i+(e.key==='ArrowRight'?1:4))%5;choose(lenses[j]);(e.currentTarget.parentElement?.children[j] as HTMLButtonElement)?.focus()}
  }}>{name}</button>)}</div>
  <select className="mobile-lens" aria-label="Lens" value={lens} disabled={!!time} onChange={e=>choose(e.target.value as Lens)}>{lenses.map(l=><option key={l}>{l}</option>)}</select>
@@ -208,46 +257,54 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  <button className="rovo" aria-label="Ask Rovo" disabled={!!time} onClick={ask}><Icon name="rovo"/><span>Ask Rovo</span></button>
  <button ref={more} aria-label="More" aria-expanded={menu} onClick={()=>setMenu(!menu)}><Icon name="more"/></button>
  {menu&&<div className="menu"><button disabled={readOnly} onClick={seed}>Scenarios / Seed</button>
+ <button onClick={()=>{setMenu(false);setModal('key')}}>Drawing key</button>
  {s.isExample&&<button disabled={readOnly} onClick={()=>{setMenu(false);setModal('reset')}}>Reset Demo Site</button>}
  <button onClick={()=>{setMenu(false);setModal('mcp')}}>MCP Connect</button><button onClick={()=>{setMenu(false);setModal('preferences')}}>Motion / Preferences</button></div>}
  </header>
  <section className="middle">
- {draft&&!time&&<div className="draft"><b>Rovo · {draft.remediationType.replaceAll('_',' ')} {drafts.length>1?'+'+(drafts.length-1):''}</b>
- <button onClick={()=>{if(draftActions.length)choose('What-if',draftActions);else if(draft.remediationType==='SIMOPS_REPAIR'){void change({minute:480});expand('schedule')}else{choose('Live');setDraftInfo(true)}}}>Preview on Drawing</button>
- {!readOnly&&executable&&<button onClick={()=>toLive(draftActions,draft)}>Record Field Operation</button>}
+ {draft&&!time&&!review&&!repair&&<div className="draft"><b>Rovo · {human(draft.remediationType)} {drafts.length>1?'+'+(drafts.length-1):''}</b>
+ <button onClick={()=>{
+  if(executable){choose('What-if',draftActions);setPreviewDraft(draft)}
+  else if(draft.remediationType==='SIMOPS_REPAIR'){void change({minute:start});setPreviewDraft(draft);expand('schedule')}
+  else{choose('Live');setDraftInfo(true)}
+ }}>Preview on Drawing</button>
+ {!readOnly&&executable&&<button onClick={()=>toLive(draftActions,draft)}>Review draft</button>}
  {!readOnly&&<button onClick={()=>setModal('dismiss')}>Dismiss</button>}</div>}
  <div className="ze-studio-workspace">
- <SchematicCanvas site={historical&&frame?frame:site} reveal={reveal} selected={time?undefined:bar?.blackoutLoadIds[0]??bar?.deviceId??node}
- ledger={historical&&frame?(ledger.events[frame.sequence-1]?.eventHash===frame.event.eventHash?ledger.status:'Unavailable'):ledger.status} replay={historical?frame?.sequence:undefined}
+ {historical&&!replayFrame?<div className="blank">{frameError||`Loading #${sequence}…`}</div>:<SchematicCanvas site={replayFrame??site} reveal={reveal} selected={time?undefined:bar?.blackoutLoadIds[0]??bar?.deviceId??node}
+ ledger={replayFrame?(ledger.events[replayFrame.sequence-1]?.eventHash===replayFrame.event.eventHash?ledger.status:'Unavailable'):ledger.status} replay={replayFrame?.sequence}
  onSelect={id=>{
   if(time)return;
-  if(sandbox){if(s.topology.nodes.find(n=>n.id===id)?.device)changeQueue([...queue,...suggestion(site,id)]);setNode(id);return}
+  if(sandbox){if(s.topology.nodes.find(n=>n.id===id)?.device)changeQueue(suggestion(site,id));setNode(id);return}
   if(lens==='Barriers')return;
   select(id);
  }} onMove={arrange&&lens==='Topology'&&!time?async(id,coord)=>{
   const r=await callResolver('saveNodeLayout',{siteId,nodeLayouts:{[id]:coord},expectedStamp:stamp,commandId:makeCommandId('layout')});
   if(r.ok)update(r.data);
  }:undefined}
- witness={sandbox?hazard:bar?.witnesses[0]} comparison={sandbox&&compare?alt:undefined} zones={zones} certificate={lens==='Live'&&!time&&cert?.snapshotRevision===s.revision?cert:undefined} hud={hud}/>
+ witness={sandbox?hazard:bar?.witnesses[0]} comparison={sandbox&&compare?alt:undefined} zones={zones} certificate={lens==='Live'&&!time&&cert?.snapshotRevision===s.revision?cert:undefined} hud={hud} hudTone={hudTone} frozenAt={replayFrame?.event.body.timestamp}/>}
  <aside className="ze-evidence" ref={drawer} data-mobile={mobile}>
- <div className="handle"><button onClick={()=>sheet(mobile?0:1)}>{stats} · {lens}</button><button onClick={()=>sheet(mobile===2?1:2)}>{mobile===2?'Reduce':'Expand'}</button></div>
+ <div className="handle"><button aria-expanded={!!mobile} onClick={()=>sheet(mobile?0:1)}>{stats}{!historical&&' · '+(schedule?'Schedule':lens)}</button><button onClick={()=>sheet(mobile===2?1:2)}>{mobile===2?'Reduce':'Expand'}</button></div>
+ {!readOnly&&(site.failedOutboxCount??0)>0&&<button disabled={busy} onClick={resync}>Re-sync Jira · {site.failedOutboxCount}</button>}
+ {!readOnly&&syncNote&&<p role="status" className="notice">{syncNote}</p>}
  {notice&&<button className="notice" onClick={()=>setNotice('')}>{notice} ×</button>}
- {historical?<>{frameError?<p>{frameError}</p>:frame?.sequence!==sequence?<h2>Loading #{sequence}…</h2>:frame&&<ReplayDetail frame={frame}/>}</>:schedule?<><small>Planned · read-only</small><h2>{clock(schedule.minute)} UTC</h2>
- {collision&&<><b className="hazard">{collision.issueKeyA} / {collision.issueKeyB}</b><p>{collision.reason}</p><p>{zones?.join(' · ')}</p></>}
- {site.simopsPlan.initialConflicts.map((c,i)=><button key={i} className="list-row" onClick={()=>setTime({minute:c.overlapStartMinute??schedule.minute,conflict:c})}>{c.kind.replaceAll('_',' ')} · {c.issueKeyA} / {c.issueKeyB}</button>)}
- <ScheduleReview key={stamp} site={site} review={plan=>inspectSchedule(plan,draft?.remediationType==='SIMOPS_REPAIR'?draft:undefined)}/></>:
- sandbox?<SimulationVerdictCard {...sim} {...{site,queue,compare}} setQueue={changeQueue} witness={hazard} onCompare={()=>setCompare(!compare)} onReview={actions=>toLive(actions)}/>:
+ {historical?<>{frameError?<p>{frameError}</p>:replayFrame?<ReplayDetail frame={replayFrame}/>:<h2>Loading #{sequence}…</h2>}</>:schedule?<><small>{simopsPreview?'Preview':'Recorded schedule'} · read-only</small><h2>{clock(schedule.minute)} UTC</h2>
+ {collision&&<><b className="hazard">{collision.issueKeyA} / {collision.issueKeyB}</b><p>{prose(collision.reason)}</p><p>{zones?.join(' · ')}</p></>}
+ {conflicts.map((c,i)=><button key={i} className="list-row" onClick={()=>setTime({minute:c.overlapStartMinute??schedule.minute,conflict:c})}>{conflictLabel(c)}</button>)}
+ <ScheduleReview key={stamp} site={site} preview={simopsPreview} setPreview={p=>{setSimopsPreview(p);if(p)expand('schedule')}} review={plan=>inspectSchedule(plan,previewDraft?.remediationType==='SIMOPS_REPAIR'?previewDraft:undefined)}/></>:
+ sandbox?<SimulationVerdictCard {...sim} {...{site,queue,compare}} setQueue={changeQueue} witness={hazard} draft={!!previewDraft} onCompare={()=>setCompare(!compare)} onReview={actions=>toLive(actions,actions===queue?previewDraft:undefined)}/>:
  lens==='Barriers'?<ResilienceOverlayPanel key={stamp} site={site} impact={impact} select={setImpact}/>:
- lens==='Topology'?<><button aria-pressed={arrange} onClick={()=>setArrange(!arrange)}>{arrange?'Finish arranging':'Arrange layout'}</button><TopologyEditor site={site} onSiteUpdated={update}/></>:
+ lens==='Topology'?<><button aria-pressed={arrange} onClick={()=>setArrange(!arrange)}>{arrange?'Finish arranging':'Arrange layout'}</button><Suspense fallback="Loading topology…"><TopologyEditor site={site} onSiteUpdated={update}/></Suspense></>:
  lens==='Permits'?<PermitsTab key={stamp} site={site} onSiteUpdated={update}/>:
- review&&review.stamp===stamp?<FieldReview site={site} user={b.currentUser} actions={review.actions} draft={review.draft} update={update} cancel={()=>setReview(undefined)}/>:
+ review&&review.stamp===stamp?<FieldReview key={review.recorded} site={site} user={b.currentUser} actions={review.actions} draft={review.draft} recorded={review.recorded} update={advance} cancel={()=>setReview(undefined)}/>:
  repair&&repair.stamp===stamp?<><h2>Review schedule</h2>{repair.plan.after.map(a=><p key={a.permitId}>{a.issueKey} · {clock(a.startMinute)}–{clock(a.endMinute)}</p>)}<button disabled={busy} onClick={commit}>Record schedule</button><button onClick={()=>setRepair(undefined)}>Cancel</button></>:
  <>{draftInfo&&draft&&<p>{draft.rationale} · {draft.remediationType==='SAFE_RESTORATION'?'Draft incomplete · request a new plan':'Advisory only'}</p>}
  <InspectorDrawer site={site} user={b.currentUser} update={update} nodeId={node} permitId={permit} select={select} showProof={setCert} simulate={id=>choose('What-if',suggestion(site,id))}/></>}
  </aside></div></section>
- <TimeRail {...{site,ledger,time,change,expanded}} expand={v=>{expand(v);if(v==='schedule'&&!schedule)void change({minute:480})}}/>
- {modal&&<Dialog title={modal} close={()=>setModal(undefined)}>
- {modal==='mcp'?<McpConnect/>:modal==='preferences'?<><h2>Motion / Preferences</h2><label>Motion<select value={motion} onChange={e=>setMotion(e.target.value)}><option value="system">System</option><option value="reduced">Reduced</option></select></label>
+ <TimeRail site={replayFrame??site} preview={simopsPreview} {...{ledger,time,change,expanded}} expand={v=>{expand(v);if(v==='schedule'&&!time)void change({minute:start})}}/>
+ {modal&&<Dialog title={dialogTitles[modal]} close={()=>{setModal(undefined);requestAnimationFrame(()=>more.current?.focus())}}>
+ {modal==='key'?<div className="line-key"><h2>Drawing key</h2><span className="elec">━ Electrical</span><span className="fluid">━ Pressurized</span><span>┄ Inactive</span><span>·· ? Unknown</span><span className="hazard">➝ Hazard witness</span><span className="focus">┄┆ Comparison</span><span className="lock">⟂ Proof cut</span></div>:
+ modal==='mcp'?<McpConnect/>:modal==='preferences'?<><h2>Motion / Preferences</h2><label>Motion<select value={motion} onChange={e=>setMotion(e.target.value)}><option value="system">System</option><option value="reduced">Reduced</option></select></label>
  {!inForgeIframe&&<label>Standalone theme<select defaultValue={document.documentElement.getAttribute('data-color-mode')??'auto'} onChange={e=>document.documentElement.setAttribute('data-color-mode',e.target.value)}><option>auto</option><option>dark</option><option>light</option></select></label>}</>:modal==='reset'?<>
  <h2>Reset {facility(s.topology)}?</h2><p>{Object.keys(s.permits).length} tickets. Delete example issues and unbind other tickets. This cannot be undone.</p>
  <button disabled={busy||readOnly} onClick={async()=>{

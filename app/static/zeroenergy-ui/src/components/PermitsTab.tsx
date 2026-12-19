@@ -16,6 +16,8 @@ import {
   openJiraIssue,
   openJiraJql,
 } from '../bridge';
+import {human,prose} from '../utils/cryptoAndFormat';
+import {Dialog} from './Dialog';
 const LazyRunbookAndCertificateModal = lazy(() =>
   import('./RunbookAndCertificateModal').then((m) => ({ default: m.RunbookAndCertificateModal })),
 );
@@ -204,53 +206,25 @@ export function PermitsTab({
     }
   };
 
-  const [failed,setFailed]=useState(0);
   const [confirm,setConfirm]=useState<string>();
-  useEffect(()=>{
-    let active=true;
-    void callResolver('getSiteState',{siteId:snapshot.siteId,includeOutbox:true}).then(r=>{
-     if(active&&r.ok&&r.data.snapshot.stamp===snapshot.stamp)setFailed(r.data.failedOutboxCount??0);
-    });
-    return ()=>{active=false};
-  },[snapshot.siteId,snapshot.stamp]);
   return (<div className="ze-page-section"><h2>Permit management</h2>
-   {failed>0&&<button disabled={!!busyKey} onClick={async()=>{
-    setBusyKey('sync');
-    const r=await callResolver('reconcilePendingOutbox',{siteId:snapshot.siteId});
-    if(r.ok){setFailed(r.data.stillFailingCount);setErrorText(r.data.syncedCount+' synced · '+r.data.stillFailingCount+' outstanding')}
-    setBusyKey(null);
-   }}>Re-sync Jira · {failed}</button>}
    <button className="primary" onClick={()=>setBindModalOpen(true)}>Bind existing Jira ticket</button>
-   {errorText&&<p role="status">{errorText}</p>}
+   {errorText&&<p role="status">{prose(errorText)}</p>}
    {permits.map(p=><div className="ruled" key={p.id}>{p.issueKey.startsWith('[')?'[Restricted Permit]':<>
    <button className="text" onClick={()=>openJiraIssue(p.issueKey)}>{p.issueKey} · {p.scope.targetNodeId}</button>
-   <p>{p.summary}</p><small>{p.phase} · {p.scope.hazards.join(' · ')}</small>
+   <p>{p.summary}</p><small>{human(p.phase)} · {p.scope.hazards.map(human).join(' · ')}</small>
    <div className="ze-row-wrap"><button onClick={()=>setInlineRunbookPermit(p)}>Runbook &amp; tag</button>
    <button disabled={!!busyKey} onClick={()=>confirm===p.id?handleUnbind(p.id):setConfirm(p.id)}>{confirm===p.id?'Confirm unbind':'Unbind'}</button></div></>}</div>)}
    <details><summary>Jira issue searches</summary>{nativeJqlChips.map(chip=><button key={chip.jql} onClick={()=>openJiraJql(chip.jql)}>{chip.label}</button>)}</details>
       {/* Bind Existing Jira Ticket Modal */}
       {bindModalOpen && (
-        <div
-          className="ze-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Bind Existing Jira Ticket to Equipment Node"
-        >
-          <form className="ze-modal" onSubmit={(e) => void handleBindSubmit(e)}>
-            <div className="ze-row">
-              <h3 className="ze-brand-title">Bind Existing Jira Ticket to SCADA Equipment</h3>
-              <button
-                type="button"
-                className="ze-btn ze-btn-sm"
-                onClick={() => setBindModalOpen(false)}
-              >
-                Close
-              </button>
-            </div>
+        <Dialog title="Bind Existing Jira Ticket to Equipment Node" close={()=>setBindModalOpen(false)}>
+          <form onSubmit={(e) => void handleBindSubmit(e)}>
+            <h3>Bind existing Jira ticket to equipment</h3>
 
             <div className="ze-form-field">
               <label className="ze-field-label" htmlFor="ze-issue-search">
-                Search Jira Issues (<code>asUser()</code> Picker + JQL)
+                Search Jira issues
               </label>
               <input
                 id="ze-issue-search"
@@ -323,11 +297,12 @@ export function PermitsTab({
                     key={hz}
                     type="button"
                     className="ze-btn ze-btn-sm"
+                    aria-pressed={bindHazards.includes(hz)}
                     data-variant={bindHazards.includes(hz) ? 'warning' : 'default'}
                     onClick={() => toggleHazard(hz)}
                   >
                     {bindHazards.includes(hz) ? '✓ ' : ''}
-                    {hz}
+                    {human(hz)}
                   </button>
                 ))}
               </div>
@@ -379,19 +354,11 @@ export function PermitsTab({
               </button>
             </div>
           </form>
-        </div>
+        </Dialog>
       )}
 
       {inlineRunbookPermit && (
-        <Suspense
-          fallback={
-            <div className="ze-modal-backdrop">
-              <div className="ze-modal">
-                <div className="ze-skeleton-block" />
-              </div>
-            </div>
-          }
-        >
+        <Suspense fallback={<p role="status">Preparing record…</p>}>
           <LazyRunbookAndCertificateModal
             site={site}
             targetNodeId={inlineRunbookPermit.scope.targetNodeId}

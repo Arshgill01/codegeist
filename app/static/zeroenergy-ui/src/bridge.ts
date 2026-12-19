@@ -27,6 +27,7 @@ export interface ResolvedSurfaceContext {
   issueKey?: string;
   issueId?: string;
   siteId?: Id;
+  studioView?: 'backfeed' | 'simops';
   unboundPreview?: boolean;
   gadgetId?: string;
   gadgetConfig?: Record<string, unknown>;
@@ -253,6 +254,11 @@ export function extractAutomationExtensionData(ext: Record<string, unknown>): {
   };
 }
 
+function studioView(params:URLSearchParams) {
+  const lens=params.get('lens');
+  return lens==='backfeed'||lens==='simops'?lens:undefined;
+}
+
 export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
   if (!inForgeIframe) {
     const params =
@@ -294,6 +300,7 @@ export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
       projectKey: surface === 'project' ? params.get('projectKey') || 'DC' : params.get('projectKey') || undefined,
       issueKey: defaultIssue,
       siteId: standaloneSiteId,
+      studioView: studioView(params),
       unboundPreview,
       gadgetId: params.get('gadgetId') || undefined,
       gadgetConfig: { siteId: rawSiteId || 'all' },
@@ -303,7 +310,7 @@ export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
         deviceId: 'TB-1',
         desiredPosition: 'CLOSED',
         restoreTargetNodeId: 'R4',
-        issueKey: '{{issue.key}}',
+        issueKey: moduleKeyMap.automationConfig==='inspect-audit-forensics'?'':'{{issue.key}}',
         requestedTransition: 'WORK_ACTIVE',
       },
       automationInvalidInputs: {},
@@ -351,6 +358,8 @@ export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
   }
 
   const gadgetConfig = (ext.gadgetConfiguration as Record<string, unknown> | undefined) ?? undefined;
+  const history = surface==='project'||surface==='global' ? await bridge.view.createHistory().catch(()=>undefined) : undefined;
+  const params = new URLSearchParams(history?.location.search);
   const configuredSiteId =
     typeof gadgetConfig?.siteId === 'string' &&
     gadgetConfig.siteId.trim() !== '' &&
@@ -371,7 +380,8 @@ export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
     projectKey,
     issueKey,
     issueId,
-    siteId: configuredSiteId,
+    siteId: params.get('siteId') || configuredSiteId,
+    studioView: studioView(params),
     gadgetId,
     gadgetConfig,
     automationConfig: autoExt.inputs,
@@ -486,11 +496,17 @@ export async function openJiraJql(jql: string): Promise<void> {
   await bridge.router.open(url);
 }
 
-export async function navigateToStudio(projectKey?: string): Promise<void> {
+export async function navigateToStudio(projectKey?: string, siteId?: string, lens?: ResolvedSurfaceContext['studioView']): Promise<void> {
+  const params=new URLSearchParams();
+  if(siteId)params.set('siteId',siteId);
+  if(lens)params.set('lens',lens);
+  const route=params.size?{path:'/?'+params.toString()}:{};
   if (!inForgeIframe) {
     if (typeof window !== 'undefined') {
       const next = new URL(window.location.href);
       next.searchParams.set('surface', projectKey ? 'project' : 'global');
+      next.searchParams.delete('issueKey');
+      for(const [name,value] of params)next.searchParams.set(name,value);
       if (projectKey) next.searchParams.set('projectKey', projectKey);
       window.location.assign(next.toString());
     }
@@ -503,17 +519,20 @@ export async function navigateToStudio(projectKey?: string): Promise<void> {
         target: bridge.NavigationTarget.Module,
         moduleKey: 'zeroenergy-project-studio',
         projectKey,
+        ...route,
       });
       return;
     }
     await bridge.router.navigate({
       target: bridge.NavigationTarget.Module,
       moduleKey: 'zeroenergy-studio',
+      ...route,
     });
   } catch {
     await bridge.router.open({
       target: bridge.NavigationTarget.Module,
       moduleKey: 'zeroenergy-studio',
+      ...route,
     });
   }
 }
