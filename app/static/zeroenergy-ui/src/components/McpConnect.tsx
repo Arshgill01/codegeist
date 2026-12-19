@@ -246,7 +246,7 @@ export function McpConnect() {
     <div className="mcp-console" data-testid="mcp-console">
       <h2>3-Minute External MCP Verification Console</h2>
       <p>
-        ZeroEnergy exposes <strong>{ZEROENERGY_MCP_TOOLS.length} deterministic physics &amp; OSHA proof tools</strong> over Atlassian Forge Remote MCP (<code>rovo:mcp</code>, OAuth 2.1, zero external egress).
+        ZeroEnergy exposes <strong>{ZEROENERGY_MCP_TOOLS.length} deterministic physics &amp; OSHA 1910.147 &amp; 1910.269 isolation-verification tools</strong> over Atlassian Forge Remote MCP (<code>rovo:mcp</code>, OAuth 2.1, zero external egress).
       </p>
 
       <section className="ruled">

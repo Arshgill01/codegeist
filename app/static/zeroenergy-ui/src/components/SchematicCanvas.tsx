@@ -51,7 +51,7 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
  const [w,h]=size;
  const [camera,setCamera]=useState<Camera>();
  const smallPreview=preview&&(w<560||h<=300);
- const top=hud?76:smallPreview?26:h<=450?28:56,bottom=smallPreview?10:w<560?76:64;
+ const top=hud?(w<560?56:76):smallPreview?26:h<=450?28:56,bottom=smallPreview?10:w<560?76:64;
  const auto=fit(base,w,h,top,bottom);
  const stretch=centers[base.id]&&!onMove?Math.max(1,Math.min(.72,(h-top-bottom-16)/640)/auto.z):1;
  const {t,routes,taps:junctions}=useMemo(()=>spaceRows(layout,paths,stretch,onMove?1:auto.z,centers[layout.id]??[]),[layout,paths,stretch,onMove,auto.z]);

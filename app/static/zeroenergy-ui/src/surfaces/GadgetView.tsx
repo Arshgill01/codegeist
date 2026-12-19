@@ -255,7 +255,7 @@ export function GadgetView({
         <div className="kpi-tile">
           <small>Ledger SHA-256</small>
           <strong className="verified">#{kpiLedgerEvents}</strong>
-          <span>{headShortHash}</span>
+          <span>{all && loadedSites.length > 1 ? `${loadedSites.length} chains · ${headShortHash}` : headShortHash}</span>
         </div>
       </section>
 
@@ -310,6 +310,9 @@ export function GadgetView({
           {rows.map(({ site, p, status, action, totals }) => {
             const targetNode = site.snapshot.topology.nodes.find((n) => n.id === p.scope.targetNodeId);
             const equipTitle = targetNode ? equipmentHeading(targetNode) : p.scope.targetNodeId;
+            const cleanSummary = p.summary.startsWith(p.scope.targetNodeId + ' ')
+              ? p.summary.slice(p.scope.targetNodeId.length + 1)
+              : p.summary;
             return (
               <tr key={site.snapshot.siteId + ':' + p.id}>
                 <td>
@@ -321,7 +324,7 @@ export function GadgetView({
                       {p.issueKey}
                     </button>
                   )}
-                  <small>{restricted(p) ? 'Restricted scope' : `${equipTitle} — ${p.summary}`}</small>
+                  <small>{restricted(p) ? 'Restricted scope' : `${equipTitle} — ${cleanSummary}`}</small>
                   {all && totals.total > 1 && <small>+{plural(totals.total - 1, 'permit')}</small>}
                 </td>
                 <td>

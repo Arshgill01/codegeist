@@ -339,12 +339,28 @@ export async function mockInvoke<M extends ResolverMethodName>(
     case 'seedPresetSite': {
       const r = req as ResolverMethodMap['seedPresetSite']['req'];
       const rec = await createRecord(r.presetId, r.projectKey);
+      const workflowGateStatus =
+        r.autoWireWorkflowGate !== false
+          ? {
+              attached: true,
+              mode: 'AUTO_WIRED' as const,
+              detail: 'Auto-wired ze-proof-gate onto Jira In Progress transition.',
+              workflowName: `${r.projectKey} Default Workflow`,
+              transitionNames: ['Start Progress'],
+            }
+          : {
+              attached: false,
+              mode: 'FALLBACK_DRIFT_ONLY' as const,
+              detail: 'Live drift-alarm fallback active.',
+            };
+      rec.snapshot.workflowGateStatus = workflowGateStatus;
       mockStore.sites[rec.snapshot.siteId] = rec;
       mockStore.activeSiteId = rec.snapshot.siteId;
       const res: SeedPresetResponse = {
         site: buildSiteViewPayload(rec),
         createdIssueKeys: Object.values(rec.snapshot.permits).map((p) => p.issueKey),
         durationMs: 1420,
+        workflowGateStatus,
       };
       return { ok: true, data: res as ResolverMethodMap[M]['res'] };
     }

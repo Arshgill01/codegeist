@@ -105,17 +105,22 @@ function slots(n:TopologyNode,b:Box,w:number,h:number,z:number,stretch:number,an
  if(n.id==='CRIT-LOAD')candidates.push([0,Math.max(38,dy)]);
  if(n.id==='PV-INV')candidates.push(above,[-4,-dy],[-8,-dy]);
  if(n.id==='BESS-DC'&&z*stretch<.62)candidates.push(above);
+ if(n.id==='UPS-B')candidates.push([w+8,-dy],[-w-8,-dy],[w+8,-dy-24],[-w-8,-dy-24]);
+ if(n.id==='P1')candidates.push([-w-8,b.h+h+2],[w+8,b.h+h+2],[-b.w-w-2,h+8],[-w-8,-b.h-h-2]);
  if(n.device?.approvedIsolationDevice===false&&n.kind==='DISCONNECT'){
   const offset=-(28*z*stretch+h+2);
-  candidates.push([0,offset],[-8,offset],[-16,offset]);
+  const clearOffset=-(28*z*stretch+h+5);
+  const clampX=Math.min(0,(1200-n.layout.x)*z-w-1);
+  candidates.push([0,offset],[-8,offset],[-16,offset],[clampX,clearOffset],[0,clearOffset],[-8,clearOffset]);
  }
  if(n.id==='R4')candidates.push([Math.min(0,66*z-w-5),32*z*stretch+h+5]);
  if(n.id==='VS'&&angle%180)candidates.push(left);
  if(n.id==='P-201'&&z<.45)candidates.push([b.w+w+1,-2],[-b.w-w-1,-2],[w+1.75,dy],[-w-1.75,dy]);
  if(n.kind==='BUS'&&n.id!=='BB'){
   const [,end]=busPoints(n,stretch);
-  const clear=(end[1]-n.layout.y)*z+h+5;
+  const clear=(end[1]-n.layout.y)*z+h+8;
   if(n.id==='MV-LINE')candidates.push([0,clear]);
+  if(n.id==='BA')candidates.push([-w-8,0],[-w-8,6],[w+8,0]);
   if(n.id==='BUS-480'&&z*stretch<.47)candidates.push([-w-7,-30*z*stretch-h-2],[-w-7,-26*z*stretch-h-2]);
   candidates.push([-w-8,n.id==='BUS-480'?16:-16],[w+8,-16],[0,clear]);
  }
@@ -130,7 +135,7 @@ function slots(n:TopologyNode,b:Box,w:number,h:number,z:number,stretch:number,an
  if(n.kind==='ACCUMULATOR'||n.kind==='BLEED_VALVE')candidates.push(below);
  candidates.push(below,above,right,left);
  for(const sign of [1,-1])for(const side of [1,-1]){
-  candidates.push([side*(w+5),sign*dy],[side*dx,sign*(h+4)]);
+  candidates.push([side*(w+5),sign*dy],[side*dx,sign*(h+4)],[side*(w+8),sign*(h+8)]);
  }
  return candidates;
 }
@@ -212,6 +217,11 @@ export function drawingLabels(scene:Scene){
    }
   }
   if(!pair)return;
+  const [dx,dy]=pair;
+  if(!leader&&(Math.abs(dx)>origin.w+w+10||Math.abs(dy)>origin.h+h+10)){
+   const k=1-1/Math.max(Math.abs(dx)/w,Math.abs(dy)/h);
+   if(k>0)leader=[dx*k,dy*k];
+  }
   const [x,y]=pair;
   busy.push({x:origin.x+x,y:origin.y+y,w,h,gap:labelGap});
   return {x,y,leader};
@@ -258,7 +268,8 @@ export function drawingLabels(scene:Scene){
  const discharging=new Set(t.residuals.filter(r=>site.observedReachability.unresolvedResidualIds.includes(r.id)&&decayAt(site,r,scene.now).since!==undefined).map(r=>r.reservoir.nodeId));
  const priority=(n:TopologyNode)=>n.id===scene.selected?0:scene.path?.includes(n.id)?1:discharging.has(n.id)?1.5:n.id==='GRID-13K'?1.8:locked.has(n.id)?2:
   n.id==='CB-LOAD'||n.kind==='UPS'&&n.transfers.some(t=>t.kind==='CONVERT')?3:
-  n.kind==='ACCUMULATOR'||n.kind==='RACK_LOAD'||n.device?.approvedIsolationDevice===false&&n.kind==='DISCONNECT'?4:
+  n.device?.approvedIsolationDevice===false&&n.kind==='DISCONNECT'?3.5:
+  n.kind==='ACCUMULATOR'||n.kind==='RACK_LOAD'?4:
   z>=.45&&n.kind==='METER_POINT'?6:5;
  const order=t.nodes.slice().sort((a,b)=>priority(a)-priority(b));
  for(const n of order){
@@ -304,7 +315,7 @@ export function drawingLabels(scene:Scene){
     rawOptions.push({lines:[n.id,...parts],kinds:['id',...parts.map(()=>statusKind)],radius:62});
    }else if(status.text.includes(' ')){
     const parts=status.text.split(' ');
-    rawOptions.push({lines:[n.id,...parts],kinds:['id',...parts.map(()=>statusKind)],radius:62});
+    rawOptions.push({lines:[n.id,...parts.map((p,k)=>k<parts.length-1?p+' ':p)],kinds:['id',...parts.map(()=>statusKind)],radius:62});
    }
    if(status.compact?.includes(' · ')){
     const parts=status.compact.split(' · ');
@@ -321,7 +332,7 @@ export function drawingLabels(scene:Scene){
   const idSize=z<.9?11:12;
   for(const opt of rawOptions){
    const {lines,kinds,radius}=opt;
-   const w=Math.max(...lines.map((l,i)=>measure(l,i?11:idSize,kinds[i]==='id'?650:kinds[i]==='crisis'||kinds[i]==='trapped'||kinds[i]==='restored'?600:500)))/2+.5;
+   const w=Math.max(...lines.map((l,i)=>measure(l.trim(),i?11:idSize,kinds[i]==='id'?650:kinds[i]==='crisis'||kinds[i]==='trapped'||kinds[i]==='restored'?600:500)))/2+.5;
    const h=lines.length*7+.5;
    const candidates=slots(n,origin,w,h,z,stretch,angle);
    const position=place(origin,w,h,candidates,lines.length,radius);

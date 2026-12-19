@@ -1,9 +1,17 @@
 import {useEffect,useState} from 'react';
-import type {BlockingPermit,SimulationResult, SwitchAction, Witness, ServiceGoal} from '../../../../src/domain/zeroenergy/types';
+import type {BlockingPermit,SimulationResult, SwitchAction, TopologyNode, Witness, ServiceGoal} from '../../../../src/domain/zeroenergy/types';
 import type { SiteViewPayload } from '../../../../src/handlers/resolverContract';
 import {callResolver,openJiraIssue} from '../bridge';
 import {equipmentHeading,human,plural,prose,units} from '../utils/cryptoAndFormat';
+import {equipmentRole} from '../utils/plainLabels';
 import { Icon } from './icons';
+
+function deviceOptionLabel(topologyId:string,n:TopologyNode){
+ const full=equipmentHeading(n);
+ if(full.length<=22)return full;
+ const role=equipmentRole(topologyId,n).full;
+ return role&&role.toLowerCase()!==n.id.toLowerCase()?`${n.id} · ${role}`:full;
+}
 
 export function serviceGoal(site:SiteViewPayload,target?:string):ServiceGoal|undefined {
  const loads=site.snapshot.topology.nodes.filter(n=>n.kind==='RACK_LOAD');
@@ -106,15 +114,18 @@ export function SimulationVerdictCard({site,result,error,queue,setQueue,goal,wit
  const dualSafe=!!(compare&&alt&&altActionTitle);
  const headingText=error??(!queue.length?'Select a device':dualSafe?`SAFE RESTORATION PROVEN · ${altActionTitle}`:verdict(result));
  const headingClass=dualSafe?'verified':result?.decision==='BLOCKED'?'hazard':result?.decision==='UNKNOWN'?'elec':'';
+ const topologyId=site.snapshot.topology.id;
  return <section className="simulation">
  <small>{dualSafe?'What-if · dual comparison (blocked vs safe restore)':'What-if · exploration only'}</small>
  <h2 aria-live="polite" className={headingClass}>{headingText}</h2>
  {dualSafe&&<p className="verified">{goal?`${goal.targetNodeId} Restored (${recorded} → ${restoredFeeds}/${targetPortTotal} Feeds) · `:''}0 Padlocks Violated</p>}
  {embedded&&route?.length?<EnergyStrip site={site} ids={route} label={compare?'Comparison':'What-if'}/>:null}
+ <div className={dualSafe?'rejected-shortcut':undefined}>
+ {dualSafe&&<b className="hazard shortcut-kicker">Rejected Shortcut Tested (Ghosted Red)</b>}
  {queue.map(({deviceId,desiredPosition},i)=><div className="ze-row operation" key={i}>
- <select aria-label={'Device '+(i+1)} value={deviceId} onChange={e=>setQueue(queue.map((a,k)=>i===k?suggestion(site,e.target.value)[0]??a:a))}>{nodes.map(n=><option key={n.id} value={n.id}>{equipmentHeading(n)}</option>)}</select>
+ <select aria-label={'Device '+(i+1)} value={deviceId} onChange={e=>setQueue(queue.map((a,k)=>i===k?suggestion(site,e.target.value)[0]??a:a))}>{nodes.map(n=><option key={n.id} value={n.id}>{deviceOptionLabel(topologyId,n)}</option>)}</select>
  <select aria-label={'Proposed position '+(i+1)} value={desiredPosition} onChange={e=>setQueue(queue.map((a,k)=>i===k?{deviceId,desiredPosition:e.target.value as SwitchAction['desiredPosition']}:a))}><option value="OPEN">Open</option><option value="CLOSED">Closed</option></select></div>)}
- {goal&&<p>Service goal · {goal.targetNodeId} ≥ {plural(goal.minEnergizedPorts??1,'feed')}</p>}
+ {goal&&!dualSafe&&<p>Service goal · {goal.targetNodeId} ≥ {plural(goal.minEnergizedPorts??1,'feed')}</p>}
  {result&&<>
  {result.bleedBlowoutHazards?.map(h=>{
   const via=h.witness.join(' → ');
@@ -127,8 +138,11 @@ export function SimulationVerdictCard({site,result,error,queue,setQueue,goal,wit
  {result.allBlockingPermits.length>0&&<p>{plural(result.allBlockingPermits.length,'blocking permit')} · {result.newlyExposedPermits.length} newly exposed</p>}
  {!witness&&result.conflictingLockIds.length>0&&<p>Held by {plural(result.conflictingLockIds.length,'lock')}</p>}
  {result.residualsRecharged.length>0&&<p className="hazard">Recharge · {result.residualsRecharged.join(', ')}</p>}
- {alt?<div className="comparison-review">
- <b>Alternative · {alt.actions.map(a=>a.deviceId+' '+human(a.desiredPosition)).join(' → ')}</b>
+ </>}
+ </div>
+ {result&&<>
+ {alt?<div className={'comparison-review'+(dualSafe?' comparison-proven':'')}>
+ <b>{dualSafe?'Proven Safe Alternative':'Alternative'} · {alt.actions.map(a=>a.deviceId+' '+human(a.desiredPosition)).join(' → ')}</b>
  {!embedded&&<p>{alt.energizedPathNodeIds.join(' → ')}</p>}
  {alt.status==='FEASIBLE_UNPROVEN'&&<p>Feasible · optimality unproven</p>}
  {onCompare&&<button className="primary" onClick={onCompare}>{compare?'Show hazard':'Compare '+alt.actions[0].deviceId+' route'}</button>}
@@ -139,7 +153,7 @@ export function SimulationVerdictCard({site,result,error,queue,setQueue,goal,wit
  <BlockingPermits site={site} rows={result.allBlockingPermits}/>
  </>}
  <div className="ze-row-wrap"><button disabled={!queue.length} onClick={()=>setQueue(queue.slice(0,-1))}>Undo</button><button disabled={!queue.length} onClick={()=>setQueue([])}>Clear</button>
- <select aria-label="Add operation" value="" onChange={e=>setQueue([...queue,...suggestion(site,e.target.value)])}><option value="" disabled>Add operation</option>{nodes.map(n=><option key={n.id} value={n.id}>{equipmentHeading(n)}</option>)}</select></div>
+ <select aria-label="Add operation" value="" onChange={e=>setQueue([...queue,...suggestion(site,e.target.value)])}><option value="" disabled>Add operation</option>{nodes.map(n=><option key={n.id} value={n.id}>{deviceOptionLabel(topologyId,n)}</option>)}</select></div>
  </section>
 }
 export function EmbeddedSimulation({site,target,review}:{site:SiteViewPayload;target?:string;review?:(actions:SwitchAction[])=>void}){

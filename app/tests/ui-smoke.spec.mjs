@@ -551,7 +551,7 @@ async function checkDrawing(page,count,context) {
   minLabel=Math.min(minLabel,labelGap);
   assert.deepEqual(defects,[],context);
   assert.equal(await page.locator('.drawing-warning').count(),0,context);
-  const clipped=await page.locator('.title-block>*,.command,.proof-count,.hud,.track,.ze-evidence').evaluateAll(elements=>
+  const clipped=await page.locator('.title-block>*,.command,.proof-count,.hud,.track,.ze-evidence,.incident-strip,.incident-strip .beat-pill,.incident-title').evaluateAll(elements=>
     elements.filter(el=>el.scrollWidth>el.clientWidth+1).map(el=>el.className||el.textContent));
   assert.deepEqual(clipped,[],`${context}: clipped content`);
 }
@@ -653,6 +653,9 @@ async function checkKeyboard(page){
   }
   await focused('[role=radio][aria-checked=true]');
   await press('Tab');
+  await focused('[aria-label="Ask Rovo"]');
+  await press('Tab');
+  await focused('.mcp-pill');
   await press('Tab');
   await focused('[aria-label=More]');
   await press('Enter');
@@ -889,7 +892,13 @@ async function runSmoke() {
          await checkDrawing(page,count,`${id} ${width}x${height}`);
          const box=await page.locator('.ze-canvas-stage').boundingBox();
          const strip=await page.locator('.incident-strip').boundingBox();
-         assert.equal(box.y,48+(strip?.height??0));
+         assert.ok(Math.abs(box.y-(48+(strip?.height??0)))<.5,`Canvas y ${box.y} vs 48 + ${strip?.height}`);
+         const beatOverflow=await page.locator('.incident-strip .beat-pill,.incident-strip .incident-dismiss').evaluateAll((els,vw)=>
+           els.filter(el=>{const r=el.getBoundingClientRect();return r.left<-.5||r.right>vw+.5}).map(el=>el.textContent),width);
+         assert.deepEqual(beatOverflow,[],`Incident strip clipped at ${id} ${width}x${height}`);
+         if(id==='hall-4'&&width>=1024)assert.match(await page.locator('[data-node="UPS-B"] .nameplate').textContent(),/UPS/);
+         if(id==='process-200'&&width>=1024)assert.match(await page.locator('[data-node="P1"] .nameplate').textContent(),/Pump/);
+         if(id==='microgrid-500'&&width>=1024)assert.match(await page.locator('[data-node="MV-LINE"] .nameplate').textContent(),/Feeder/);
          assert.equal(box.width,width<760?width:width-Math.max(300,Math.min(360,width*.25)));
          assert.equal((await page.locator('.time').boundingBox()).height,56);
          assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
@@ -915,6 +924,7 @@ async function runSmoke() {
      await click('Runbook & danger tag');
      await page.locator('.certificate h2').filter({hasText:'Pre-Window MOP Isolation & Verification Packet'}).waitFor();
      await page.locator('.certificate td').filter({hasText:'Accepted'}).first().waitFor();
+     await page.getByText('Runbook · Isolation verified (restoration held by shared locks)',{exact:true}).waitFor();
      const captured=await page.locator('.certificate p').filter({hasText:'Captured '}).innerText();
      assert.ok(Math.abs(Date.parse(captured.slice(9))-Date.now())<60000,captured);
      await capture('certificate-clock-skew');
@@ -954,6 +964,7 @@ async function runSmoke() {
         await capture('witness-'+theme);
         await click('2. Compare & Restore via QB');
         await page.getByRole('heading',{name:'SAFE RESTORATION PROVEN · CLOSE QB'}).waitFor();
+        await page.getByText(/Rejected Shortcut Tested/).waitFor();
         assert.equal(await page.locator('.witness-ghost .trace').count(),3,'Blocked crimson path must remain ghosted during comparison');
         assert.equal(await page.locator('.comparison .arrow').count(),4);
         assert.equal(await page.getAttribute('[data-node="R4"]','data-crisis'),'restored');
@@ -961,6 +972,7 @@ async function runSmoke() {
         await capture('comparison-'+theme);
         await assertReadOnly();
         await lens('Live');
+        assert.equal(await page.locator('.incident-strip .beat-pill[aria-pressed="true"]').count(),0,'Switching lens must clear activeBeat');
         await page.getByRole('button',{name:/Turnaround/}).click();
         await page.locator('.permit-row').filter({hasText:'DC-102'}).click();
         assert.equal(await page.locator('.step-head').count(),7);
@@ -1008,12 +1020,12 @@ async function runSmoke() {
         await checkRecord(page);
         await page.keyboard.press('Escape');
         await page.locator('.stepper>button:focus').waitFor();
-        // Verify 3-Minute MCP Verification Console
-        await click('More');
-        await click('MCP Connect');
+        // Verify 3-Minute MCP Verification Console via promoted top-bar MCP pill
+        await click('MCP');
         const mcpDialog=page.locator('[data-testid="mcp-console"]');
         await mcpDialog.waitFor();
-        assert.match(await mcpDialog.innerText(),/admin\.atlassian\.com[\s\S]*11 available MCP & Rovo tools/);
+        assert.match(await mcpDialog.innerText(),/OSHA 1910\.147 & 1910\.269 isolation-verification tools[\s\S]*admin\.atlassian\.com[\s\S]*11 available MCP & Rovo tools/);
+        assert.equal(await mcpDialog.locator('.mcp-pre').first().evaluate(el=>el.scrollWidth<=el.clientWidth+1),true,'MCP snippet must wrap cleanly');
         await click('Prime asUser() Consent');
         await mcpDialog.getByText(/Consent primed/).waitFor();
         await click('Run Live Tool Test');
@@ -1058,6 +1070,12 @@ async function runSmoke() {
          await checkActiveControl(page.locator('.command-tabs [aria-pressed=true]'));
          const review=await page.getByRole('button',{name:'Review in Studio'}).boundingBox();
          assert.ok(review.y+review.height<650);
+         const baOrder=await page.locator('.commands-canvas [data-node="BA"] .nameplate').evaluate(g=>{
+           const idY=g.querySelector('.tag-id')?.getBoundingClientRect().top??0;
+           const roleY=g.querySelector('.role-text')?.getBoundingClientRect().top;
+           return roleY===undefined||idY<roleY;
+         });
+         assert.equal(baOrder,true,'BA ID must stay above Bus A role in Cmd+K canvas');
          await capture('cmd-backfeed-'+theme);
          await click('Audit Chain');
          await page.locator('.commands .audit').getByText(/SHA-256 · Verified in browser/).waitFor();
@@ -1176,6 +1194,7 @@ async function runSmoke() {
      await click('More');
      await click('Scenarios / Seed');
      await page.locator('.onboard').waitFor();
+     assert.match(await page.locator('[data-testid="ze-proof-gate-indicator"]').innerText(),/ze-proof-gate/);
      await checkDrawing(page,24,'Onboarding');
      await capture('onboard');
      for(const [index,[id,count]] of presets.entries()){

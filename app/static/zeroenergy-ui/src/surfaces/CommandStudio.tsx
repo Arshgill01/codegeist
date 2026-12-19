@@ -61,8 +61,9 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  const [review,setReview]=useState<{actions:SwitchAction[];draft?:StagedRemediationDraft;stamp:string;recorded:number}>();
  const [previewDraft,setPreviewDraft]=useState<StagedRemediationDraft>();
  const [repair,setRepair]=useState<{plan:SimopsPlan;stamp:string;draft?:StagedRemediationDraft}>();
+ const gateSuffix=s.workflowGateStatus?s.workflowGateStatus.attached?' · ze-proof-gate auto-wired':' · drift-alarm fallback':'';
  const [notice,setNotice]=useState(handoff?.revision!==undefined&&handoff.revision!==s.revision?
-  `Command from r${handoff.revision} · checking current r${s.revision}`:created?'Created · '+Object.values(s.permits).map(p=>p.issueKey).join(', '):'');
+  `Command from r${handoff.revision} · checking current r${s.revision}`:created?'Created · '+Object.values(s.permits).map(p=>p.issueKey).join(', ')+gateSuffix:'');
  const [syncNote,setSyncNote]=useState('');
  const [reveal,showReveal]=useState(!!created&&!created.blank);
  const [draftInfo,setDraftInfo]=useState(false);
@@ -87,7 +88,7 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  const raw=draft?.payload.actions;
  const draftActions:SwitchAction[]=Array.isArray(raw)&&raw.every(a=>a&&typeof a.deviceId==='string'&&['OPEN','CLOSED'].includes(a.desiredPosition))?raw:[];
  const executable=draft?.remediationType==='SAFE_RESTORATION'&&draft.payload.advisoryOnly===false&&draftActions.length>0;
- const drawer=useRef<HTMLElement>(null),more=useRef<HTMLButtonElement>(null);
+ const drawer=useRef<HTMLElement>(null),more=useRef<HTMLButtonElement>(null),mcpBtn=useRef<HTMLButtonElement>(null);
  const version=useRef(0);
  const inFlight=useRef(false),cooldown=useRef(0);
  const filtered=b.sites.filter(row=>!scopedProjectKey||row.projectKey===scopedProjectKey);
@@ -166,13 +167,14 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  function clear(){
   setImpact(undefined);setCompare(false);setReview(undefined);setRepair(undefined);setCert(undefined);setArrange(false);setMenu(false);setDraftInfo(false);setPreviewDraft(undefined);setMopHint(false);
  }
- function select(id?:string,p?:string){setNode(id);setPermit(p);sheet(p?2:id?1:0);setReview(undefined);setRepair(undefined)}
+ function select(id?:string,p?:string,keepBeat?:boolean){if(!keepBeat)setActiveBeat(undefined);setNode(id);setPermit(p);sheet(p?2:id?1:0);setReview(undefined);setRepair(undefined)}
  function choose(next:Lens,actions?:SwitchAction[]){
   if(time||busy)return;
-  clear();setLens(next);sheet(1);
+  setActiveBeat(undefined);clear();setLens(next);sheet(1);
   if(next==='What-if')setQueue(actions??suggestion(site,node));
  }
  async function change(next:Time){
+  setActiveBeat(undefined);
   const request=++version.current;
   if(!next||'sequence'in next)setSimopsPreview(undefined);
   if(next){
@@ -253,15 +255,15 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  const {clock,start}=horizon(site,simopsPreview);
  const presetKey=s.topology.id.startsWith('hall-4')?'hall-4':s.topology.id.startsWith('process-200')?'process-200':s.topology.id.startsWith('microgrid-500')?'microgrid-500':undefined;
  const missionMeta=presetKey==='hall-4'?{
-  summary:'INCIDENT · AI GPU Rack R4 Blackout (0/2 Feeds) · 3 RFCs Locked on Bus A & Pump P-201',
+  summary:'INCIDENT · AI GPU Rack R4 Blackout (0/2 Feeds) · 3 RFCs Locked on Bus A & P-201',
   beats:['1. Test TB-1 Shortcut (Blocked)','2. Compare & Restore via QB','3. 4-Path Menger Proof & Bleed A4','4. Repair SIMOPS & Audit MOP'],
   targetLoad:'R4',proofTarget:'P-201',
  }:presetKey==='process-200'?{
-  summary:'INCIDENT · Failed-Open Bypass BY Exposes Pump P1 · Dual Steam/HC Residuals Trapped',
+  summary:'INCIDENT · Failed-Open Bypass BY Exposes Pump P1 · Dual Steam/HC Residuals',
   beats:['1. Test Bypass Exposure (Blocked)','2. Inspect Check-Valve & DBB','3. Bleed Steam & HC (AS / AH)','4. Repair SIMOPS & Audit MOP'],
   targetLoad:'P1',proofTarget:'P1',
  }:presetKey==='microgrid-500'?{
-  summary:'INCIDENT · SCADA Rack Degraded (1/2 Feeds) · 13.8kV Crew Protected Against BESS Step-Up',
+  summary:'INCIDENT · SCADA Rack Degraded (1/2 Feeds) · 13.8 kV Crew Protected vs BESS',
   beats:['1. Test BESS Tie Shortcut (Blocked)','2. Compare & Restore via CB-AUX','3. Menger Proof & Bleed CAP-DC','4. Repair SIMOPS & Audit MOP'],
   targetLoad:'CRIT-LOAD',proofTarget:'PV-INV',
  }:undefined;
@@ -281,7 +283,7 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
   }else{
    setLens('Live');
    const targetPermit=Object.values(s.permits).find(p=>p.scope.targetNodeId===missionMeta.proofTarget)??Object.values(s.permits)[0];
-   if(targetPermit)select(targetPermit.scope.targetNodeId,targetPermit.id);
+   if(targetPermit)select(targetPermit.scope.targetNodeId,targetPermit.id,true);
   }
  }
 
@@ -301,11 +303,12 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  <select className="mobile-lens" aria-label="Lens" value={lens} disabled={!!time} onChange={e=>choose(e.target.value as Lens)}>{lenses.map(l=><option key={l}>{l}</option>)}</select>
  <span className="proof-count">{stats}</span>
  <button className="rovo" aria-label="Ask Rovo" disabled={!!time} onClick={ask}><Icon name="rovo"/><span>Ask Rovo</span></button>
+ <button ref={mcpBtn} type="button" className="mcp-pill" onClick={()=>{setMenu(false);setModal('mcp')}}>MCP</button>
  <button ref={more} aria-label="More" aria-expanded={menu} onClick={()=>setMenu(!menu)}><Icon name="more"/></button>
  {menu&&<div className="menu"><button disabled={readOnly} onClick={seed}>Scenarios / Seed</button>
  <button onClick={()=>{setMenu(false);setModal('key')}}>Drawing key</button>
  {s.isExample&&<button disabled={readOnly} onClick={()=>{setMenu(false);setModal('reset')}}>Reset Demo Site</button>}
- <button onClick={()=>{setMenu(false);setModal('mcp')}}>MCP Connect</button><button onClick={()=>{setMenu(false);setModal('preferences')}}>Motion / Preferences</button></div>}
+ <button onClick={()=>{setMenu(false);setModal('preferences')}}>Motion / Preferences</button></div>}
  </header>
  <section className="middle">
  {missionMeta&&missionOpen&&!historical&&!expanded&&<div className="incident-strip" role="toolbar" aria-label="Guided incident beats">
@@ -348,7 +351,7 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  ledger={replayFrame?(ledger.events[replayFrame.sequence-1]?.eventHash===replayFrame.event.eventHash?ledger.status:'Unavailable'):ledger.status} replay={replayFrame?.sequence}
  onSelect={id=>{
   if(time)return;
-  if(sandbox){if(s.topology.nodes.find(n=>n.id===id)?.device)changeQueue(suggestion(site,id));setNode(id);return}
+  if(sandbox){setActiveBeat(undefined);if(s.topology.nodes.find(n=>n.id===id)?.device)changeQueue(suggestion(site,id));setNode(id);return}
   if(lens==='Barriers')return;
   select(id);
  }} onMove={arrange&&lens==='Topology'&&!time?async(id,coord)=>{
@@ -376,7 +379,7 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  <InspectorDrawer site={site} user={b.currentUser} update={update} nodeId={node} permitId={permit} select={select} showProof={setCert} simulate={id=>choose('What-if',suggestion(site,id))} restoreLoad={loadId=>{choose('What-if',suggestion(site));setNode(loadId)}}/></>}
  </aside></div></section>
  <TimeRail site={replayFrame??site} preview={simopsPreview} {...{ledger,time,change,expanded}} expand={v=>{expand(v);if(v==='schedule'&&!time)void change({minute:start})}}/>
- {modal&&<Dialog title={dialogTitles[modal]} close={()=>{setModal(undefined);requestAnimationFrame(()=>more.current?.focus())}}>
+ {modal&&<Dialog title={dialogTitles[modal]} close={()=>{const prev=modal;setModal(undefined);requestAnimationFrame(()=>(prev==='mcp'?mcpBtn.current:more.current)?.focus())}}>
  {modal==='key'?<div className="line-key"><h2>Drawing key</h2><span className="elec">━ Electrical</span><span className="fluid">━ Pressurized</span><span>┄ Inactive</span><span>·· ? Unknown</span><span className="hazard">➝ Hazard witness</span><span className="verified">➝ Safe restoration</span><span className="lock">⟂ Proof cut</span></div>:
  modal==='mcp'?<McpConnect/>:modal==='preferences'?<><h2>Motion / Preferences</h2><label>Motion<select value={motion} onChange={e=>setMotion(e.target.value)}><option value="system">System</option><option value="reduced">Reduced</option></select></label>
  {!inForgeIframe&&<label>Standalone theme<select defaultValue={document.documentElement.getAttribute('data-color-mode')??'auto'} onChange={e=>document.documentElement.setAttribute('data-color-mode',e.target.value)}><option>auto</option><option>dark</option><option>light</option></select></label>}</>:modal==='reset'?<>

@@ -4,6 +4,8 @@
 
 > **One AI data center incident, one formal proof:** In **Hall 4 AI Data Center**, GPU Rack `R4` is in a `0/2` feeds blackout while three maintenance RFCs (`DC-101`, `DC-102`, `DC-103`) hold personal padlocks on `480 V` Bus A and `185 PSI` Coolant Pump `P-201`. A vendor MOP proposes closing tie breaker `TB-1` to restore `R4`. Flat Jira tickets cannot see that closing `TB-1` backfeeds `480 V` along `UPS-B → TB-1 → BA → P-201` into all three protected crews. ZeroEnergy blocks `TB-1` with an exact 3-hop witness path, simultaneously proves closing reserve breaker `QB` restores `R4` (`UPS-B → QB → BB → PDB → R4`, `0` padlocks violated), auto-wires Jira's native **`ze-proof-gate` workflow validator** in 1 click, and lets **Rovo** and **Claude Code / Cursor (`rovo:mcp`)** red-team unstructured prose Vendor MOPs step-by-step.
 
+- **External Sharing Install Link:** `[External Sharing Install Link]` (`https://developer.atlassian.com/console/install/3cb16b03-18e1-4c7d-b278-2c47a0098622?signature=...`)
+- **4:15 Demo Video:** `[4:15 Demo Video YouTube URL]`
 - **Live Forge App ARI:** `ari:cloud:ecosystem::app/3cb16b03-18e1-4c7d-b278-2c47a0098622`
 - **Remote MCP Endpoint (`rovo:mcp`):** `https://mcp.atlassian.com/forge/3cb16b03-18e1-4c7d-b278-2c47a0098622`
 - **Trust & Cost Profile:** **Runs on Atlassian** eligible · **Zero external egress** · **Zero external servers** · **Zero paid `@forge/llm` or Forge Containers** ($0 developer runtime cost) · **7 single-product Jira OAuth scopes** (`read:jira-user`, `read:jira-work`, `write:jira-work`, `manage:jira-configuration`, `storage:app`, `read:app-data:jira`, `write:app-data:jira`)
@@ -35,7 +37,7 @@ ZeroEnergy states its operating boundary clearly across Studio title blocks, Rov
 
 ## Deterministic Proof Engine (6 Solvers + Guard Layer)
 
-All solvers are pure TypeScript modules under [`app/src/domain/zeroenergy/`](app/src/domain/zeroenergy/) with zero Forge runtime imports (`<20 ms` execution, **147 automated tests**):
+All solvers are pure TypeScript modules under [`app/src/domain/zeroenergy/`](app/src/domain/zeroenergy/) with zero Forge runtime imports (`<20 ms` execution, **157 automated tests**):
 
 | Solver | Module(s) | Formal Model & Guarantees |
 |---|---|---|
@@ -59,7 +61,7 @@ The frontend (`app/static/zeroenergy-ui/`) makes the one-line drawing self-expla
   - **`jira:dashboardGadget` (`zeroenergy-readiness-gadget`):** 4-tile **Executive Turnaround KPI Strip** (`Active Permits`, `Active Padlocks`, `Blocked / Trapped`, `Ledger SHA-256`) + per-facility SVG readiness bars + plain-English action rollup.
   - **`jira:command` (`ze-cmd-backfeed`, `ze-cmd-simops`):** 2-column `Cmd+K` modals pairing a live compact `SchematicCanvas` with `Backfeed`, `SIMOPS`, and browser-verified **`Audit Chain`** tabs + stateful **Review in Studio** handoff.
   - **`jira:issuePanel` & `jira:issueContext`:** Plain-English equipment headings, permit summaries, linear proof-path strip, 7-step stepper, and 5-tier dynamic status lozenge.
-  - **1-Click Auto-Wired `jira:workflowValidator` (`ze-proof-gate`):** Automatically attaches `ze-proof-gate` (`new Date(gate.validUntilMs) <= new Date()`) when seeding company-managed projects (with clean non-admin drift-alarm fallback), blocking premature *In Progress* transitions live in Jira.
+  - **1-Click Auto-Wired `jira:workflowValidator` (`ze-proof-gate`):** Automatically attaches `ze-proof-gate` (`new Date(gate.validUntilMs) <= new Date()` + pre-projected `gate.validUntilIso`, zero `.getTime()` or `.toISOString()` calls) when seeding company-managed projects (with clean non-admin drift-alarm fallback), blocking premature *In Progress* transitions live in Jira.
 
 ---
 
@@ -81,12 +83,12 @@ One authoritative set of **11 deterministic `action` modules** in [`app/manifest
 | `inspect-group-lockbox` | `GET` | MCP · Rovo | Multi-craft personal padlock counts (`|H_d|`), owning RFCs, `releaseEligibleDeviceIds` & Shift Handover / E3 records. |
 | `stage-isolation-remediation` | `CREATE` | MCP · Rovo | Stage a topology-hash-pinned draft (`SAFE_RESTORATION` \| `SIMOPS_REPAIR` \| `ISOLATION_CHECKLIST`, requires `confirmStage: true`) into Studio's human sign-off tray. |
 
-### 3-Minute External MCP Quick-Connect (`More → MCP Connect`)
+### 3-Minute External MCP Quick-Connect (Top-Bar `MCP` Button)
 
-Open **`More → MCP Connect`** inside ZeroEnergy Studio for the built-in **3-Minute MCP Verification Console** (with 1-click consent check, copy-ready client configs, and an interactive **Live MCP Tool Payload Tester**):
+Click the top-bar **`MCP`** button inside ZeroEnergy Studio for the built-in **3-Minute MCP Verification Console** (with 1-click consent check, copy-ready client configs, and an interactive **Live MCP Tool Payload Tester**):
 
 1. **Enable Site Tool Exposure:** `admin.atlassian.com → Apps → Sites → <your-site> → Connected apps → ZeroEnergy (3cb16b03-18e1-4c7d-b278-2c47a0098622) → Details → Tools → Enable`.
-2. **Prime Per-User Consent:** Click **Prime `asUser()` Consent** in `MCP Connect` (or open ZeroEnergy once in Jira).
+2. **Prime Per-User Consent:** Click **Prime `asUser()` Consent** in the `MCP` console (or open ZeroEnergy once in Jira).
 3. **Connect Claude Code, Cursor, or MCP Inspector:**
    ```bash
    claude mcp add --transport http zeroenergy https://mcp.atlassian.com/forge/3cb16b03-18e1-4c7d-b278-2c47a0098622
@@ -116,7 +118,7 @@ Open **`More → MCP Connect`** inside ZeroEnergy Studio for the built-in **3-Mi
 npm run forge:check
 
 # 2. Full local verification gate:
-#    ui:build + 147 backend tests + tsc --noEmit + @forge/manifest + @forge/bundler + real-Chrome ui:smoke
+#    ui:build + 157 backend tests + tsc --noEmit + @forge/manifest + @forge/bundler + real-Chrome ui:smoke
 npm run app:ci
 npm run app:verify
 
