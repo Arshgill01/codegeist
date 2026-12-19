@@ -535,12 +535,20 @@ export function createResolverDefinitions(service: SafetyCommandService = defaul
       if (action !== 'APPLY' && action !== 'DISMISS') {
         throw new ResolverValidationError('action must be "APPLY" or "DISMISS".');
       }
+      const confirmedActionCount = obj.confirmedActionCount ?? undefined;
+      if (
+        confirmedActionCount !== undefined &&
+        (typeof confirmedActionCount !== 'number' || !Number.isSafeInteger(confirmedActionCount) || confirmedActionCount < 1)
+      ) {
+        throw new ResolverValidationError('confirmedActionCount must be a positive safe integer.');
+      }
       const req: ResolveDraftRequest = {
         siteId: requireNonEmptyString(obj, 'siteId'),
         draftId: requireNonEmptyString(obj, 'draftId'),
         action,
         expectedStamp: requireNonEmptyString(obj, 'expectedStamp'),
         commandId: requireNonEmptyString(obj, 'commandId'),
+        ...(confirmedActionCount !== undefined ? { confirmedActionCount } : {}),
       };
       return service.dismissOrApplyDraft(req);
     }),

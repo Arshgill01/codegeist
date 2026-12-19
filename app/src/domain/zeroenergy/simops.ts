@@ -6,6 +6,23 @@ export interface SimopsOptions {
   maxBranches?: number;
 }
 
+const HAZARD_LABELS: Record<Hazard, string> = {
+  HOT_WORK: 'hot work',
+  LIVE_ELECTRICAL: 'live electrical work',
+  PRESSURIZED_OPENING: 'pressurized opening',
+  CONFINED_SPACE: 'confined space entry',
+  OVERHEAD_LIFT: 'overhead lift',
+};
+
+export function humanHazard(hazard: Hazard): string {
+  return Object.hasOwn(HAZARD_LABELS, hazard) ? HAZARD_LABELS[hazard] : String(hazard).toLowerCase().replaceAll('_', ' ');
+}
+
+function hazardOverlapReason([a, b]: [Hazard, Hazard]): string {
+  const first = humanHazard(a);
+  return `${first.charAt(0).toUpperCase()}${first.slice(1)} overlaps ${humanHazard(b)}`;
+}
+
 /**
  * Shared-isolator lock holdover: for every isolator required by ≥ 2 scheduled permits, the equipment lock must
  * stay applied across `[minStart, maxEnd]` of their windows. A permit finishing before the envelope closes
@@ -125,7 +142,7 @@ export function evaluateAndRepairSimops(
       if (overlaps(initial, i, j)) {
         initialConflicts.push({ ...pair(i, j), kind: 'SPATIAL_HAZARD', ...conflict,
           overlapStartMinute: Math.max(s, initial[j]), overlapEndMinute: Math.min(end, initial[j] + duration[j]),
-          reason: conflict.hazardPair.join(' conflicts with ') });
+          reason: hazardOverlapReason(conflict.hazardPair) });
       }
     }
   }

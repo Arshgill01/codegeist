@@ -164,6 +164,10 @@ function distancesFromNode(snapshot: SiteSnapshot, targetNodeId: Id): Map<Id, nu
   return dist;
 }
 
+function permitList(issueKeys: string[]): string {
+  return `${issueKeys.length === 1 ? 'permit' : 'permits'} ${issueKeys.join(', ')}`;
+}
+
 function findAssociatedPermit(snapshot: SiteSnapshot, targetNodeId: Id, permitId?: Id): Permit | undefined {
   if (permitId && snapshot.permits[permitId]) return snapshot.permits[permitId];
   const candidates = Object.values(snapshot.permits)
@@ -845,10 +849,11 @@ export function verifyRunbookStepOrder(
         if (otherPermits.length > 0) {
           const simCheck = simulateSwitchAction(simSnap, [{ deviceId: devId, desiredPosition: desired }], { nowIso: simIso() });
           const witnessList = simCheck.allBlockingPermits.flatMap((bp) => bp.witnesses.map(formatWitnessPath));
+          const holderKeys = otherPermits.map((p) => p.issueKey);
           step.intermediateProofStatus = 'BLOCKED';
           step.witnessPaths = [...new Set(witnessList)].sort();
           step.proofNote =
-            `Cannot restore ${devId} while shared active permit(s) [${otherPermits.map((p) => p.issueKey).join(', ')}] still hold active locks per OSHA 1910.147(f)(3).`;
+            `Cannot restore ${devId} while shared active ${permitList(holderKeys)} still ${holderKeys.length === 1 ? 'holds' : 'hold'} active locks per OSHA 1910.147(f)(3).`;
           blockingReasons.push(step.proofNote);
           verifiedSteps.push(step);
           continue;
@@ -913,10 +918,10 @@ export function verifyRunbookStepOrder(
           const witnessList = simResult.allBlockingPermits.flatMap((bp) => bp.witnesses.map(formatWitnessPath));
           step.intermediateProofStatus = simResult.decision === 'UNKNOWN' ? 'UNKNOWN' : 'BLOCKED';
           step.witnessPaths = [...new Set(witnessList)].sort();
-          const permitKeys = simResult.allBlockingPermits.map((bp) => bp.issueKey).join(', ');
+          const permitKeys = simResult.allBlockingPermits.map((bp) => bp.issueKey);
           step.proofNote =
-            permitKeys
-              ? `Algorithm C blocked restoring ${devId} to ${desired}: exposes active permit(s) [${permitKeys}].`
+            permitKeys.length
+              ? `Algorithm C blocked restoring ${devId} to ${desired}: exposes active ${permitList(permitKeys)}.`
               : `Algorithm C returned ${simResult.decision} for restoring ${devId} to ${desired}.`;
           blockingReasons.push(step.proofNote);
           verifiedSteps.push(step);
@@ -1055,7 +1060,7 @@ export function composeSwitchingRunbook(
         deviceId: node.id,
         targetPosition: req.requiredPosition,
         actionTitle: holders.length
-          ? `Verify Shared Lock (${node.id}${rated}) & Affix Personal Lock`
+          ? `Verify Shared Lock (${node.id}${node.ratedLabel ? ` · ${node.ratedLabel}` : ''}) & Affix Personal Lock`
           : `${verb} ${node.id}${rated}`,
         instruction: holders.length
           ? `${node.label} [${node.id}] is already held ${req.requiredPosition} under a shared Group Lockbox equipment lock for [${holders.join(', ')}]: verify the equipment lock and isolation position (do NOT operate it), then affix your personal padlock to the group lockbox per OSHA 1910.147(f)(3).`
@@ -1087,6 +1092,7 @@ export function composeSwitchingRunbook(
       const resList = snapshot.topology.residuals.filter((r) => r.bleedDeviceIds.includes(bleedId));
       const primaryRes = resList[0];
       const resLabel = primaryRes ? `${primaryRes.id} (${primaryRes.nominalReading} ${primaryRes.unit})` : 'stored energy';
+      const resTitle = primaryRes ? `${primaryRes.id} · ${primaryRes.nominalReading} ${primaryRes.unit}` : 'stored energy';
       const isElectricalDischarge = bleedNode.ports.some((p) => p.carrier.startsWith('ELECTRICAL'));
       draftSteps.push({
         stepNumber: seq++,
@@ -1096,8 +1102,8 @@ export function composeSwitchingRunbook(
         residualId: primaryRes?.id,
         targetPosition: 'OPEN',
         actionTitle: isElectricalDischarge
-          ? `Engage DC Discharge Switch ${bleedId} (${resLabel})`
-          : `Open Bleed Valve ${bleedId} (${resLabel})`,
+          ? `Engage DC Discharge Switch ${bleedId} (${resTitle})`
+          : `Open Bleed Valve ${bleedId} (${resTitle})`,
         instruction: isElectricalDischarge
           ? `Only after all primary sources are locked OPEN, engage discharge/earthing switch ${bleedNode.label} [${bleedId}] to dissipate ${resLabel} per ${primaryRes?.dischargeProcedureId ?? 'VENT'}.`
           : `Only after upstream isolation valves are locked CLOSED, slowly open bleed valve ${bleedNode.label} [${bleedId}] to vent ${resLabel} to safe drain per ${primaryRes?.dischargeProcedureId ?? 'VENT'}.`,

@@ -140,7 +140,7 @@ import { projectAllPermitsToJira } from '../jira/jiraProjectionService';
 import type { ProjectionResult } from '../jira/jiraProjectionService';
 import { verifyAuditChain } from '../storage/auditLedger';
 import { SafetyStore, SafetyStoreError, defaultSafetyStore } from '../storage/safetyStore';
-import type { SiteHeadRecord, SiteJqlContribution } from '../storage/safetyStore';
+import type { OutboxRecord, SiteHeadRecord, SiteJqlContribution } from '../storage/safetyStore';
 import {
   REDACTED_ISSUE_LABEL,
   redactAuditEvents,
@@ -350,6 +350,10 @@ interface OutboxReceiptState {
 }
 
 const OUTBOX_RECONCILE_LIMIT = 50;
+const awaitsJiraReconcile = (record: OutboxRecord) => record.status !== 'SYNCED';
+
+const switchActionLabel = (actions: SwitchAction[]) =>
+  actions.map((a) => `${a.desiredPosition === 'CLOSED' ? 'Close' : 'Open'} ${a.deviceId}`).join(' → ');
 
 /** Deterministic statutory milestone receipt derived from the committed snapshot, evaluation and audit event. */
 export function buildPermitEvidenceReceipt(
@@ -721,8 +725,7 @@ export class SafetyCommandService {
     const view = await this.buildSiteView(loaded.snapshot, loaded.head);
     if (req.includeOutbox) {
       const listings = await this.store.listOutboxRecords(req.siteId, OUTBOX_RECONCILE_LIMIT);
-      view.failedOutboxCount = listings.filter(({ record }) =>
-        record.status === 'SYNC_FAILED' || record.status === 'SYNC_CONFLICT').length;
+      view.failedOutboxCount = listings.filter(({ record }) => awaitsJiraReconcile(record)).length;
     }
     return view;
   }
@@ -2675,9 +2678,7 @@ export class SafetyCommandService {
     }
 
     invalidateExposedEvidence(snapshot, nextSnapshot, Date.parse(ts));
-    const actionLabel = actions
-      .map((a) => `${a.desiredPosition === 'CLOSED' ? 'Close' : 'Open'} ${a.deviceId}`)
-      .join(' → ');
+    const actionLabel = switchActionLabel(actions);
 
     const commitResult = await this.store.commitSiteCommand({
       siteId: snapshot.siteId,
@@ -2720,6 +2721,7 @@ export class SafetyCommandService {
       draftId: req.draftId,
       action: req.action,
       actor: currentUser.accountId,
+      confirmedActionCount: req.confirmedActionCount,
     });
     const replay = await this.checkIdempotentReplay(req.siteId, req.commandId, requestHash);
     if (replay.replayed) {
@@ -2783,6 +2785,14 @@ export class SafetyCommandService {
             'The site has changed since this safe restoration draft was staged.',
           );
         }
+        const attested = req.confirmedActionCount ?? (safeActions.length === 1 ? 1 : undefined);
+        if (attested !== safeActions.length) {
+          throw new SafetyCommandError(
+            'GUARD_BLOCKED',
+            `Draft ${draft.id} stages ${safeActions.length} field ${safeActions.length === 1 ? 'operation' : 'operations'} (${switchActionLabel(safeActions)}); attest each step individually — confirmedActionCount must equal ${safeActions.length} (received ${req.confirmedActionCount ?? 'none'}). No state was modified.`,
+            { draftId: draft.id, actionCount: safeActions.length, confirmedActionCount: req.confirmedActionCount ?? null, actions: safeActions },
+          );
+        }
         await this.executeSafeSwitchActions(
           loaded.snapshot,
           safeActions,
@@ -2790,7 +2800,7 @@ export class SafetyCommandService {
           req.commandId,
           req.expectedStamp,
           requestHash,
-          { draftId: draft.id, remediationType: draft.remediationType },
+          { draftId: draft.id, remediationType: draft.remediationType, confirmedActionCount: safeActions.length },
         );
         await this.store.updateStagedDraftStatus(req.siteId, req.draftId, 'APPLIED');
         const refreshed = (await this.store.loadSiteSnapshot(req.siteId))!;
@@ -3127,7 +3137,7 @@ export class SafetyCommandService {
         topologyHash: loaded.snapshot.topologyHash,
         evidenceHashes: [hashCanonical(draft)],
         summary: executable
-          ? `Staged executable ${input.remediationType} draft (${executable.actions.map((a) => `${a.desiredPosition === 'CLOSED' ? 'Close' : 'Open'} ${a.deviceId}`).join(' → ')}; ${executable.verification.mode}) for human sign-off (${input.issueKey ?? siteId})`
+          ? `Staged executable ${input.remediationType} draft (${switchActionLabel(executable.actions)}; ${executable.verification.mode}) for human sign-off (${input.issueKey ?? siteId})`
           : `Staged ${input.remediationType} draft for human review (${input.issueKey ?? siteId})`,
         details: {
           draftId,
@@ -4737,7 +4747,7 @@ export class SafetyCommandService {
     }
     const { snapshot, head } = loaded;
     const listings = await this.store.listOutboxRecords(req.siteId, OUTBOX_RECONCILE_LIMIT);
-    const pending = listings.filter(({ record }) => record.status !== 'SYNCED');
+    const pending = listings.filter(({ record }) => awaitsJiraReconcile(record));
     const ts = this.nowIso();
     const permitIdsFor = (payload: Record<string, unknown>) => {
       const ids = Array.isArray(payload.permitIds)

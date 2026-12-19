@@ -469,7 +469,8 @@ modules:
           type: string
           nullable: false
           description: Shortest multi-hop backfeed witness path (e.g. UPS-B -> TB-1 -> BA
-            -> P-201).
+            -> P-201), or the open-bleed blowout / bolted-ground witness (e.g. CDU4 ->
+            VR -> P-201 -> A4 -> BV4) when no permit is exposed.
         alternativeDeviceId:
           type: string
           nullable: false
@@ -723,7 +724,8 @@ modules:
           type: boolean
           nullable: false
           description: True when verified switch actions will execute live on human
-            sign-off (advisoryOnly false).
+            sign-off (advisoryOnly false); multi-step drafts require every step to be
+            individually attested.
         executableActionCount:
           type: number
           nullable: false
@@ -942,6 +944,10 @@ modules:
         entityName: Forensics
         outputType: OBJECT
         outputDomain: zeroenergy
+      config:
+        resource: zeroenergy-ui
+      resolver:
+        function: zeroenergy-resolver
 
   function:
     - key: zeroenergy-resolver

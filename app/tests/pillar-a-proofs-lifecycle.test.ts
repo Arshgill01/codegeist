@@ -24,11 +24,13 @@ import { hashCanonicalSync, sha256HexSync } from '../src/domain/zeroenergy/pureH
 import { evaluateReachability, residualDecayStatuses } from '../src/domain/zeroenergy/reachability';
 import { analyzeN1Resilience } from '../src/domain/zeroenergy/resilience';
 import { composeSwitchingRunbook, nominalLiveTestReading, verifyRunbookStepOrder } from '../src/domain/zeroenergy/runbook';
-import { evaluateAndRepairSimops, turnaroundEnvelope } from '../src/domain/zeroenergy/simops';
+import { evaluateAndRepairSimops, humanHazard, turnaroundEnvelope } from '../src/domain/zeroenergy/simops';
 import { simulateSwitchAction } from '../src/domain/zeroenergy/switching';
 import { computeTopologyHash, validateTopology } from '../src/domain/zeroenergy/topology';
 import type {
   AuditEventDelta,
+  BleedBlowoutHazard,
+  Hazard,
   IsolationCertificate,
   JiraPermitEntityProperty,
   PermitEvidenceReceipt,
@@ -38,6 +40,7 @@ import type {
 } from '../src/domain/zeroenergy/types';
 import { createResolverDefinitions } from '../src/handlers/resolver';
 import { ALL_RESOLVER_METHODS, LIFECYCLE_RESOLVER_METHODS, RESOLVER_METHODS } from '../src/handlers/resolverContract';
+import type { SimulateSwitchRequest, SiteViewPayload } from '../src/handlers/resolverContract';
 import { buildPermitEvidenceAdf, JiraAdapter, RECEIPT_COMMENT_PROPERTY_KEY } from '../src/jira/jiraAdapter';
 import type { JiraHttpRequest, JiraHttpResponse } from '../src/jira/jiraAdapter';
 import { projectAllPermitsToJira } from '../src/jira/jiraProjectionService';
@@ -140,6 +143,21 @@ async function rejectsCode(fn: () => Promise<unknown>, code: string, pattern?: R
   if (pattern) assert.match(err.message, pattern);
   return err;
 }
+
+function block(text: string, marker: string): string {
+  const lines = text.split('\n');
+  const start = lines.findIndex((l) => l === marker);
+  assert.ok(start >= 0, `missing manifest line ${JSON.stringify(marker)}`);
+  const indent = marker.length - marker.trimStart().length;
+  const out: string[] = [];
+  for (const line of lines.slice(start + 1)) {
+    if (line.trim() && line.length - line.trimStart().length <= indent) break;
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+const items = (text: string) => text.split('\n').map((l) => l.trim()).filter((l) => l.startsWith('- ')).map((l) => l.slice(2).trim());
 
 type ResolverHandler = ReturnType<typeof createResolverDefinitions>;
 async function invoke(handler: ResolverHandler, functionKey: string, payload: unknown) {
@@ -796,6 +814,8 @@ test('S2. Restoration lifecycle: gate projection, decay-gated verification, stat
   await rejectsCode(async () => h.service.releaseEquipmentLock({ ...(await cmd('rel-qa-2')), deviceId: 'QA' }), 'GUARD_BLOCKED');
 
   // BV4 is still OPEN: re-pressurizing through VR is a pressurized blowout and must be refused live.
+  const simulated = await h.actions.simulateSwitchActionHandler({ siteId, deviceId: 'VR', desiredPosition: 'OPEN' });
+  assert.deepEqual([simulated.decision, simulated.blockingPermitCount, simulated.witnessPath], ['BLOCKED', 0, 'CDU4 -> VR -> P-201 -> A4 -> BV4']);
   const blowout = await rejectsCode(
     async () => h.service.operateUnlockedDevice({ ...(await cmd('vr-open')), deviceId: 'VR', desiredPosition: 'OPEN' }),
     'GUARD_BLOCKED',
@@ -1022,20 +1042,6 @@ test('S6. inspect-audit-forensics: SHA-256 chain verification, DRIFT_DETECTED al
 
 test('S7. Manifest & contracts: 6 OAuth scopes, 4 untouched entities, ze-proof-gate validator, Action #9 wired 1:1 across agent/skill/MCP/automation', () => {
   const manifest = readFileSync('manifest.yml', 'utf8');
-  const block = (text: string, marker: string) => {
-    const lines = text.split('\n');
-    const start = lines.findIndex((l) => l === marker);
-    assert.ok(start >= 0, `missing manifest line ${JSON.stringify(marker)}`);
-    const indent = marker.length - marker.trimStart().length;
-    const out: string[] = [];
-    for (const line of lines.slice(start + 1)) {
-      if (line.trim() && line.length - line.trimStart().length <= indent) break;
-      out.push(line);
-    }
-    return out.join('\n');
-  };
-  const items = (text: string) => text.split('\n').map((l) => l.trim()).filter((l) => l.startsWith('- ')).map((l) => l.slice(2).trim());
-
   assert.deepEqual(items(block(manifest, '  scopes:')), ['read:jira-user', 'read:jira-work', 'write:jira-work', 'storage:app', 'read:app-data:jira', 'write:app-data:jira']);
   const storage = block(manifest, '    entities:');
   assert.deepEqual([...storage.matchAll(/- name: (\S+)/g)].map((m) => m[1]), ['ze-head', 'ze-event', 'ze-command', 'ze-outbox']);
@@ -1156,4 +1162,196 @@ test('S9. compute-safe-isolation & inspect-group-lockbox actions expose minBarri
   assert.equal(all.totalLockCount, 8);
   assert.equal(all.totalLockCount, all.devices.reduce((sum, d) => sum + d.lockCount, 0));
   assert.equal(all.releaseEligibleDeviceIds, '');
+});
+
+test('R1. Manifest truth: every automation:actionProvider action, incl. inspect-audit-forensics, mounts the zeroenergy-ui config form via zeroenergy-resolver', () => {
+  const manifest = readFileSync('manifest.yml', 'utf8');
+  const automation = items(block(block(manifest, '  automation:actionProvider:'), '      actions:'));
+  assert.deepEqual(automation, [
+    'evaluate-permit-gate', 'compute-safe-isolation', 'simulate-switch-action', 'optimize-simops-schedule',
+    'analyze-n1-resilience', 'generate-switching-runbook', 'inspect-audit-forensics',
+  ]);
+  for (const key of automation) {
+    const action = block(manifest, `    - key: ${key}`);
+    assert.match(action, /^ {6}config:\n {8}resource: zeroenergy-ui$/m, `${key} config`);
+    assert.match(action, /^ {6}resolver:\n {8}function: zeroenergy-resolver$/m, `${key} resolver`);
+  }
+  assert.equal(items(block(manifest, '  scopes:')).length, 6);
+  assert.deepEqual([...block(manifest, '    entities:').matchAll(/- name: (\S+)/g)].map((m) => m[1]), ['ze-head', 'ze-event', 'ze-command', 'ze-outbox']);
+});
+
+test('R2. simulate-switch-action reports permit-independent open-bleed blowout & bolted-ground witnesses (witnessPath fallback + details.bleedBlowoutHazards)', async () => {
+  const engineBacked = (site: SiteSnapshot) => createSafetyActionHandlers({
+    resolveDefaultSiteId: async () => site.siteId,
+    simulateSwitch: async (req: SimulateSwitchRequest) => simulateSwitchAction(site, req.actions, { nowIso, serviceGoal: req.serviceGoal }),
+  } as unknown as SafetyCommandService);
+
+  const hall = buildHall4Fixture(opts);
+  retire(hall, 'DC-102', ['VS', 'VR']);
+  hall.observations.BV4 = { ...hall.observations.BV4, position: 'OPEN' };
+  const blowout = await engineBacked(hall).simulateSwitchActionHandler({ deviceId: 'VR', desiredPosition: 'OPEN' });
+  assert.deepEqual(
+    [blowout.decision, blowout.blockingPermitCount, blowout.blockingIssueKeys, blowout.witnessPath],
+    ['BLOCKED', 0, '', 'CDU4 -> VR -> P-201 -> A4 -> BV4'],
+  );
+  const vented = blowout.details.bleedBlowoutHazards as BleedBlowoutHazard[];
+  assert.deepEqual(vented.map((hz) => [hz.bleedDeviceId, hz.residualId, hz.carrier, hz.witness]), [
+    ['BV4', 'A4', 'PRESSURIZED_GLYCOL', ['CDU4', 'VR', 'P-201', 'A4', 'BV4']],
+  ]);
+  assert.match(vented[0].summary, /^Pressurized blowout/);
+
+  const mg = buildMicrogrid500Fixture(opts);
+  retire(mg, 'MG-302', ['CB-PV', 'DC-PV']);
+  mg.observations['GND-DC'] = { ...mg.observations['GND-DC'], position: 'OPEN' };
+  const bolted = await engineBacked(mg).simulateSwitchActionHandler({ deviceId: 'CB-PV', desiredPosition: 'CLOSED' });
+  assert.deepEqual(
+    [bolted.decision, bolted.blockingPermitCount, bolted.witnessPath],
+    ['BLOCKED', 0, 'BESS-DC -> INV-1 -> BUS-480 -> CB-PV -> PV-INV -> CAP-DC -> GND-DC'],
+  );
+  assert.match((bolted.details.bleedBlowoutHazards as BleedBlowoutHazard[])[0].summary, /^Bolted ground fault/);
+
+  const backfeed = await engineBacked(buildHall4Fixture(opts)).simulateSwitchActionHandler({ deviceId: 'TB-1', desiredPosition: 'CLOSED' });
+  assert.deepEqual([backfeed.blockingPermitCount, backfeed.witnessPath, backfeed.details.bleedBlowoutHazards], [3, 'UPS-B -> TB-1 -> BA -> P-201', []]);
+  const safe = await engineBacked(buildHall4Fixture(opts)).simulateSwitchActionHandler({ deviceId: 'QB', desiredPosition: 'CLOSED' });
+  assert.deepEqual([safe.decision, safe.witnessPath, safe.details.bleedBlowoutHazards], ['NO_MODELED_CONFLICT', '', []]);
+});
+
+test('R3. Outbox truth: a sync interrupted after the authoritative commit stays PENDING, raises failedOutboxCount, and reconcilePendingOutbox heals it', async () => {
+  const h = makeHarness();
+  const { siteId, cmd } = await h.seed('hall-4', 'OPS');
+  assert.equal((await h.service.getSiteState({ siteId, includeOutbox: true })).failedOutboxCount, 0);
+
+  const updateOutboxStatus = h.store.updateOutboxStatus.bind(h.store);
+  h.store.updateOutboxStatus = async () => {
+    throw new Error('Simulated Forge invocation timeout');
+  };
+  await assert.rejects(
+    async () => h.service.toggleBleedValve({ ...(await cmd('vent-interrupted')), deviceId: 'BV4', desiredPosition: 'OPEN' }),
+    /Simulated Forge invocation timeout/,
+  );
+  h.store.updateOutboxStatus = updateOutboxStatus;
+  assert.equal((await h.store.getOutboxRecord(siteId, 'vent-interrupted'))?.status, 'PENDING');
+
+  const stuck = await h.service.getSiteState({ siteId, includeOutbox: true });
+  assert.equal(stuck.snapshot.observations.BV4.position, 'OPEN', 'the authoritative commit landed');
+  assert.equal(stuck.failedOutboxCount, 1, 'a stuck PENDING record surfaces the Re-sync Jira indicator');
+  assert.equal((await h.service.getSiteState({ siteId })).failedOutboxCount, undefined);
+  const viaResolver = await invoke(createResolverDefinitions(h.service), RESOLVER_METHODS.getSiteState, { siteId, includeOutbox: true });
+  assert.equal((viaResolver.data as SiteViewPayload).failedOutboxCount, 1);
+
+  const healed = await h.service.reconcilePendingOutbox({ siteId });
+  assert.deepEqual(healed.items.map((i) => [i.commandId, i.previousStatus, i.status]), [['vent-interrupted', 'PENDING', 'SYNCED']]);
+  assert.equal((await h.store.getOutboxRecord(siteId, 'vent-interrupted'))?.status, 'SYNCED');
+  assert.equal((await h.service.getSiteState({ siteId, includeOutbox: true })).failedOutboxCount, 0);
+});
+
+test('R4. Operator language: SIMOPS hazard overlaps read as sentences; runbook notes pluralize permits and titles never nest parentheses', () => {
+  assert.deepEqual((['HOT_WORK', 'LIVE_ELECTRICAL', 'PRESSURIZED_OPENING', 'CONFINED_SPACE', 'OVERHEAD_LIFT'] as const).map(humanHazard),
+    ['hot work', 'live electrical work', 'pressurized opening', 'confined space entry', 'overhead lift']);
+  assert.deepEqual(['ARC_FLASH_ZONE', 'toString'].map((h) => humanHazard(h as Hazard)), ['arc flash zone', 'tostring']);
+  const spatial = (snap: SiteSnapshot) =>
+    evaluateAndRepairSimops(snap).initialConflicts.filter((c) => c.kind === 'SPATIAL_HAZARD').map((c) => c.reason);
+  assert.deepEqual(spatial(buildHall4Fixture(opts)), ['Hot work overlaps pressurized opening']);
+  assert.deepEqual(spatial(buildMicrogrid500Fixture(opts)), ['Hot work overlaps live electrical work', 'Hot work overlaps live electrical work']);
+
+  const hall = composeSwitchingRunbook(buildHall4Fixture(opts), 'P-201', 'BOTH', { nowIso });
+  assert.deepEqual(hall.blockingReasons, [
+    'Cannot restore TB-1 while shared active permits DC-101, DC-103 still hold active locks per OSHA 1910.147(f)(3).',
+    'Cannot restore QA while shared active permits DC-101, DC-103 still hold active locks per OSHA 1910.147(f)(3).',
+  ]);
+  assert.deepEqual(hall.isolationSteps.filter((s) => s.category === 'ISOLATE_SWITCH' || s.category === 'VENT_RESIDUAL').map((s) => s.actionTitle), [
+    'Verify Shared Lock (QA · 480V CB) & Affix Personal Lock',
+    'Verify Shared Lock (TB-1 · 480V TIE) & Affix Personal Lock',
+    'Close VR (185 PSI VLV)',
+    'Close VS (185 PSI VLV)',
+    'Open Bleed Valve BV4 (A4 · 185.0 PSI)',
+  ]);
+  const microgrid = composeSwitchingRunbook(buildMicrogrid500Fixture(opts), 'PV-INV', 'BOTH', { nowIso });
+  assert.ok(microgrid.steps.some((s) => s.actionTitle === 'Engage DC Discharge Switch GND-DC (CAP-DC · 800.0 V)'));
+  for (const book of [hall, microgrid, composeSwitchingRunbook(buildProcess200Fixture(opts), 'P1', 'BOTH', { nowIso })]) {
+    for (const s of book.steps) assert.doesNotMatch(s.actionTitle, /\([^()]*\(/, s.actionTitle);
+    for (const reason of book.blockingReasons) assert.doesNotMatch(reason, /permit\(s\)/, reason);
+  }
+
+  const restoreStep = (deviceId: string, targetPosition: 'OPEN' | 'CLOSED'): RunbookStep => ({
+    stepNumber: 1, phase: 'RESTORE', category: 'RESTORE_SWITCH', deviceId, targetPosition, actionTitle: 'Restore ' + deviceId,
+    instruction: '', oshaReference: '', intermediateProofStatus: 'UNKNOWN', proofNote: '', witnessPaths: [],
+  });
+  const shared = buildHall4Fixture(opts);
+  retire(shared, 'DC-101', []);
+  retire(shared, 'DC-103', []);
+  assert.deepEqual(verifyRunbookStepOrder(shared, 'BA', [restoreStep('TB-1', 'OPEN')], { nowIso }).blockingReasons, [
+    'Cannot restore TB-1 while shared active permit DC-102 still holds active locks per OSHA 1910.147(f)(3).',
+  ]);
+  const exposed = buildHall4Fixture(opts);
+  exposed.permits['DC-104'].phase = 'ISOLATION_LOCKED';
+  assert.deepEqual(verifyRunbookStepOrder(exposed, 'BA', [restoreStep('QB', 'CLOSED')], { nowIso }).blockingReasons, [
+    'Algorithm C blocked restoring QB to CLOSED: exposes active permit DC-104.',
+  ]);
+  exposed.permits['DC-105'] = { ...structuredClone(exposed.permits['DC-104']), id: 'DC-105', issueKey: 'DC-105', jiraIssueId: 'DC-105' };
+  assert.deepEqual(verifyRunbookStepOrder(exposed, 'BA', [restoreStep('QB', 'CLOSED')], { nowIso }).blockingReasons, [
+    'Algorithm C blocked restoring QB to CLOSED: exposes active permits DC-104, DC-105.',
+  ]);
+});
+
+test('R5. Single-action safety: multi-step SAFE_RESTORATION drafts require confirmedActionCount === actions.length; 1-action CB-AUX stays executable end-to-end', async () => {
+  const h = makeHarness();
+  const mg = await h.seed('microgrid-500', 'MG');
+  const single = await h.actions.stageIsolationRemediationAction({
+    siteId: mg.siteId, remediationType: 'SAFE_RESTORATION', rationale: 'Restore CRIT-LOAD 2N via feeder B', confirmStage: true,
+    deviceId: 'CB-AUX', desiredPosition: 'CLOSED',
+  });
+  assert.deepEqual(
+    [single.staged, single.executable, single.executableActionCount, single.actionSummary, single.verificationMode],
+    [true, true, 1, 'Close CB-AUX', 'REQUESTED_ACTION_VERIFIED'],
+  );
+  assert.match(single.reason, /a human must sign off \(Apply\) in ZeroEnergy Studio to execute it live\.$/);
+  const restored = await h.service.dismissOrApplyDraft({ ...(await mg.cmd('apply-cb-aux')), draftId: single.draftId, action: 'APPLY' });
+  assert.equal(restored.snapshot.observations['CB-AUX'].position, 'CLOSED');
+  assert.equal(restored.stagedDrafts.find((d) => d.id === single.draftId)?.status, 'APPLIED');
+  assert.deepEqual((await h.service.getAuditLedger({ siteId: mg.siteId })).events.at(-1)!.body.details, {
+    actions: [{ deviceId: 'CB-AUX', desiredPosition: 'CLOSED' }], draftId: single.draftId, remediationType: 'SAFE_RESTORATION', confirmedActionCount: 1,
+  });
+
+  const pu = await h.seed('process-200', 'PU');
+  const actions = [{ deviceId: 'Q1', desiredPosition: 'OPEN' as const }, { deviceId: 'VI', desiredPosition: 'CLOSED' as const }];
+  const staged = await h.service.stageRemediationDraft({
+    siteId: pu.siteId, remediationType: 'SAFE_RESTORATION', rationale: 'De-energize the MCC feeder and close the pump inlet', confirmStage: true,
+    payload: { actions },
+  });
+  assert.deepEqual([staged.staged, staged.draft?.payload.advisoryOnly, staged.verification?.mode], [true, false, 'REQUESTED_ACTION_VERIFIED']);
+  const draftId = staged.draft!.id;
+  const multi = await createSafetyActionHandlers({ stageRemediationDraft: async () => staged } as unknown as SafetyCommandService)
+    .stageIsolationRemediationAction({ siteId: pu.siteId, remediationType: 'SAFE_RESTORATION', rationale: 'Rovo view', confirmStage: true });
+  assert.deepEqual([multi.executable, multi.executableActionCount, multi.actionSummary], [true, 2, 'Open Q1 -> Close VI']);
+  assert.match(multi.reason, /individually attest all 2 steps \(confirmedActionCount = 2\)/);
+
+  const headBefore = (await h.store.getSiteHead(pu.siteId))!;
+  const apply = async (commandId: string, confirmedActionCount?: number) =>
+    h.service.dismissOrApplyDraft({ ...(await pu.cmd(commandId)), draftId, action: 'APPLY', confirmedActionCount });
+  const unattested = await rejectsCode(() => apply('apply-unattested'), 'GUARD_BLOCKED',
+    /stages 2 field operations \(Open Q1 → Close VI\); attest each step individually — confirmedActionCount must equal 2 \(received none\)\. No state was modified\.$/);
+  assert.deepEqual(unattested.details, { draftId, actionCount: 2, confirmedActionCount: null, actions });
+  await rejectsCode(() => apply('apply-partial', 1), 'GUARD_BLOCKED', /confirmedActionCount must equal 2 \(received 1\)/);
+  assert.equal((await h.store.getSiteHead(pu.siteId))!.stamp, headBefore.stamp, 'refusals never commit');
+  assert.equal((await h.store.listStagedDrafts(pu.siteId)).find((d) => d.id === draftId)?.status, 'PENDING');
+
+  const resolver = createResolverDefinitions(h.service);
+  for (const bad of ['2', 0, 1.5, -2]) {
+    const r = await invoke(resolver, RESOLVER_METHODS.dismissOrApplyDraft, { ...(await pu.cmd('apply-bad')), draftId, action: 'APPLY', confirmedActionCount: bad });
+    assert.deepEqual([r.ok, r.code], [false, 'VALIDATION_ERROR'], JSON.stringify(bad));
+  }
+  const attested = await invoke(resolver, RESOLVER_METHODS.dismissOrApplyDraft, {
+    ...(await pu.cmd('apply-attested')), draftId, action: 'APPLY', confirmedActionCount: 2,
+  });
+  assert.equal(attested.ok, true, attested.message);
+  const view = attested.data as SiteViewPayload;
+  assert.deepEqual([view.snapshot.observations.Q1.position, view.snapshot.observations.VI.position], ['OPEN', 'CLOSED']);
+  assert.equal(view.stagedDrafts.find((d) => d.id === draftId)?.status, 'APPLIED');
+  const switched = (await h.service.getAuditLedger({ siteId: pu.siteId })).events.at(-1)!;
+  assert.deepEqual([switched.body.eventType, switched.body.details?.confirmedActionCount], ['SWITCH_OPERATED', 2]);
+  const replay = await h.service.dismissOrApplyDraft({
+    siteId: pu.siteId, draftId, action: 'APPLY', expectedStamp: 'stale', commandId: 'apply-attested', confirmedActionCount: 2,
+  });
+  assert.equal(replay.snapshot.revision, view.snapshot.revision);
 });
