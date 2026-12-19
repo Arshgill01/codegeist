@@ -7,6 +7,7 @@ import type {
   SimulationResult,
   StagedRemediationDraft,
   SwitchAction,
+  Witness,
 } from '../../../../src/domain/zeroenergy/types';
 import type {
   CurrentUserInfo,
@@ -615,6 +616,45 @@ export function InspectorDrawer({
     [simulation, selectedNode?.id],
   );
 
+  const simulationWitnesses = useMemo(() => {
+    if (!simulation || simulation.decision !== 'BLOCKED') return [];
+    const witnesses: Witness[] = [];
+    for (const bp of simulation.allBlockingPermits) {
+      for (const w of bp.witnesses) witnesses.push(w);
+    }
+    for (const bp of simulation.newlyExposedPermits) {
+      for (const w of bp.witnesses) witnesses.push(w);
+    }
+    return witnesses;
+  }, [simulation]);
+
+  const hasBackfeedHazard = Boolean(
+    simulation &&
+      simulation.decision === 'BLOCKED' &&
+      (simulationWitnesses.length > 0 ||
+        simulation.newlyExposedPermits.length > 0 ||
+        simulation.residualsRecharged.length > 0),
+  );
+
+  const transformerNodeIds = useMemo(
+    () =>
+      new Set(
+        snapshot.topology.nodes
+          .filter((n) => n.kind === 'TRANSFORMER')
+          .map((n) => n.id),
+      ),
+    [snapshot.topology.nodes],
+  );
+
+  const hasStepUpBackfeed = useMemo(
+    () =>
+      hasBackfeedHazard &&
+      simulationWitnesses.some((w) =>
+        w.nodeIds.some((nid) => transformerNodeIds.has(nid)),
+      ),
+    [hasBackfeedHazard, simulationWitnesses, transformerNodeIds],
+  );
+
   // Relevant unresolved residual badge (scoped to active permit when available)
   const relevantUnresolvedResiduals = useMemo(() => {
     const unresolved = new Set(site.proofReachability.unresolvedResidualIds);
@@ -939,13 +979,37 @@ export function InspectorDrawer({
             }
           >
             <div className="ze-row">
-              <strong className="ze-mono">
-                {simulation.decision === 'BLOCKED'
-                  ? `REFUSED / BLOCKED: ${simulation.allBlockingPermits.length} BLOCKING PERMITS`
-                  : simulation.decision === 'UNKNOWN'
-                    ? 'UNKNOWN / UNVERIFIED — Cannot Confirm Safe'
-                    : 'No Modeled Conflict'}
-              </strong>
+              <div className="ze-row-wrap">
+                <strong className="ze-mono" data-testid="simulation-verdict-heading">
+                  {simulation.decision === 'BLOCKED'
+                    ? hasBackfeedHazard
+                      ? '⚡ BACKFEED HAZARD · REFUSED / BLOCKED'
+                      : `REFUSED / BLOCKED: ${simulation.allBlockingPermits.length} BLOCKING PERMITS`
+                    : simulation.decision === 'UNKNOWN'
+                      ? 'UNKNOWN / UNVERIFIED — Cannot Confirm Safe'
+                      : 'No Modeled Conflict'}
+                </strong>
+                {hasBackfeedHazard && (
+                  <span
+                    className="ze-pill"
+                    data-tone="danger"
+                    data-testid="backfeed-blocking-count"
+                  >
+                    {simulation.allBlockingPermits.length} BLOCKING PERMIT
+                    {simulation.allBlockingPermits.length === 1 ? '' : 'S'}
+                  </span>
+                )}
+                {hasStepUpBackfeed && (
+                  <span
+                    className="ze-pill"
+                    data-tone="elec"
+                    data-testid="backfeed-step-up-badge"
+                    title="Hazard witness path crosses a transformer node (step-up backfeed)"
+                  >
+                    STEP-UP
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 className="ze-btn ze-btn-sm"

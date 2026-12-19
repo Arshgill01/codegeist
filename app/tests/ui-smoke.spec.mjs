@@ -165,6 +165,12 @@ function verifyBuildAndCspHygiene() {
     combinedCss.includes('prefers-reduced-motion'),
     'Compiled CSS missing prefers-reduced-motion accessibility rule',
   );
+  assert.ok(
+    combinedCss.includes('.ze-gantt-bar') &&
+      combinedCss.includes('text-overflow:ellipsis') &&
+      combinedCss.includes('white-space:nowrap'),
+    'Compiled CSS missing .ze-gantt-bar narrow-bar overflow/ellipsis clipping rules',
+  );
 }
 
 async function verifyComponentsAndWebCryptoViaViteSsr() {
@@ -1047,6 +1053,126 @@ async function verifyComponentsAndWebCryptoViaViteSsr() {
 
     const headStatusRes = await mockMod.mockInvoke('getSiteHeadStatus', { siteId: 'microgrid-500' });
     assert.ok(headStatusRes.ok && headStatusRes.data.stamp === savedLayoutRes.data.snapshot.stamp);
+
+    // 8. Wave 3 Live QA Polish Regression Assertions (All 6 Findings)
+    // 8a. Fix 1: ReplayScrubberBar never shows newly requested sequence over stale loaded frame while loading
+    const replayLoadingHtml = renderToStaticMarkup(
+      React.createElement(replayMod.ReplayScrubberBar, {
+        frame: replayFrameRes.data,
+        currentSequence: 5,
+        totalEvents: 10,
+        loading: true,
+        onSelectSequence: noop,
+        onExitReplay: noop,
+      }),
+    );
+    assert.ok(
+      replayLoadingHtml.includes('Block #1 / 10') &&
+        !replayLoadingHtml.includes('Block #5 / 10') &&
+        replayLoadingHtml.includes('Loading #5…'),
+      'ReplayScrubberBar must display loaded frame sequence #1 with Loading #5… indicator while fetching #5',
+    );
+
+    // 8b. Fix 3: SimopsTimeline renders compact time-range inside .ze-gantt-bar with issueKey in title tooltip
+    const simopsHtml = renderToStaticMarkup(
+      React.createElement(simopsMod.SimopsTimeline, { site, onSiteUpdated: noop }),
+    );
+    assert.ok(
+      simopsHtml.includes('class="ze-gantt-bar ze-gantt-bar-label" title="DC-104: 09:30–10:30">09:30–10:30</div>'),
+      'SimopsTimeline bar must render compact time window inside clipped .ze-gantt-bar with full issueKey tooltip',
+    );
+
+    // 8c. Fix 4: Process Unit 200 Guided Bypass Backfeed Drill sends [{VI: CLOSED}, {V0: OPEN}] and proves H -> V0 -> BY -> P1
+    const procDrills = tourMod.buildPresetDrills(proc200Site);
+    const procBackfeedDrill = procDrills.find((d) => d.id === 'backfeed');
+    assert.ok(procBackfeedDrill, 'Expected backfeed drill on Process Unit 200');
+    assert.equal(procBackfeedDrill.targetDeviceId, 'V0');
+    assert.deepEqual(procBackfeedDrill.simulationActions, [
+      { deviceId: 'VI', desiredPosition: 'CLOSED' },
+      { deviceId: 'V0', desiredPosition: 'OPEN' },
+    ]);
+    const procBypassSim = await mockMod.mockInvoke('simulateSwitch', {
+      siteId: 'process-200',
+      actions: procBackfeedDrill.simulationActions,
+    });
+    assert.ok(procBypassSim.ok && procBypassSim.data.decision === 'BLOCKED');
+    assert.deepEqual(
+      procBypassSim.data.allBlockingPermits[0]?.witnesses[0]?.nodeIds,
+      ['H', 'V0', 'BY', 'P1'],
+      'Process Unit 200 Bypass Backfeed Drill must prove H -> V0 -> BY -> P1 through FAILED_OPEN BY',
+    );
+
+    // 8d. Fix 5: InspectorDrawer shows explicit BACKFEED HAZARD heading + STEP-UP badge only when crossing TRANSFORMER
+    const inspectorBackfeedHtml = renderToStaticMarkup(
+      React.createElement(inspectorMod.InspectorDrawer, {
+        site,
+        currentUser: bootstrap.currentUser,
+        selectedNodeId: 'TB-1',
+        onSelectNode: noop,
+        isolationPlan: null,
+        onIsolationPlanChange: noop,
+        simulation: simRes.data,
+        onSimulationChange: noop,
+        onSiteUpdated: noop,
+      }),
+    );
+    assert.ok(
+      inspectorBackfeedHtml.includes('⚡ BACKFEED HAZARD · REFUSED / BLOCKED') &&
+        !inspectorBackfeedHtml.includes('data-testid="backfeed-step-up-badge"'),
+      'Hall 4 TB-1 backfeed must show explicit BACKFEED HAZARD heading without STEP-UP badge',
+    );
+
+    const inspectorStepUpHtml = renderToStaticMarkup(
+      React.createElement(inspectorMod.InspectorDrawer, {
+        site: mgSite,
+        currentUser: bootstrap.currentUser,
+        selectedNodeId: 'CB-BESS',
+        onSelectNode: noop,
+        isolationPlan: null,
+        onIsolationPlanChange: noop,
+        simulation: mgSim.data,
+        onSimulationChange: noop,
+        onSiteUpdated: noop,
+      }),
+    );
+    assert.ok(
+      inspectorStepUpHtml.includes('⚡ BACKFEED HAZARD · REFUSED / BLOCKED') &&
+        inspectorStepUpHtml.includes('data-testid="backfeed-step-up-badge"') &&
+        inspectorStepUpHtml.includes('>STEP-UP<'),
+      'Substation 500 XFMR-1 backfeed must show explicit BACKFEED HAZARD heading and STEP-UP badge',
+    );
+
+    // 8e. Fix 6: OnboardingCard tucks skipped projects into collapsed <details> with clean non-URL text on happy path
+    const raw404Note =
+      'SCRUM (Legacy Board): skipped — metadata check failed (Jira API GET /rest/api/3/issue/createmeta/SCRUM/issuetypes failed (404 Not Found)).';
+    const onboardHappyHtml = renderToStaticMarkup(
+      React.createElement(onboardMod.OnboardingCard, {
+        compatibleProjects: bootstrap.compatibleProjects,
+        filteredProjectNotes: [raw404Note],
+        onSiteReady: noop,
+      }),
+    );
+    assert.ok(
+      onboardHappyHtml.includes('data-testid="skipped-projects-details"') &&
+        !onboardHappyHtml.includes('data-testid="skipped-projects-details" open') &&
+        onboardHappyHtml.includes('1 unavailable project(s) skipped') &&
+        !onboardHappyHtml.includes('/rest/api/3/issue/createmeta') &&
+        !onboardHappyHtml.includes('404 Not Found'),
+      'Onboarding happy path must hide raw createmeta 404 URL inside collapsed details with clean reason text',
+    );
+
+    const onboardEmptyHtml = renderToStaticMarkup(
+      React.createElement(onboardMod.OnboardingCard, {
+        compatibleProjects: [],
+        filteredProjectNotes: [raw404Note],
+        onSiteReady: noop,
+      }),
+    );
+    assert.ok(
+      onboardEmptyHtml.includes('data-testid="empty-projects-filter-note"') &&
+        !onboardEmptyHtml.includes('data-testid="skipped-projects-details"'),
+      'Onboarding with 0 compatible projects must keep full skipped-project warning visible inline',
+    );
   } finally {
     await ssrServer.close();
   }

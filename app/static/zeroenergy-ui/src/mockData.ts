@@ -2275,6 +2275,63 @@ export async function mockInvoke<M extends ResolverMethodName>(
         return { ok: true, data: sim as ResolverMethodMap[M]['res'] };
       }
 
+      // Process Unit 200 multi-step bypass backfeed: Close VI, Open V0 -> H -> V0 -> BY (FAILED_OPEN) -> P1
+      const openingProcessV0 =
+        r.siteId === 'process-200' &&
+        r.actions.some((a) => a.deviceId === 'V0' && a.desiredPosition === 'OPEN');
+      if (openingProcessV0) {
+        const viClosed =
+          r.actions.some((a) => a.deviceId === 'VI' && a.desiredPosition === 'CLOSED') ||
+          rec.snapshot.observations['VI']?.position === 'CLOSED';
+        const permit = rec.snapshot.permits['PRM-201'];
+        const lockSummary = deviceLocks['V0'];
+        const witnessNodes = viClosed ? ['H', 'V0', 'BY', 'P1'] : ['H', 'V0', 'VI', 'P1'];
+        const witnessEdges = viClosed ? ['p-6', 'p-9', 'p-10'] : ['p-6', 'p-7', 'p-8'];
+        const bypassWitness: Witness = {
+          source: { nodeId: 'H', portId: 's' },
+          target: { nodeId: 'P1', portId: 'hi' },
+          carrier: 'HYDROCARBON',
+          physicalEdgeIds: witnessEdges,
+          transferIds: viClosed ? ['v0', 'by'] : ['v0', 'vi'],
+          nodeIds: witnessNodes,
+          uncertainDeviceIds: [],
+          physicalHops: 3,
+          topologyHash: rec.snapshot.topologyHash,
+          snapshotRevision: rec.snapshot.revision,
+        };
+        const blockingPermits = permit
+          ? [
+              {
+                permitId: permit.id,
+                jiraIssueId: permit.jiraIssueId,
+                issueKey: permit.issueKey,
+                lockIds: (lockSummary?.activePersonalLocks ?? []).map((l) => l.lockId),
+                holderAccountIds: (lockSummary?.activePersonalLocks ?? []).map((l) => l.holderAccountId),
+                holderDisplayNames: (lockSummary?.activePersonalLocks ?? []).map((l) => l.holderDisplayName),
+                witnesses: [bypassWitness],
+                reasons: [
+                  viClosed
+                    ? '3-hop hydrocarbon bypass backfeed through FAILED_OPEN BY energizes P1 via H -> V0 -> BY -> P1 even with VI closed.'
+                    : '3-hop hydrocarbon backfeed energizes P1 via H -> V0 -> VI -> P1.',
+                ],
+              },
+            ]
+          : [];
+        const sim: SimulationResult = {
+          decision: 'BLOCKED',
+          requestedActions: r.actions,
+          newlyEnergized: [{ nodeId: 'P1', portId: 'hi' }],
+          newlyDeenergized: [],
+          newlyAddedSourcePorts: [],
+          newlyExposedPermits: blockingPermits,
+          allBlockingPermits: blockingPermits,
+          residualsRecharged: ['RES-AH'],
+          conflictingLockIds: (lockSummary?.activePersonalLocks ?? []).map((l) => l.lockId),
+          snapshotRevision: rec.snapshot.revision,
+        };
+        return { ok: true, data: sim as ResolverMethodMap[M]['res'] };
+      }
+
       const closingTb1 = first && first.deviceId === 'TB-1' && first.desiredPosition === 'CLOSED';
       const closingQa = first && first.deviceId === 'QA' && first.desiredPosition === 'CLOSED';
       const openingFluid = first && (first.deviceId === 'VS' || first.deviceId === 'VR') && first.desiredPosition === 'OPEN';

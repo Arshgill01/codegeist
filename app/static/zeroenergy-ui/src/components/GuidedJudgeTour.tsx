@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { Id } from '../../../../src/domain/zeroenergy/types';
+import type { Id, SwitchAction } from '../../../../src/domain/zeroenergy/types';
 import type { SiteViewPayload } from '../../../../src/handlers/resolverContract';
 
 export const ZEROENERGY_MCP_APP_ID = '3cb16b03-18e1-4c7d-b278-2c47a0098622';
@@ -68,6 +68,7 @@ export interface JudgeDrillDescriptor {
   residualId?: Id;
   bleedDeviceId?: Id;
   desiredPosition?: 'OPEN' | 'CLOSED';
+  simulationActions?: SwitchAction[];
 }
 
 export function buildPresetDrills(site: SiteViewPayload): JudgeDrillDescriptor[] {
@@ -83,6 +84,7 @@ export function buildPresetDrills(site: SiteViewPayload): JudgeDrillDescriptor[]
   let backfeedDeviceId: Id | undefined;
   let backfeedTargetId: Id | undefined;
   let backfeedDesired: 'OPEN' | 'CLOSED' = 'CLOSED';
+  let backfeedActions: SwitchAction[] | undefined;
 
   if (topoId === 'hall-4' || (nodeIds.has('TB-1') && nodeIds.has('P-201'))) {
     backfeedTitle = '3-Hop Backfeed Drill';
@@ -90,6 +92,7 @@ export function buildPresetDrills(site: SiteViewPayload): JudgeDrillDescriptor[]
     backfeedDeviceId = 'TB-1';
     backfeedTargetId = nodeIds.has('R4') ? 'R4' : 'P-201';
     backfeedDesired = 'CLOSED';
+    backfeedActions = [{ deviceId: 'TB-1', desiredPosition: 'CLOSED' }];
   } else if (
     topoId === 'microgrid-500' ||
     (nodeIds.has('CB-BESS') && nodeIds.has('XFMR-1'))
@@ -99,12 +102,21 @@ export function buildPresetDrills(site: SiteViewPayload): JudgeDrillDescriptor[]
     backfeedDeviceId = 'CB-BESS';
     backfeedTargetId = nodeIds.has('MV-LINE') ? 'MV-LINE' : 'XFMR-1';
     backfeedDesired = 'CLOSED';
+    backfeedActions = [{ deviceId: 'CB-BESS', desiredPosition: 'CLOSED' }];
   } else if (topoId === 'process-200' || (nodeIds.has('V0') && nodeIds.has('P1'))) {
     backfeedTitle = 'Bypass Backfeed Drill';
-    backfeedSub = 'Open V0 → Hydrocarbon bypasses FAILED_OPEN BY into pump P1';
+    backfeedSub = nodeIds.has('VI')
+      ? 'Close VI, then Open V0 → Hydrocarbon backfeeds P1 through FAILED_OPEN BY (H → V0 → BY → P1)'
+      : 'Open V0 → Hydrocarbon bypasses FAILED_OPEN BY into pump P1';
     backfeedDeviceId = 'V0';
     backfeedTargetId = 'P1';
     backfeedDesired = 'OPEN';
+    backfeedActions = nodeIds.has('VI')
+      ? [
+          { deviceId: 'VI', desiredPosition: 'CLOSED' },
+          { deviceId: 'V0', desiredPosition: 'OPEN' },
+        ]
+      : [{ deviceId: 'V0', desiredPosition: 'OPEN' }];
   } else {
     const lockedDev = topology.nodes.find((n) => {
       if (!n.device || !n.device.approvedIsolationDevice) return false;
@@ -118,6 +130,7 @@ export function buildPresetDrills(site: SiteViewPayload): JudgeDrillDescriptor[]
     backfeedTargetId = Object.values(site.snapshot.permits)[0]?.scope.targetNodeId;
     if (backfeedDeviceId) {
       backfeedSub = `Simulate ${backfeedDesired} on ${backfeedDeviceId} against active locks`;
+      backfeedActions = [{ deviceId: backfeedDeviceId, desiredPosition: backfeedDesired }];
     }
   }
 
@@ -165,6 +178,7 @@ export function buildPresetDrills(site: SiteViewPayload): JudgeDrillDescriptor[]
       targetDeviceId: backfeedDeviceId,
       targetNodeId: backfeedTargetId,
       desiredPosition: backfeedDesired,
+      simulationActions: backfeedActions,
     },
     {
       id: 'residual',

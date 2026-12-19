@@ -6,7 +6,7 @@ import { callResolver, makeCommandId, openJiraIssue } from '../bridge';
 const DEFAULT_START_MIN = 480; // 08:00
 const DEFAULT_END_MIN = 960; // 16:00
 const LABEL_COL_W = 240;
-const TRACK_W = 600;
+const TRACK_W = 640;
 const ROW_H = 48;
 const HEADER_H = 34;
 
@@ -287,6 +287,14 @@ export function SimopsTimeline({
           const bw = Math.max(18, minuteToTrackX(endMin) - bx);
           const ax = minuteToTrackX(afterStart);
           const aw = Math.max(18, minuteToTrackX(afterEnd) - ax);
+          const barX = wasShifted ? ax : bx;
+          const barW = wasShifted ? aw : bw;
+          const activeStart = wasShifted ? afterStart : startMin;
+          const activeEnd = wasShifted ? afterEnd : endMin;
+          const activeRangeLabel = `${formatUtcMinute(activeStart)}–${formatUtcMinute(activeEnd)}`;
+          const activeTooltip = `${permit.issueKey}: ${activeRangeLabel}`;
+          const ghostRangeLabel = `${formatUtcMinute(startMin)}–${formatUtcMinute(endMin)}`;
+          const ghostTooltip = `Before (${permit.issueKey}): ${ghostRangeLabel}`;
 
           return (
             <g key={permit.id}>
@@ -325,47 +333,42 @@ export function SimopsTimeline({
               {/* Ghost Before Bar when Shifted */}
               {wasShifted && (
                 <g data-testid={`ghost-bar-${permit.issueKey}`}>
+                  <title>{ghostTooltip}</title>
                   <rect x={bx} y={y + 10} width={bw} height={26} rx="5" className="ze-gantt-bar-ghost" />
-                  <text
-                    x={bx + bw / 2}
-                    y={y + 26}
-                    textAnchor="middle"
-                    fill="var(--ze-hazard)"
-                    fontFamily="var(--ze-font-mono)"
-                    fontSize="9.5"
-                    fontWeight="700"
-                  >
-                    BEFORE {formatUtcMinute(startMin)}–{formatUtcMinute(endMin)}
-                  </text>
+                  <foreignObject x={bx} y={y + 10} width={bw} height={26} className="ze-gantt-bar-fo">
+                    <div
+                      className="ze-gantt-bar ze-gantt-bar-label ze-gantt-bar-label-ghost"
+                      title={ghostTooltip}
+                    >
+                      {ghostRangeLabel}
+                    </div>
+                  </foreignObject>
                 </g>
               )}
 
               {/* Active or Repaired Bar */}
-              <rect
-                x={wasShifted ? ax : bx}
-                y={y + 10}
-                width={wasShifted ? aw : bw}
-                height={26}
-                rx="5"
-                className={
-                  wasShifted
-                    ? 'ze-gantt-bar-repaired'
-                    : inConflict
-                      ? 'ze-gantt-bar-conflict'
-                      : 'ze-gantt-bar-fixed'
-                }
-              />
-              <text
-                x={(wasShifted ? ax : bx) + (wasShifted ? aw : bw) / 2}
-                y={y + 26}
-                textAnchor="middle"
-                fill="var(--ze-text-inverse)"
-                fontFamily="var(--ze-font-mono)"
-                fontSize="10"
-                fontWeight="700"
-              >
-                {permit.issueKey}: {formatUtcMinute(wasShifted ? afterStart : startMin)}–{formatUtcMinute(wasShifted ? afterEnd : endMin)}
-              </text>
+              <g data-testid={`gantt-bar-${permit.issueKey}`}>
+                <title>{activeTooltip}</title>
+                <rect
+                  x={barX}
+                  y={y + 10}
+                  width={barW}
+                  height={26}
+                  rx="5"
+                  className={
+                    wasShifted
+                      ? 'ze-gantt-bar-repaired'
+                      : inConflict
+                        ? 'ze-gantt-bar-conflict'
+                        : 'ze-gantt-bar-fixed'
+                  }
+                />
+                <foreignObject x={barX} y={y + 10} width={barW} height={26} className="ze-gantt-bar-fo">
+                  <div className="ze-gantt-bar ze-gantt-bar-label" title={activeTooltip}>
+                    {activeRangeLabel}
+                  </div>
+                </foreignObject>
+              </g>
             </g>
           );
         })}
