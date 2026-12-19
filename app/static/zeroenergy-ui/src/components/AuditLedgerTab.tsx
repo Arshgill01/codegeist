@@ -8,8 +8,9 @@ import { callResolver, openJiraIssue } from '../bridge';
 import {
   GENESIS_HASH,
   canonicalJsonBrowser,
+  formatShortHash,
   sha256HexBrowser,
-} from '../mockData';
+} from '../utils/cryptoAndFormat';
 
 function downloadClientFile(filename: string, mimeType: string, content: string): void {
   const blob = new Blob([content], { type: mimeType });
@@ -20,7 +21,7 @@ function downloadClientFile(filename: string, mimeType: string, content: string)
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export interface VerifyAuditChainOptions {
@@ -32,7 +33,9 @@ export interface VerifyAuditChainOptions {
 /**
  * Strict client-side Web Crypto SHA-256 chain verifier matching backend verifyAuditChain & computeAuditEventHash:
  * - Never re-sorts events: enforces exact monotonic sequence 1..N in returned order.
- * - Never falls back to a reduced envelope: hashes exact canonicalJsonBrowser(event.body).
+ * - Never falls back to a reduced envelope: hashes exact canonicalJsonBrowser(event.body) for non-redacted blocks.
+ * - For `event.redacted === true` blocks, still verifies sequence/site/previousHash chain links and relies on
+ *   `backendVerification` instead of triggering a false client tamper failure on masked fields.
  * - Requires events.length > 0, checks head hash against expectedHeadHash and backendVerification.headEventHash,
  *   and combines with backendVerification.valid / backendVerification.failures so backend failures are never masked.
  */
@@ -42,9 +45,11 @@ export async function verifyAuditChainWithWebCrypto(
 ): Promise<{
   result: LedgerVerificationResult;
   perSequenceValid: Record<number, boolean>;
+  redactedSequences: number[];
 }> {
   const failures: Array<{ sequence: number; reason: string }> = [];
   const perSequenceValid: Record<number, boolean> = {};
+  const redactedSequences: number[] = [];
 
   if (events.length === 0) {
     failures.push({
@@ -113,23 +118,34 @@ export async function verifyAuditChainWithWebCrypto(
       rowValid = false;
     }
 
-    let recomputedHash = '';
-    try {
-      recomputedHash = await sha256HexBrowser(canonicalJsonBrowser(rec.body));
-    } catch (err) {
-      failures.push({
-        sequence: reportedSeq,
-        reason: `Canonical JSON SHA-256 computation failed on block #${reportedSeq}: ${err instanceof Error ? err.message : String(err)}`,
-      });
-      rowValid = false;
-    }
+    if (rec.redacted === true) {
+      redactedSequences.push(reportedSeq);
+      if (!rec.eventHash || typeof rec.eventHash !== 'string') {
+        failures.push({
+          sequence: reportedSeq,
+          reason: `Missing eventHash on redacted block #${reportedSeq}.`,
+        });
+        rowValid = false;
+      }
+    } else {
+      let recomputedHash = '';
+      try {
+        recomputedHash = await sha256HexBrowser(canonicalJsonBrowser(rec.body));
+      } catch (err) {
+        failures.push({
+          sequence: reportedSeq,
+          reason: `Canonical JSON SHA-256 computation failed on block #${reportedSeq}: ${err instanceof Error ? err.message : String(err)}`,
+        });
+        rowValid = false;
+      }
 
-    if (recomputedHash && recomputedHash !== rec.eventHash) {
-      failures.push({
-        sequence: reportedSeq,
-        reason: `SHA-256 digest mismatch on block #${reportedSeq} (stored ${rec.eventHash.slice(0, 12)}… != recomputed ${recomputedHash.slice(0, 12)}…).`,
-      });
-      rowValid = false;
+      if (recomputedHash && recomputedHash !== rec.eventHash) {
+        failures.push({
+          sequence: reportedSeq,
+          reason: `SHA-256 digest mismatch on block #${reportedSeq} (stored ${rec.eventHash.slice(0, 12)}… != recomputed ${recomputedHash.slice(0, 12)}…).`,
+        });
+        rowValid = false;
+      }
     }
 
     perSequenceValid[reportedSeq] = (perSequenceValid[reportedSeq] ?? true) && rowValid;
@@ -203,6 +219,7 @@ export async function verifyAuditChainWithWebCrypto(
       failures,
     },
     perSequenceValid,
+    redactedSequences,
   };
 }
 
@@ -210,12 +227,14 @@ export interface AuditLedgerTabProps {
   siteId: Id;
   headEventHash: string;
   eventCount: number;
+  onReplaySequence?: (sequence: number) => void;
 }
 
 export function AuditLedgerTab({
   siteId,
   headEventHash,
   eventCount,
+  onReplaySequence,
 }: AuditLedgerTabProps): React.ReactElement {
   const [events, setEvents] = useState<AuditEventRecord[]>([]);
   const [serverVerification, setServerVerification] = useState<LedgerVerificationResult | null>(
@@ -320,6 +339,8 @@ export function AuditLedgerTab({
     );
   };
 
+  const redactedCount = events.filter((ev) => Boolean(ev.redacted)).length;
+
   return (
     <div className="ze-page-section">
       <section className="ze-card">
@@ -327,7 +348,7 @@ export function AuditLedgerTab({
           <div className="ze-col">
             <h3 className="ze-brand-title">Tamper-Evident SHA-256 Safety Command Audit Ledger</h3>
             <p className="ze-help-text">
-              Append-only hash chain anchored at genesis <code>0000…0000</code>. Browser independently re-hashes every canonical JSON event block in strict sequence <code>1..N</code> via Web Crypto <code>crypto.subtle.digest(&apos;SHA-256&apos;)</code>.
+              Append-only hash chain anchored at genesis <code>0000…0000</code>. Browser independently re-hashes every non-redacted canonical JSON event block in strict sequence <code>1..N</code> via Web Crypto <code>crypto.subtle.digest(&apos;SHA-256&apos;)</code> and validates redacted blocks against server chain verification.
             </p>
           </div>
 
@@ -369,11 +390,13 @@ export function AuditLedgerTab({
             <div className="ze-row-wrap">
               <strong className="ze-mono">
                 {clientVerification.valid
-                  ? `WEB CRYPTO SHA-256 CHAIN VERIFIED ✓ (${clientVerification.checkedCount}/${clientVerification.checkedCount} BLOCKS INTACT)`
+                  ? redactedCount > 0
+                    ? `WEB CRYPTO SHA-256 CHAIN VERIFIED ✓ (${clientVerification.checkedCount - redactedCount} RE-HASHED · ${redactedCount} REDACTED SERVER VERIFIED)`
+                    : `WEB CRYPTO SHA-256 CHAIN VERIFIED ✓ (${clientVerification.checkedCount}/${clientVerification.checkedCount} BLOCKS INTACT)`
                   : `TAMPER / INTEGRITY FAILURE DETECTED (${clientVerification.failures.length} FAILURES)`}
               </strong>
               <span className="ze-mono">
-                Head: {clientVerification.headEventHash.slice(0, 18)}…
+                Head: {formatShortHash(clientVerification.headEventHash, 18)}
               </span>
             </div>
             {clientVerification.failures.map((f) => (
@@ -402,6 +425,7 @@ export function AuditLedgerTab({
                 <th>Summary</th>
                 <th>Prev → Event SHA-256</th>
                 <th>Integrity</th>
+                <th>Replay</th>
               </tr>
             </thead>
             <tbody>
@@ -411,10 +435,25 @@ export function AuditLedgerTab({
                   perSeqValid[ev.sequence] === false || perSeqValid[pos] === false
                     ? false
                     : perSeqValid[ev.sequence];
+                const isRedacted = Boolean(ev.redacted);
+                const isRestrictedIssue =
+                  isRedacted || ev.body.issueKey === '[Restricted Permit]';
+                const serverValid = serverVerification?.valid !== false;
                 const isRejection =
                   ev.body.eventType === 'METER_LIVE_DETECTED' ||
                   ev.body.eventType === 'REENERGIZE_REFUSED' ||
-                  ev.body.eventType === 'DRIFT_DETECTED';
+                  ev.body.eventType === 'DRIFT_DETECTED' ||
+                  ev.body.eventType === 'EMERGENCY_LOCK_REMOVAL_E3';
+                const isPositive =
+                  ev.body.eventType === 'METER_VERIFIED' ||
+                  ev.body.eventType === 'SIMOPS_OPTIMIZED' ||
+                  ev.body.eventType === 'BLEED_VENTED' ||
+                  ev.body.eventType === 'SHIFT_HANDOVER_COMPLETED' ||
+                  ev.body.eventType === 'TOPOLOGY_REBASELINED';
+                const isWarning =
+                  ev.body.eventType === 'TOPOLOGY_UPDATED' ||
+                  ev.body.eventType === 'LAYOUT_UPDATED' ||
+                  ev.body.eventType === 'PERMIT_UNBOUND';
 
                 return (
                   <tr key={`${pos}-${ev.sequence}-${ev.eventHash}`}>
@@ -425,10 +464,11 @@ export function AuditLedgerTab({
                         data-tone={
                           isRejection
                             ? 'danger'
-                            : ev.body.eventType === 'METER_VERIFIED' ||
-                                ev.body.eventType === 'SIMOPS_OPTIMIZED'
+                            : isPositive
                               ? 'verified'
-                              : 'rovo'
+                              : isWarning
+                                ? 'warning'
+                                : 'rovo'
                         }
                       >
                         {ev.body.eventType}
@@ -439,9 +479,19 @@ export function AuditLedgerTab({
                         <button
                           type="button"
                           className="ze-btn ze-btn-sm ze-mono"
-                          onClick={() => void openJiraIssue(ev.body.issueKey!)}
+                          disabled={isRestrictedIssue}
+                          title={
+                            isRestrictedIssue
+                              ? 'Restricted Jira issue — view hidden by caller permissions'
+                              : `Open ${ev.body.issueKey} in Jira`
+                          }
+                          onClick={() => {
+                            if (!isRestrictedIssue && ev.body.issueKey) {
+                              void openJiraIssue(ev.body.issueKey);
+                            }
+                          }}
                         >
-                          {ev.body.issueKey} ↗
+                          {isRestrictedIssue ? ev.body.issueKey : `${ev.body.issueKey} ↗`}
                         </button>
                       ) : (
                         '—'
@@ -457,20 +507,44 @@ export function AuditLedgerTab({
                       className="ze-mono"
                       title={`prev: ${ev.previousHash}\nhash: ${ev.eventHash}`}
                     >
-                      {ev.previousHash.slice(0, 8)}… → {ev.eventHash.slice(0, 10)}…
+                      {formatShortHash(ev.previousHash, 8)} → {formatShortHash(ev.eventHash, 10)}
                     </td>
                     <td>
-                      {verifiedFlag === true ? (
-                        <span className="ze-pill" data-tone="verified">
-                          HASH VALID ✓
-                        </span>
-                      ) : verifiedFlag === false ? (
+                      {verifiedFlag === false || (isRedacted && !serverValid) ? (
                         <span className="ze-pill" data-tone="danger">
                           TAMPERED !
+                        </span>
+                      ) : isRedacted ? (
+                        <span
+                          className="ze-pill"
+                          data-tone="warning"
+                          data-testid={`audit-redacted-badge-${ev.sequence}`}
+                        >
+                          REDACTED (SERVER VERIFIED ✓)
+                        </span>
+                      ) : verifiedFlag === true ? (
+                        <span className="ze-pill" data-tone="verified">
+                          HASH VALID ✓
                         </span>
                       ) : (
                         <span className="ze-pill">CHAINED</span>
                       )}
+                    </td>
+                    <td>
+                      <button
+                        type="button"
+                        className="ze-btn ze-btn-sm"
+                        data-testid={`audit-replay-btn-${ev.sequence}`}
+                        disabled={!onReplaySequence}
+                        title={
+                          onReplaySequence
+                            ? `Replay facility schematic at audit block #${ev.sequence}`
+                            : 'Open from Command Studio to replay historical frame'
+                        }
+                        onClick={() => onReplaySequence?.(ev.sequence)}
+                      >
+                        ⏱ Replay
+                      </button>
                     </td>
                   </tr>
                 );
