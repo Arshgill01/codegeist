@@ -279,6 +279,8 @@ export interface Permit {
   revision: number;
   handoverHistory?: ShiftHandoverRecord[];
   emergencyRemovals?: EmergencyLockRemovalRecord[];
+  /** Optional unstructured vendor Method of Procedure (MOP) text attached for Rovo/MCP red-team auditing. */
+  vendorMopProse?: string;
 }
 
 export interface EquipmentLock {

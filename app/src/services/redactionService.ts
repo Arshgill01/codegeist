@@ -251,6 +251,7 @@ export function redactSiteViewForUser(view: SiteViewPayload): SiteViewPayload {
     const redactedIssueId = `restricted-${idx + 1}`;
     permit.jiraIssueId = redactedIssueId;
     permit.issueKey = permit.summary = REDACTED_ISSUE_LABEL;
+    delete permit.vendorMopProse;
     permit.authorizedWorkerIds = [];
     permit.coordinatorId = 'restricted';
     permit.scope = {

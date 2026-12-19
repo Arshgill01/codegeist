@@ -429,7 +429,7 @@ test('Entry point exports all 14 manifest handlers & resolver wires all 9 MOONSH
     );
   }
   // 19 core + 9 moonshot + 4 lifecycle (releaseEquipmentLock, acknowledgeEmergencyRemoval, reconcilePendingOutbox, inspectAuditForensics)
-  assert.equal(Object.keys(ALL_RESOLVER_METHODS).length, 33);
+  assert.equal(Object.keys(ALL_RESOLVER_METHODS).length, 34);
   assert.equal(Object.keys(MOONSHOT_RESOLVER_METHODS).length, 9);
 
   const called: string[] = [];

@@ -118,6 +118,30 @@ export interface CompatibleProjectsResponse {
   filteredProjectNotes: string[];
 }
 
+export type ReadOnlyMcpToolKey =
+  | 'list-sites'
+  | 'compute-safe-isolation'
+  | 'simulate-switch-action'
+  | 'evaluate-permit-gate'
+  | 'inspect-group-lockbox'
+  | 'optimize-simops-schedule'
+  | 'analyze-n1-resilience'
+  | 'generate-switching-runbook'
+  | 'inspect-audit-forensics'
+  | 'audit-proposed-mop-sequence';
+
+export interface TestMcpToolRequest {
+  toolKey: ReadOnlyMcpToolKey;
+  inputs?: Record<string, unknown>;
+}
+
+export interface TestMcpToolResponse {
+  toolKey: ReadOnlyMcpToolKey;
+  actionVerb: 'GET';
+  durationMs: number;
+  output: Record<string, unknown>;
+}
+
 export interface JiraSearchCandidate {
   issueId: string;
   issueKey: string;
@@ -467,6 +491,7 @@ export const LIFECYCLE_RESOLVER_METHODS = {
   reconcilePendingOutbox: 'reconcilePendingOutbox',
   inspectAuditForensics: 'inspectAuditForensics',
   listCompatibleProjects: 'listCompatibleProjects',
+  testMcpTool: 'testMcpTool',
 } as const;
 
 export const ALL_RESOLVER_METHODS = {
@@ -488,6 +513,7 @@ export interface ResolverMethodMap {
     res: BootstrapResponse;
   };
   listCompatibleProjects: { req: Record<string, never>; res: CompatibleProjectsResponse };
+  testMcpTool: { req: TestMcpToolRequest; res: TestMcpToolResponse };
   getSiteState: { req: { siteId: Id; includeOutbox?: boolean }; res: SiteViewPayload };
   seedPresetSite: { req: SeedPresetRequest; res: SeedPresetResponse };
   cleanupExampleSite: { req: CleanupSiteRequest; res: CleanupSiteResponse };

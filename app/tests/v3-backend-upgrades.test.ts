@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { buildHall4Fixture, buildProcess200Fixture } from '../src/domain/zeroenergy/fixtures';
+import { createSafetyActionHandlers, parseProposedMopSteps } from '../src/actions/safetyActions';
+import * as ForgeEntry from '../src/index';
+import {
+  HALL4_DC102_VENDOR_MOP_PROSE,
+  buildHall4Fixture,
+  buildProcess200Fixture,
+} from '../src/domain/zeroenergy/fixtures';
 import { buildMicrogrid500Fixture } from '../src/domain/zeroenergy/microgridFixture';
 import { computeMinimumIsolation } from '../src/domain/zeroenergy/isolation';
 import { evaluateResidualDecay } from '../src/domain/zeroenergy/decay';
@@ -1131,4 +1137,402 @@ test('CP2.9 KVS deleteSiteData garbage-collects top/chunk/manifest blobs, comman
   assert.equal(tracked.at(-1), `ring-cmd-${totalCommits - 1}`);
   // Evicted command receipt is cleaned up
   assert.equal(ringKvs.inspectEntityKey('ze-command', `${ringSiteId}:ring-cmd-0`), undefined);
+});
+
+// =============================================================================
+// Checkpoint 3 Tests — Action #10 list-sites, Action #11 audit-proposed-mop-sequence, testMcpTool
+// =============================================================================
+
+test('CP3.1 Manifest, functions, Rovo agent/skill/MCP, Automation (9 actions), and external MCP skill wire all 11 tools 1:1', () => {
+  const manifest = readFileSync('manifest.yml', 'utf8');
+  const extractList = (sectionHeader: string, keyHeader: string) => {
+    const start = manifest.indexOf(sectionHeader);
+    assert.ok(start >= 0, `Missing ${sectionHeader}`);
+    const sub = manifest.slice(start);
+    const listStart = sub.indexOf(keyHeader);
+    assert.ok(listStart >= 0, `Missing ${keyHeader} in ${sectionHeader}`);
+    const after = sub.slice(listStart + keyHeader.length);
+    const lines: string[] = [];
+    for (const line of after.split('\n').slice(1)) {
+      const m = line.match(/^\s+-\s+([a-z0-9-]+)\s*$/);
+      if (m) lines.push(m[1]);
+      else if (line.trim() !== '') break;
+    }
+    return lines;
+  };
+
+  const agentActions = extractList('  rovo:agent:', '      actions:');
+  const skillTools = extractList('  rovo:skill:', '        tools:');
+  const mcpTools = extractList('  rovo:mcp:', '      tools:');
+  const automationActions = extractList('  automation:actionProvider:', '      actions:');
+
+  assert.equal(agentActions.length, 11);
+  assert.deepEqual(skillTools, agentActions);
+  assert.deepEqual(mcpTools, agentActions);
+  assert.equal(automationActions.length, 9);
+  for (const key of ['list-sites', 'audit-proposed-mop-sequence']) {
+    assert.ok(agentActions.includes(key), `${key} in agent`);
+    assert.ok(mcpTools.includes(key), `${key} in mcp`);
+    assert.ok(automationActions.includes(key), `${key} in automation`);
+  }
+
+  // Every Forge function key <= 23 chars and exported from src/index.ts
+  const fnSection = manifest.slice(manifest.indexOf('  function:'));
+  const fnMatches = [...fnSection.matchAll(/- key: (\S+)\n\s+handler: index\.(\w+)/g)];
+  assert.equal(fnMatches.length, 17);
+  for (const [, key, handler] of fnMatches) {
+    assert.ok(key.length <= 23, `Function key "${key}" exceeds 23-char Forge limit`);
+    assert.equal(typeof (ForgeEntry as Record<string, unknown>)[handler], 'function', `Missing export ${handler}`);
+  }
+
+  // Rovo SKILL.md allowed-tools matches rovo:skill dependencies.tools 1:1
+  const rovoSkill = readFileSync('skills/zeroenergy-loto-skill/SKILL.md', 'utf8');
+  const allowedTools = rovoSkill.match(/^allowed-tools:\s*(.+)$/m)![1].trim().split(/\s+/);
+  assert.deepEqual([...allowedTools].sort(), [...skillTools].sort());
+
+  // External MCP SKILL.md documents all 11 tools
+  const extSkill = readFileSync('../skills/external-mcp-skill/SKILL.md', 'utf8');
+  for (const t of mcpTools) {
+    assert.ok(extSkill.includes('`' + t + '`'), `external-mcp-skill missing ${t}`);
+  }
+});
+
+test('CP3.2 list-sites discovers all seeded sites with presetId, projectKey, revision, and active/blocked permit counts', async () => {
+  const mock = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const store = new SafetyStore(new InMemoryKvsDriver());
+  const service = new SafetyCommandService({ jira: mock.jira, store });
+  const actions = createSafetyActionHandlers(service);
+
+  // Empty tenant returns siteCount 0 cleanly
+  const empty = await actions.listSitesAction({});
+  assert.equal(empty.siteCount, 0);
+  assert.equal(empty.defaultSiteId, '');
+  assert.equal(empty.sitesJson, '[]');
+
+  const h4 = await service.seedPresetSite({ presetId: 'hall-4', projectKey: 'OPS', issueTypeId: '10001' });
+  const p2 = await service.seedPresetSite({ presetId: 'process-200', projectKey: 'OPS', issueTypeId: '10001' });
+  const mg = await service.seedPresetSite({ presetId: 'microgrid-500', projectKey: 'OPS', issueTypeId: '10001' });
+
+  const listed = await actions.listSitesAction({});
+  assert.equal(listed.siteCount, 3);
+  assert.ok(listed.sites.some((s) => s.siteId === h4.site.snapshot.siteId && s.presetId === 'hall-4' && s.revision === 4 && s.activePermitCount === 4));
+  assert.ok(listed.sites.some((s) => s.siteId === p2.site.snapshot.siteId && s.presetId === 'process-200' && s.activePermitCount === 3));
+  assert.ok(listed.sites.some((s) => s.siteId === mg.site.snapshot.siteId && s.presetId === 'microgrid-500' && s.activePermitCount === 3));
+  assert.deepEqual(JSON.parse(listed.sitesJson).length, 3);
+
+  // Filter by nonexistent projectKey returns 0 cleanly
+  const none = await actions.listSitesAction({ projectKey: 'OTHER' });
+  assert.equal(none.siteCount, 0);
+});
+
+test('CP3.3 resolveDefaultSiteId matches exact ID, presetId prefix, friendly alias, and projectKey while failing closed on unknown IDs', async () => {
+  const mock = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const store = new SafetyStore(new InMemoryKvsDriver());
+  const service = new SafetyCommandService({ jira: mock.jira, store });
+
+  const h4 = await service.seedPresetSite({ presetId: 'hall-4', projectKey: 'OPS', issueTypeId: '10001' });
+  const mg = await service.seedPresetSite({ presetId: 'microgrid-500', projectKey: 'OPS', issueTypeId: '10001' });
+
+  assert.equal(await service.resolveDefaultSiteId(h4.site.snapshot.siteId), h4.site.snapshot.siteId);
+  assert.equal(await service.resolveDefaultSiteId('hall-4'), h4.site.snapshot.siteId);
+  assert.equal(await service.resolveDefaultSiteId('microgrid-500'), mg.site.snapshot.siteId);
+  assert.equal(await service.resolveDefaultSiteId('substation-500'), mg.site.snapshot.siteId);
+  assert.equal(await service.resolveDefaultSiteId('OPS'), h4.site.snapshot.siteId);
+  assert.equal(await service.resolveDefaultSiteId('nonexistent-site'), undefined);
+});
+
+test('CP3.4 Hall 4 DC-102 seeds realistic 6-step flawed Vendor MOP prose into permit & Jira description and scrubs it on 403 redaction', async () => {
+  let capturedDescriptions: string[] = [];
+  const base = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const origDriver = base.jira['driver'];
+  const jira = new JiraAdapter(async (req) => {
+    if (req.method === 'POST' && req.path === '/rest/api/3/issue') {
+      const body = JSON.parse(req.body ?? '{}') as { fields?: { description?: unknown } };
+      capturedDescriptions.push(JSON.stringify(body.fields?.description ?? {}));
+    }
+    return origDriver(req);
+  });
+  const service = new SafetyCommandService({ jira, store: new SafetyStore(new InMemoryKvsDriver()) });
+  const seeded = await service.seedPresetSite({ presetId: 'hall-4', projectKey: 'OPS', issueTypeId: '10001' });
+
+  const dc102 = seeded.site.snapshot.permits['DC-102'];
+  assert.equal(dc102.vendorMopProse, HALL4_DC102_VENDOR_MOP_PROSE);
+  assert.match(dc102.vendorMopProse ?? '', /Step 3.*TB-1/);
+  assert.match(dc102.vendorMopProse ?? '', /Step 4.*BV4/);
+  assert.ok(capturedDescriptions.some((d) => d.includes('MOP-H4-201-REV2') && d.includes('TB-1') && d.includes('BV4')));
+
+  // Redacting DC-102 scrubs vendorMopProse completely
+  const restrictedView = redactSiteViewForUser({
+    ...seeded.site,
+    liveJiraIssues: {
+      ...seeded.site.liveJiraIssues,
+      [dc102.jiraIssueId]: { ...seeded.site.liveJiraIssues[dc102.jiraIssueId], accessible: false, errorCode: 'FORBIDDEN' },
+    },
+  });
+  assert.equal(restrictedView.snapshot.permits['DC-102'].vendorMopProse, undefined);
+});
+
+test('CP3.5 audit-proposed-mop-sequence catches BOTH lethal Hall 4 DC-102 Vendor MOP errors (TB-1 backfeed + VR open-bleed blowout) and proves safe QB alternative', async () => {
+  const mock = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const service = new SafetyCommandService({ jira: mock.jira, store: new SafetyStore(new InMemoryKvsDriver()) });
+  const actions = createSafetyActionHandlers(service);
+  const seeded = await service.seedPresetSite({ presetId: 'hall-4', projectKey: 'OPS', issueTypeId: '10001' });
+
+  const audit = await actions.auditProposedMopSequenceAction({
+    siteId: 'hall-4',
+    stepsJson: JSON.stringify([
+      { deviceId: 'BV4', desiredPosition: 'OPEN', stepLabel: 'Vent glycol accumulator A4' },
+      { deviceId: 'TB-1', desiredPosition: 'CLOSED', stepLabel: 'Shortcut close TB-1 for Rack R4' },
+      { deviceId: 'VR', desiredPosition: 'OPEN', stepLabel: 'Crack VR while BV4 is open' },
+    ]),
+    restoreTargetNodeId: 'R4',
+  });
+
+  assert.equal(audit.verdict, 'BLOCKED');
+  assert.equal(audit.failedStepIndex, 2);
+  assert.equal(audit.blockingPermitCount, 3);
+  assert.equal(audit.witnessPath, 'UPS-B -> TB-1 -> BA -> P-201');
+  assert.equal(audit.safeAlternativeDeviceId, 'QB');
+  assert.equal(audit.safeAlternativePath, 'UPS-B -> QB -> BB -> PDB -> R4');
+  assert.equal(audit.snapshotRevision, seeded.site.snapshot.revision);
+
+  const steps = JSON.parse(audit.stepVerdicts) as Array<{
+    stepIndex: number;
+    deviceId: string;
+    verdict: string;
+    decayNote?: string;
+    bleedBlowoutHazards?: string[];
+  }>;
+  assert.equal(steps.length, 3);
+  assert.equal(steps[0].verdict, 'PASS');
+  assert.match(steps[0].decayNote ?? '', /A4.*8 s.*configurable demo placard/i);
+  assert.equal(steps[1].verdict, 'BLOCKED');
+  assert.equal(steps[2].verdict, 'BLOCKED');
+  assert.ok(
+    (steps[2].bleedBlowoutHazards ?? []).some((h) => /Pressurized blowout.*BV4/i.test(h)),
+    'Step 3 (OPEN VR after OPEN BV4) must catch cumulative pressurized glycol blowout!',
+  );
+});
+
+test('CP3.6 audit-proposed-mop-sequence returns PASS on a verified safe sequence without mutating stored site state', async () => {
+  const mock = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const store = new SafetyStore(new InMemoryKvsDriver());
+  const service = new SafetyCommandService({ jira: mock.jira, store });
+  const actions = createSafetyActionHandlers(service);
+  const seeded = await service.seedPresetSite({ presetId: 'hall-4', projectKey: 'OPS', issueTypeId: '10001' });
+  const siteId = seeded.site.snapshot.siteId;
+
+  const audit = await actions.auditProposedMopSequenceAction({
+    siteId,
+    stepsJson: JSON.stringify([
+      { deviceId: 'BV4', desiredPosition: 'OPEN' },
+      { deviceId: 'QB', desiredPosition: 'CLOSED' },
+    ]),
+  });
+  assert.equal(audit.verdict, 'PASS');
+  assert.equal(audit.failedStepIndex, 0);
+  assert.equal(audit.blockingPermitCount, 0);
+  assert.equal(audit.blockingIssueKeys, '');
+
+  // Confirm 100% read-only: KVS state unchanged!
+  const after = (await store.loadSiteSnapshot(siteId))!;
+  assert.equal(after.snapshot.observations.BV4.position, 'CLOSED');
+  assert.equal(after.snapshot.observations.QB.position, 'OPEN');
+});
+
+test('CP3.7 parseProposedMopSteps parses newline, semicolon, numbered, and colon-delimited prose sequences', () => {
+  const prose = parseProposedMopSteps('1. Open BV4\n2. Close TB-1; 3. Crack VR');
+  assert.equal(prose.ok, true);
+  if (prose.ok) {
+    assert.deepEqual(
+      prose.steps.map((s) => [s.deviceId, s.desiredPosition]),
+      [['BV4', 'OPEN'], ['TB-1', 'CLOSED'], ['VR', 'OPEN']],
+    );
+  }
+
+  const colon = parseProposedMopSteps('TB-1:CLOSED; BV4=OPEN');
+  assert.equal(colon.ok, true);
+  if (colon.ok) {
+    assert.deepEqual(
+      colon.steps.map((s) => [s.deviceId, s.desiredPosition]),
+      [['TB-1', 'CLOSED'], ['BV4', 'OPEN']],
+    );
+  }
+});
+
+test('CP3.8 audit-proposed-mop-sequence redacts 403-restricted ticket keys & worker names while preserving exact counts and witnesses', async () => {
+  const base = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const restrictedIds = new Set<string>();
+  const origDriver = base.jira['driver'];
+  const jira = new JiraAdapter(async (req) => {
+    if (req.method === 'POST' && req.path === '/rest/api/3/issue/bulkfetch') {
+      const body = JSON.parse(req.body ?? '{}') as { issueIdsOrKeys?: string[] };
+      const origRes = await origDriver(req);
+      const data = (await origRes.json()) as { issues: Array<{ id: string; key: string }> };
+      const filtered = data.issues.filter((i) => !restrictedIds.has(i.id) && !restrictedIds.has(i.key));
+      const errors = (body.issueIdsOrKeys ?? [])
+        .filter((k) => restrictedIds.has(k))
+        .map((k) => ({ issueIdOrKey: k, status: 403 }));
+      return {
+        ...origRes,
+        json: async () => ({ issues: filtered, issueErrors: errors }),
+        text: async () => JSON.stringify({ issues: filtered, issueErrors: errors }),
+      };
+    }
+    return origDriver(req);
+  });
+
+  const service = new SafetyCommandService({ jira, store: new SafetyStore(new InMemoryKvsDriver()) });
+  const actions = createSafetyActionHandlers(service);
+  const seeded = await service.seedPresetSite({ presetId: 'hall-4', projectKey: 'OPS', issueTypeId: '10001' });
+  const dc103 = seeded.site.snapshot.permits['DC-103'];
+  restrictedIds.add(dc103.jiraIssueId);
+  restrictedIds.add(dc103.issueKey);
+
+  const audit = await actions.auditProposedMopSequenceAction({
+    siteId: seeded.site.snapshot.siteId,
+    stepsJson: 'CLOSE TB-1',
+    restoreTargetNodeId: 'R4',
+  });
+  assert.equal(audit.verdict, 'BLOCKED');
+  assert.equal(audit.blockingPermitCount, 3);
+  assert.ok(audit.blockingIssueKeys.includes(REDACTED_ISSUE_LABEL));
+  const serialized = JSON.stringify(audit);
+  assert.equal(serialized.includes(dc103.issueKey), false, 'Restricted issueKey must not leak in MOP audit');
+  assert.equal(serialized.includes('Maya Patel'), false, 'Restricted worker must not leak in MOP audit');
+});
+
+test('CP3.9 audit-proposed-mop-sequence catches permit-independent open-bleed blowout when cracking BV4 under live upstream pressure', async () => {
+  const mock = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const store = new SafetyStore(new InMemoryKvsDriver());
+  const service = new SafetyCommandService({ jira: mock.jira, store });
+  const actions = createSafetyActionHandlers(service);
+  const seeded = await service.seedPresetSite({ presetId: 'hall-4', projectKey: 'OPS', issueTypeId: '10001' });
+  const siteId = seeded.site.snapshot.siteId;
+
+  // Inject FAILED_OPEN on VS so live chilled glycol reaches P-201/A4, then audit cracking BV4!
+  await service.updateTopology({
+    siteId,
+    expectedStamp: (await store.getSiteHead(siteId))!.stamp,
+    commandId: 'fault-vs-open',
+    faultInjection: { deviceId: 'VS', fault: 'FAILED_OPEN' },
+  });
+
+  const audit = await actions.auditProposedMopSequenceAction({
+    siteId,
+    stepsJson: 'OPEN BV4',
+  });
+  assert.equal(audit.verdict, 'BLOCKED');
+  assert.equal(audit.failedStepIndex, 1);
+  assert.match(audit.witnessPath, /CH4 -> VS -> P-201 -> A4 -> BV4/);
+  assert.match(audit.summary, /Pressurized blowout/i);
+});
+
+test('CP3.10 audit-proposed-mop-sequence fails closed (UNKNOWN) on malformed JSON, empty/oversized steps, unknown device, or missing site', async () => {
+  const mock = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const service = new SafetyCommandService({ jira: mock.jira, store: new SafetyStore(new InMemoryKvsDriver()) });
+  const actions = createSafetyActionHandlers(service);
+  const seeded = await service.seedPresetSite({ presetId: 'hall-4', projectKey: 'OPS', issueTypeId: '10001' });
+  const siteId = seeded.site.snapshot.siteId;
+
+  for (const bad of [
+    { siteId, stepsJson: '' },
+    { siteId, stepsJson: '[not valid json' },
+    { siteId, stepsJson: '[]' },
+    { siteId, stepsJson: 'INVALID_SYNTAX_LINE' },
+    { siteId, stepsJson: JSON.stringify(Array.from({ length: 26 }, () => ({ deviceId: 'QB', desiredPosition: 'CLOSED' }))) },
+    { siteId, stepsJson: 'CLOSE NONEXISTENT-DEV' },
+    { siteId: 'no-such-site', stepsJson: 'CLOSE QB' },
+  ]) {
+    const res = await actions.auditProposedMopSequenceAction(bad);
+    assert.equal(res.verdict, 'UNKNOWN', `Expected UNKNOWN for ${JSON.stringify(bad)}`);
+    assert.ok(res.failedStepIndex >= 1);
+  }
+});
+
+test('CP3.11 audit-proposed-mop-sequence targets Substation 500 via fuzzy siteId="microgrid-500" and catches 4-hop step-up backfeed', async () => {
+  const mock = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const service = new SafetyCommandService({ jira: mock.jira, store: new SafetyStore(new InMemoryKvsDriver()) });
+  const actions = createSafetyActionHandlers(service);
+  await service.seedPresetSite({ presetId: 'hall-4', projectKey: 'OPS', issueTypeId: '10001' });
+  await service.seedPresetSite({ presetId: 'microgrid-500', projectKey: 'OPS', issueTypeId: '10001' });
+
+  const audit = await actions.auditProposedMopSequenceAction({
+    siteId: 'microgrid-500',
+    stepsJson: 'CLOSE CB-BESS',
+    restoreTargetNodeId: 'CRIT-LOAD',
+  });
+  assert.equal(audit.verdict, 'BLOCKED');
+  assert.equal(audit.failedStepIndex, 1);
+  assert.equal(audit.blockingPermitCount, 1);
+  assert.equal(audit.witnessPath, 'BESS-DC -> INV-1 -> CB-BESS -> XFMR-1 -> MV-LINE');
+});
+
+test('CP3.12 list-sites and audit-proposed-mop-sequence always rethrow NEEDS_AUTHENTICATION_ERR', async () => {
+  const authErr = Object.assign(new Error('OAuth consent required'), { name: 'NEEDS_AUTHENTICATION_ERR' });
+  const authService = {
+    listSites: async () => { throw authErr; },
+    auditProposedMopSequence: async () => { throw authErr; },
+  } as unknown as SafetyCommandService;
+  const actions = createSafetyActionHandlers(authService);
+
+  await assert.rejects(() => actions.listSitesAction({}), { name: 'NEEDS_AUTHENTICATION_ERR' });
+  await assert.rejects(
+    () => actions.auditProposedMopSequenceAction({ stepsJson: 'CLOSE TB-1' }),
+    { name: 'NEEDS_AUTHENTICATION_ERR' },
+  );
+});
+
+test('CP3.13 testMcpTool RPC dispatches all 10 read-only GET MCP tools directly for Live MCP Contract Tester', async () => {
+  const mock = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const service = new SafetyCommandService({ jira: mock.jira, store: new SafetyStore(new InMemoryKvsDriver()) });
+  const seeded = await service.seedPresetSite({ presetId: 'hall-4', projectKey: 'OPS', issueTypeId: '10001' });
+  const siteId = seeded.site.snapshot.siteId;
+  const dc102Key = seeded.site.snapshot.permits['DC-102'].issueKey;
+
+  const resolver = createResolverDefinitions(service) as unknown as (
+    req: unknown,
+  ) => Promise<{ ok: boolean; code?: string; data?: { toolKey: string; actionVerb: string; durationMs: number; output: Record<string, unknown> } }>;
+
+  const cases: Array<{ toolKey: string; inputs: Record<string, unknown>; check: (out: Record<string, unknown>) => void }> = [
+    { toolKey: 'list-sites', inputs: {}, check: (o) => assert.equal(o.siteCount, 1) },
+    { toolKey: 'compute-safe-isolation', inputs: { siteId, equipmentId: 'P-201' }, check: (o) => assert.equal(o.status, 'OPTIMAL') },
+    { toolKey: 'simulate-switch-action', inputs: { siteId, deviceId: 'TB-1', desiredPosition: 'CLOSED', restoreTargetNodeId: 'R4' }, check: (o) => assert.equal(o.decision, 'BLOCKED') },
+    { toolKey: 'evaluate-permit-gate', inputs: { issueKey: dc102Key }, check: (o) => assert.equal(o.gateDecision, 'BLOCK') },
+    { toolKey: 'inspect-group-lockbox', inputs: { siteId, deviceId: 'TB-1' }, check: (o) => assert.equal(o.totalLockCount, 3) },
+    { toolKey: 'optimize-simops-schedule', inputs: { siteId }, check: (o) => assert.equal(o.status, 'OPTIMAL') },
+    { toolKey: 'analyze-n1-resilience', inputs: { siteId }, check: (o) => assert.equal(o.status, 'COMPLETE') },
+    { toolKey: 'generate-switching-runbook', inputs: { siteId, equipmentId: 'P-201', mode: 'ISOLATE' }, check: (o) => assert.equal(o.status, 'PROVEN') },
+    { toolKey: 'inspect-audit-forensics', inputs: { siteId }, check: (o) => assert.equal(o.chainValid, true) },
+    { toolKey: 'audit-proposed-mop-sequence', inputs: { siteId, stepsJson: 'OPEN BV4; CLOSE TB-1; OPEN VR', restoreTargetNodeId: 'R4' }, check: (o) => assert.equal(o.verdict, 'BLOCKED') },
+  ];
+
+  for (const c of cases) {
+    const res = await resolver({
+      call: { functionKey: LIFECYCLE_RESOLVER_METHODS.testMcpTool, payload: { toolKey: c.toolKey, inputs: c.inputs } },
+      context: {},
+    });
+    assert.equal(res.ok, true, `testMcpTool failed for ${c.toolKey}`);
+    assert.equal(res.data?.toolKey, c.toolKey);
+    assert.equal(res.data?.actionVerb, 'GET');
+    assert.equal(typeof res.data?.durationMs, 'number');
+    c.check(res.data!.output);
+  }
+});
+
+test('CP3.14 testMcpTool strictly refuses CREATE action stage-isolation-remediation and unknown tools with VALIDATION_ERROR', async () => {
+  const mock = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const service = new SafetyCommandService({ jira: mock.jira, store: new SafetyStore(new InMemoryKvsDriver()) });
+  const resolver = createResolverDefinitions(service) as unknown as (
+    req: unknown,
+  ) => Promise<{ ok: boolean; code?: string; message?: string }>;
+
+  for (const badTool of ['stage-isolation-remediation', 'nonexistent-tool', '']) {
+    const res = await resolver({
+      call: { functionKey: LIFECYCLE_RESOLVER_METHODS.testMcpTool, payload: { toolKey: badTool, inputs: {} } },
+      context: {},
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'VALIDATION_ERROR');
+  }
 });

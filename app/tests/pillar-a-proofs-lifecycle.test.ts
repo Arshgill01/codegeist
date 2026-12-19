@@ -1098,7 +1098,7 @@ test('S7. Manifest & contracts: 7 Jira-only OAuth scopes, 4 untouched entities, 
   const mcpTools = items(block(block(manifest, '  rovo:mcp:'), '      tools:'));
   const automation = items(block(block(manifest, '  automation:actionProvider:'), '      actions:'));
   for (const list of [agentActions, skillTools, mcpTools, automation]) assert.ok(list.includes(tool));
-  assert.equal(agentActions.length, 9);
+  assert.equal(agentActions.length, 11);
   const allowedTools = readFileSync('skills/zeroenergy-loto-skill/SKILL.md', 'utf8').match(/^allowed-tools: (.+)$/m)![1].split(/\s+/);
   assert.deepEqual([...allowedTools].sort(), [...skillTools].sort(), 'allowed-tools must match dependencies.tools 1:1');
   assert.equal(allowedTools.length, skillTools.length);
@@ -1207,7 +1207,8 @@ test('R1. Manifest truth: every automation:actionProvider action, incl. inspect-
   const manifest = readFileSync('manifest.yml', 'utf8');
   const automation = items(block(block(manifest, '  automation:actionProvider:'), '      actions:'));
   assert.deepEqual(automation, [
-    'evaluate-permit-gate', 'compute-safe-isolation', 'simulate-switch-action', 'optimize-simops-schedule',
+    'list-sites', 'evaluate-permit-gate', 'compute-safe-isolation', 'simulate-switch-action',
+    'audit-proposed-mop-sequence', 'optimize-simops-schedule',
     'analyze-n1-resilience', 'generate-switching-runbook', 'inspect-audit-forensics',
   ]);
   for (const key of automation) {

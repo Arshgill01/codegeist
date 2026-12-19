@@ -57,10 +57,29 @@ function blueprint(id: Id, summary: string, targetNodeId: Id, zoneId: Id): Prese
     description: 'ZeroEnergy example permit for ' + targetNodeId + ' in ' + zoneId + '. ' + summary };
 }
 
+export const HALL4_DC102_VENDOR_MOP_PROSE = [
+  'VENDOR METHOD OF PROCEDURE (MOP-H4-201-REV2 — SUBMITTED FOR CAB SAFETY AUDIT):',
+  'Step 1: Verify Bus A main breaker QA and tie breaker TB-1 are locked open, and cooling valves VS & VR are locked closed on CDU primary glycol pump P-201.',
+  'Step 2: Open accumulator bleed valve BV4 (OPEN) to vent trapped 185.0 PSI glycol from accumulator A4 to DRAIN4 (wait placard decay before zero check).',
+  'Step 3 [VENDOR SHORTCUT]: Close Bus A-B tie breaker TB-1 (CLOSED) to restore 480V power to AI GPU Rack R4 from UPS-B while Bus A and P-201 maintenance permits remain locked.',
+  'Step 4 [VENDOR FLUSH]: Crack return header valve VR (OPEN) while bleed valve BV4 is open (or crack BV4 prior to verifying upstream supply isolation) to flush residual glycol from P-201.',
+  'Step 5: Verify 0.0 V on terminal meter ME and 0.0 PSI on loop gauge MG.',
+  'Step 6: Break pump flange and complete mechanical seal replacement on P-201.',
+].join('\n');
+
 export const PRESET_PERMIT_BLUEPRINTS: Record<PresetId, PresetPermitBlueprint[]> = {
   'hall-4': [
     blueprint('DC-101', 'Bus-A Cabinet Maintenance', 'BA', 'Z-SWGR'),
-    blueprint('DC-102', 'P-201 CDU Pump Seal Swap & Coolant Opening', 'P-201', 'Z-COOL'),
+    {
+      permitId: 'DC-102',
+      defaultIssueKey: 'DC-102',
+      summary: 'P-201 CDU Pump Seal Swap & Coolant Opening',
+      targetNodeId: 'P-201',
+      zoneId: 'Z-COOL',
+      description:
+        'ZeroEnergy example permit for P-201 in Z-COOL. P-201 CDU Pump Seal Swap & Coolant Opening.\n\n' +
+        HALL4_DC102_VENDOR_MOP_PROSE,
+    },
     blueprint('DC-103', 'PDU-A Input Feeder Maintenance', 'PDA', 'Z-SWGR'),
     blueprint('DC-104', 'Support Bracket Hot Work Adjacent to P-201', 'R4', 'Z-POD'),
   ],
@@ -166,6 +185,7 @@ function fixture(options: FixtureBuildOptions, preset: 'hall-4' | 'process-200',
         ...(phase === 'DRAFT' ? {} : { fixedStart: start }), prerequisites },
       coordinatorId, authorizedWorkerIds: [worker.accountId], isolationRequirements,
       topologyHash: site.topologyHash, isolationEpoch: 1, revision: 1,
+      ...(preset === 'hall-4' && id === 'DC-102' ? { vendorMopProse: HALL4_DC102_VENDOR_MOP_PROSE } : {}),
     };
     if (phase === 'DRAFT' || !devices.length) return;
     const personalLockId = 'PL-' + id;
