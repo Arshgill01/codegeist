@@ -29,13 +29,10 @@ export function HandoverAndE3Modal({
   const [feedback, setFeedback] = useState<{ tone: 'success' | 'danger' | 'warning'; text: string } | null>(null);
 
   // Tab 1: OSHA 1910.147(f)(4) Shift Handover inputs
-  const [incomingAccountId, setIncomingAccountId] = useState<string>('worker-night-shift');
-  const [incomingDisplayName, setIncomingDisplayName] = useState<string>('Jordan Alvarez (Night Shift)');
+  const [incomingAccountId, setIncomingAccountId] = useState<string>('');
+  const [incomingDisplayName, setIncomingDisplayName] = useState<string>('');
   const [incomingLockSerial, setIncomingLockSerial] = useState<string>('');
-  const [handoverNotes, setHandoverNotes] = useState<string>(
-    `Shift relief for ${permit.issueKey} (${permit.scope.targetNodeId}): isolation boundaries walked and verified.`,
-  );
-
+  const [handoverNotes,setHandoverNotes]=useState('');
   // Active personal locks tied specifically to this permit
   const permitPersonalLocks = useMemo(() => {
     const byLock = new Map<
@@ -87,7 +84,7 @@ export function HandoverAndE3Modal({
   );
   const [targetLockId, setTargetLockId] = useState<Id>(defaultTargetLock);
   const [verifiedOffSite, setVerifiedOffSite] = useState<boolean>(false);
-  const [returnToWorkHold, setReturnToWorkHold] = useState<boolean>(true);
+  const [returnToWorkHold, setReturnToWorkHold] = useState<boolean>(false);
   const [contactAttemptLog, setContactAttemptLog] = useState<string>('');
   const [witnessName, setWitnessName] = useState<string>('');
   const [statutoryJustification, setStatutoryJustification] = useState<string>('');
@@ -180,7 +177,7 @@ export function HandoverAndE3Modal({
 
   const e3Ready =
     permit.phase !== 'WORK_ACTIVE' &&
-    Boolean(targetLockId) &&
+    permit.coordinatorId===currentUser.accountId && permitPersonalLocks.some(l=>l.lockId===targetLockId && l.holderAccountId!==currentUser.accountId && l.holderAccountId!=='restricted') &&
     verifiedOffSite &&
     returnToWorkHold &&
     contactAttemptLog.trim().length >= 8 &&
@@ -199,7 +196,7 @@ export function HandoverAndE3Modal({
         <div className="ze-row">
           <div>
             <h3 className="ze-brand-title">
-              🔁 OSHA 1910.147 Shift Handover &amp; Absent-Worker E3 Exception
+              OSHA 1910.147 Shift Handover &amp; Absent-Worker E3 Exception
             </h3>
             <p className="ze-help-text ze-mono">
               Permit {permit.issueKey} · Equipment {permit.scope.targetNodeId} · Phase {permit.phase}
@@ -272,7 +269,7 @@ export function HandoverAndE3Modal({
                   className="ze-input ze-mono"
                   value={incomingAccountId}
                   onChange={(e) => setIncomingAccountId(e.target.value)}
-                  placeholder="worker-night-shift"
+                  placeholder=""
                   required
                 />
               </div>
@@ -286,7 +283,7 @@ export function HandoverAndE3Modal({
                   className="ze-input"
                   value={incomingDisplayName}
                   onChange={(e) => setIncomingDisplayName(e.target.value)}
-                  placeholder="Jordan Alvarez (Night Shift)"
+                  placeholder=""
                   required
                 />
               </div>
@@ -338,7 +335,7 @@ export function HandoverAndE3Modal({
                   !handoverNotes.trim()
                 }
               >
-                {busy ? 'Executing Atomic Swap…' : '🔁 Complete Zero-Gap Shift Handover'}
+                {busy ? 'Executing Atomic Swap…' : 'Complete Zero-Gap Shift Handover'}
               </button>
             </div>
 
@@ -481,7 +478,7 @@ export function HandoverAndE3Modal({
                 data-variant="danger"
                 disabled={busy || !e3Ready}
               >
-                {busy ? 'Recording E3 Removal…' : '⚠ Execute OSHA 1910.147(e)(3) Lock Removal'}
+                {busy ? 'Recording E3 Removal…' : 'Execute OSHA 1910.147(e)(3) Lock Removal'}
               </button>
             </div>
 
@@ -492,7 +489,7 @@ export function HandoverAndE3Modal({
                 </div>
                 {permit.emergencyRemovals?.map((rem) => (
                   <div key={rem.id} className="ze-help-text ze-mono">
-                    {rem.removedAt}: Removed {rem.removedLockSerial} ({rem.absentHolderDisplayName}) · Witness: {rem.witnessName} · RTW Hold {rem.returnToWorkNotificationHold ? 'ACTIVE' : 'NONE'}
+                    {rem.removedAt}: Removed {rem.removedLockSerial} ({rem.absentHolderDisplayName}) · Witness: {rem.witnessName} · RTW Hold {rem.acknowledgedAt ? 'ACKNOWLEDGED' : rem.returnToWorkNotificationHold ? 'ACTIVE' : 'NONE'}
                   </div>
                 ))}
               </section>

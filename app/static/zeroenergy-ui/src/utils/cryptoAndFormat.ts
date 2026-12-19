@@ -79,3 +79,14 @@ export function formatMinutesAsClock(minuteOfDay: number): string {
   const mm = String(normalized % 60).padStart(2, '0');
   return `${hh}:${mm}`;
 }
+
+import type {TopologyNode,Topology} from '../../../../src/domain/zeroenergy/types';
+export function equipmentHeading(n:TopologyNode) {
+ let label=n.label.trim();
+ if(label.slice(0,n.id.length).toLowerCase()===n.id.toLowerCase() && !/\w/.test(label.charAt(n.id.length)))
+   label=label.slice(n.id.length).replace(/^[\s:·–—-]+/,'');
+ return label && label.toLowerCase()!==n.id.toLowerCase()?n.id+' · '+label:n.id;
+}
+export function facility(t:Topology) {
+ return ({'hall-4':'Hall 4 — AI Data Center','microgrid-500':'Substation 500','process-200':'Process Unit 200'} as Record<string,string>)[t.id]??t.name;
+}

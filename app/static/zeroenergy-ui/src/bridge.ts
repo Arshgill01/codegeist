@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import type { FullContext } from '@forge/bridge';
 import type {
   ResolverErrorPayload,
@@ -98,31 +99,49 @@ export function makeCommandId(prefix = 'cmd'): string {
   return `${prefix}-${rand}`;
 }
 
-export async function enableForgeThemeWithFallback(timeoutMs = 150): Promise<void> {
-  if (inForgeIframe) {
-    try {
-      const bridge = await loadForgeBridge();
-      await Promise.race([
-        bridge.view.theme.enable(),
-        new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
-      ]);
-    } catch {
-      // Fallback safely if bridge times out
-    }
-    return;
-  }
+let disposeTheme: (() => void) | undefined
 
-  // Standalone Vite / Playwright theme query support ONLY when !inForgeIframe
-  if (typeof window !== 'undefined') {
-    const params = new URLSearchParams(window.location.search);
-    const themeParam = params.get('theme');
-    const chosen =
-      themeParam === 'light' || themeParam === 'dark'
-        ? themeParam
-        : document.documentElement.getAttribute('data-color-mode') || 'dark';
-    document.documentElement.setAttribute('data-color-mode', chosen);
+export async function enableForgeThemeWithFallback(timeoutMs = 150): Promise<void> {
+  if (typeof document === 'undefined') return
+  disposeTheme?.()
+  const root = document.documentElement
+  const system = window.matchMedia('(prefers-color-scheme: dark)')
+  if (!inForgeIframe) {
+    const query = new URLSearchParams(window.location.search).get('theme')
+    if (query === 'light' || query === 'dark' || query === 'auto')
+      root.setAttribute('data-color-mode', query)
+  }
+  const sync = () => {
+    const mode = root.getAttribute('data-color-mode')
+    const resolved = mode === 'light' || mode === 'dark'
+      ? mode : system.matches ? 'dark' : 'light'
+    if (root.getAttribute('data-ze-theme') !== resolved)
+      root.setAttribute('data-ze-theme', resolved)
+  }
+  const observer = new MutationObserver(sync)
+  observer.observe(root, { attributes: true, attributeFilter: ['data-color-mode'] })
+  system.addEventListener('change', sync)
+  disposeTheme = () => {
+    observer.disconnect()
+    system.removeEventListener('change', sync)
+  }
+  sync()
+  if (!inForgeIframe) return
+  let timer: number | undefined
+  try {
+    await Promise.race([
+      loadForgeBridge().then(bridge => bridge.view.theme.enable()),
+      new Promise<void>(resolve => { timer = window.setTimeout(resolve, timeoutMs) }),
+    ])
+  } catch {
+    // Keep the local theme and continue observing the host.
+  } finally {
+    window.clearTimeout(timer)
+    sync()
   }
 }
+
+if (import.meta.hot) import.meta.hot.dispose(() => disposeTheme?.());
 
 const VALID_STANDALONE_SURFACES: ReadonlySet<string> = new Set<ResolvedSurfaceKind>([
   'global',
@@ -325,6 +344,7 @@ export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
     moduleKey === 'simulate-switch-action' ||
     moduleKey === 'optimize-simops-schedule' ||
     moduleKey === 'analyze-n1-resilience' ||
+    moduleKey === 'inspect-audit-forensics' ||
     moduleKey === 'generate-switching-runbook'
   ) {
     surface = 'automationConfig';
@@ -360,11 +380,18 @@ export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
   };
 }
 
+let readOnly=false;
+export function setStudioReadOnly(value:boolean){readOnly=value}
+const reads=new Set<ResolverMethodName>(['getBootstrap','getSiteState','getSiteHeadStatus','getReplayFrame','getAuditLedger','analyzeN1Resilience','generateSwitchingRunbook','computeMinCut','simulateSwitch','searchJiraIssues','exportTopology','inspectAuditForensics']);
+
 export async function callResolver<M extends ResolverMethodName>(
   method: M,
   req: ResolverMethodMap[M]['req'],
   options?: { silent?: boolean },
 ): Promise<ResolverResponse<ResolverMethodMap[M]['res']>> {
+  if(readOnly&&!reads.has(method)&&!(method==='optimizeSimops'&&'commit' in req&&req.commit===false)){
+    return {ok:false,code:'GUARD_BLOCKED',message:'Return to Live to record changes.'};
+  }
   if (!inForgeIframe) {
     const mockInvoke = await loadMockInvoke();
     const res = await mockInvoke(method, req);

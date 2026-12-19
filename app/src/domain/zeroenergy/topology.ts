@@ -1,4 +1,6 @@
-import { canonicalJson, hashCanonical, isValidId, parseCanonicalDecimal } from './canonical';
+import { canonicalJson } from './pureHash';
+import { isValidId, parseCanonicalDecimal } from './validation';
+export { computeLogicalTopologyHashSync as computeTopologyHash } from './mengerProof';
 import type {
   Carrier, EvaluationMode, Id, PortRef, SiteSnapshot, Topology, TopologyNode,
 } from './types';
@@ -6,17 +8,6 @@ import type {
 export type TopologyValidationResult =
   | { ok: true; topology: Topology }
   | { ok: false; errors: string[] };
-
-export function computeTopologyHash(topology: Topology): string {
-  // Visual presentation coordinates (node.layout, zone.bounds) are excluded so
-  // drag-to-arrange schematic edits never invalidate active LOTO verification hashes.
-  const logicalTopology = {
-    ...topology,
-    nodes: topology.nodes.map(({ layout: _layout, ...logicalNode }) => logicalNode),
-    zones: topology.zones.map(({ bounds: _bounds, ...logicalZone }) => logicalZone),
-  };
-  return hashCanonical(logicalTopology);
-}
 
 const electrical = ['BREAKER', 'TIE_BREAKER', 'DISCONNECT'];
 const process = ['VALVE', 'BYPASS_VALVE'];
@@ -179,7 +170,7 @@ function validate(t: Topology) {
       }) && r.meterIds.every(id => t.meters.some(m => m.id === id && m.unit === r.unit &&
         m.covers.some(p => [r.reservoir, ...r.exposedPorts].some(q => portKey(p) === portKey(q))))), 'Invalid residual ' + r.id);
   }
-  check(Buffer.byteLength(canonicalJson(t)) <= limit, 'Topology exceeds 192 KiB');
+  check(new TextEncoder().encode(canonicalJson(t)).byteLength <= limit, 'Topology exceeds 192 KiB');
 }
 
 function invalid(error: unknown): TopologyValidationResult {
@@ -204,7 +195,7 @@ function imported(input: unknown): TopologyValidationResult {
 
 export function parseTopologyJson(text: string): TopologyValidationResult {
   try {
-    check(Buffer.byteLength(text) <= limit, 'JSON exceeds 192 KiB');
+    check(new TextEncoder().encode(text).byteLength <= limit, 'JSON exceeds 192 KiB');
     return imported(JSON.parse(text));
   } catch (error) {
     return invalid(error);
@@ -272,7 +263,7 @@ function csvRows(text: string) {
 
 export function parseTopologyCsv(csvText: string): TopologyValidationResult {
   try {
-    check(Buffer.byteLength(csvText) <= limit, 'CSV exceeds 192 KiB');
+    check(new TextEncoder().encode(csvText).byteLength <= limit, 'CSV exceeds 192 KiB');
     const rows = csvRows(csvText.replace(/^\uFEFF/, ''));
     check(rows.shift()?.join(',') === 'record,id,payload', 'Invalid CSV header');
     let meta;

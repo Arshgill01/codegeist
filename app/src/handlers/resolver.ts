@@ -272,7 +272,7 @@ export function createResolverDefinitions(service: SafetyCommandService = defaul
     executeResolver(async () => {
       const obj = requirePayloadObject(payload);
       const siteId = requireNonEmptyString(obj, 'siteId');
-      return service.getSiteState({ siteId });
+      return service.getSiteState({ siteId, includeOutbox: obj.includeOutbox === true });
     }),
   );
 

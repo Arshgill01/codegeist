@@ -1,4 +1,4 @@
-import { parseCanonicalDecimal } from './canonical';
+import { parseCanonicalDecimal } from './validation';
 import { certifyIsolation, currentStateDivergence } from './certification';
 import { activeClaims, getDistinctActiveLockCountForPermit, protectedPermit } from './lockbox';
 import { energySources, flood, freshZero, paths, residualDecayStatuses } from './reachability';

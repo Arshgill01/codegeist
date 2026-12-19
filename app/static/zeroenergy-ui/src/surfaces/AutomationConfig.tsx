@@ -14,6 +14,7 @@ export type AutomationActionKey =
   | 'simulate-switch-action'
   | 'optimize-simops-schedule'
   | 'analyze-n1-resilience'
+  | 'inspect-audit-forensics'
   | 'generate-switching-runbook';
 
 export interface AutomationFieldState {
@@ -25,6 +26,8 @@ export interface AutomationFieldState {
   desiredPosition: string;
   restoreTargetNodeId: string;
   mode?: string;
+  minBarriers?: string;
+  maxEvents?: string;
 }
 
 const VALID_ACTION_KEYS: ReadonlySet<string> = new Set<AutomationActionKey>([
@@ -33,6 +36,7 @@ const VALID_ACTION_KEYS: ReadonlySet<string> = new Set<AutomationActionKey>([
   'simulate-switch-action',
   'optimize-simops-schedule',
   'analyze-n1-resilience',
+  'inspect-audit-forensics',
   'generate-switching-runbook',
 ]);
 
@@ -86,6 +90,7 @@ const SMART_VALUES_BY_ACTION: Record<AutomationActionKey, string[]> = {
     '{{getZeroenergyResilience.evaluatedFaultCount}}',
     '{{getZeroenergyResilience.snapshotRevision}}',
   ],
+  'inspect-audit-forensics': ['siteId','chainValid','checkedEventCount','headEventHash','activeDriftAlarmCount','driftIssueKeys','failureSummary','recentEventSummary','summary','snapshotRevision'].map(k=>'{{getZeroenergyForensics.'+k+'}}'),
   'generate-switching-runbook': [
     '{{getZeroenergyRunbook.status}}',
     '{{getZeroenergyRunbook.stepCount}}',
@@ -121,8 +126,11 @@ export function buildDeclaredInputsPayload(
         issueKey,
         ...(requestedTransition ? { requestedTransition } : {}),
       };
+    case 'inspect-audit-forensics':
+      return {...(siteId?{siteId}:{}),...(issueKey?{issueKey}:{}),...(fields.maxEvents?{maxEvents:Number(fields.maxEvents)}:{})};
     case 'compute-safe-isolation':
       return {
+        ...(fields.minBarriers?{minBarriers:fields.minBarriers==='2'?2:1}:{}),
         equipmentId,
         ...(siteId ? { siteId } : {}),
       };
@@ -202,6 +210,7 @@ export function resolveAutomationInitialValues(params: {
     desiredPosition: readStr('desiredPosition', 'CLOSED') || 'CLOSED',
     restoreTargetNodeId: readStr('restoreTargetNodeId', ''),
     mode: readStr('mode', 'BOTH'),
+    minBarriers:readStr('minBarriers','1'), maxEvents:readStr('maxEvents','10'),
   };
 
   const invalidInputs: Record<string, string> = {
@@ -358,7 +367,7 @@ export function AutomationConfig({
             >
               <option value="evaluate-permit-gate">Evaluate Zero-Energy Permit Gate</option>
               <option value="simulate-switch-action">Simulate Switch Action &amp; Safe Restoration</option>
-              <option value="compute-safe-isolation">Compute Safe Isolation Cut-Set</option>
+              <option value="inspect-audit-forensics">Inspect audit forensics</option><option value="compute-safe-isolation">Compute Safe Isolation Cut-Set</option>
               <option value="optimize-simops-schedule">Detect &amp; Repair SIMOPS Schedule Collisions</option>
               <option value="analyze-n1-resilience">Analyze N-1 Fault Resilience &amp; 2N SLA</option>
               <option value="generate-switching-runbook">Generate OSHA LOTO Switching Runbook</option>
@@ -399,6 +408,9 @@ export function AutomationConfig({
           )}
         </div>
 
+        {actionKey==='inspect-audit-forensics'&&<><label>Issue key (optional)<input value={fields.issueKey} onChange={e=>updateField('issueKey',e.target.value)}/></label>
+        <label>Recent events<input type="number" min="1" max="25" value={fields.maxEvents} onChange={e=>updateField('maxEvents',e.target.value)}/></label></>}
+        {actionKey==='compute-safe-isolation'&&<label>Minimum barriers<select value={fields.minBarriers} onChange={e=>updateField('minBarriers',e.target.value)}><option value="1">1-Barrier</option><option value="2">2-Barrier DBB</option></select></label>}
         {actionKey === 'evaluate-permit-gate' && (
           <div className="ze-grid-2">
             <div className="ze-form-field">

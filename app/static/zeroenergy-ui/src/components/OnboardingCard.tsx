@@ -1,4 +1,10 @@
-import React, { useState } from 'react';
+import { buildHall4Fixture,buildProcess200Fixture } from '../../../../src/domain/zeroenergy/fixtures';
+import {buildMicrogrid500Fixture} from '../../../../src/domain/zeroenergy/microgridFixture';
+import {computeAllDeviceLocks} from '../../../../src/domain/zeroenergy/lockbox';
+import {evaluateReachability} from '../../../../src/domain/zeroenergy/reachability';
+import {SchematicCanvas} from './SchematicCanvas';
+import {Mark} from './icons';
+import React, { useState,useMemo } from 'react';
 import type { PresetId } from '../../../../src/domain/zeroenergy/types';
 import type {
   CompatibleProjectInfo,
@@ -87,11 +93,10 @@ export function OnboardingCard({
   onCancel,
 }: OnboardingCardProps): React.ReactElement {
   const [selectedProjectKey, setSelectedProjectKey] = useState<string>(
-    defaultProjectKey || compatibleProjects[0]?.key || '',
+    compatibleProjects.find(p=>p.key===defaultProjectKey)?.key || compatibleProjects[0]?.key || '',
   );
   const [blueprint, setBlueprint] = useState<BlueprintChoice>('hall-4');
   const [seeding, setSeeding] = useState<boolean>(false);
-  const [progressStep, setProgressStep] = useState<number>(0);
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
   const selectedProject = compatibleProjects.find((p) => p.key === selectedProjectKey);
@@ -103,12 +108,12 @@ export function OnboardingCard({
     if (!cleanProjectKey) return;
 
     setSeeding(true);
-    setProgressStep(25);
+
     setStatusNote('Validating project issue schema & initializing atomic CAS facility head…');
 
     try {
       if (blueprint === 'custom-blank') {
-        setProgressStep(65);
+
         const customSiteId = makeCustomFacilitySiteId(cleanProjectKey);
         const blankTopology = {
           schemaVersion: 1 as const,
@@ -182,7 +187,7 @@ export function OnboardingCard({
           markVerified: false,
           commandId: makeCommandId('blank-canvas'),
         });
-        setProgressStep(100);
+
         if (res.ok) {
           onSiteReady(res.data, 2);
         } else {
@@ -191,20 +196,14 @@ export function OnboardingCard({
         return;
       }
 
-      setProgressStep(55);
-      setStatusNote(
-        blueprint === 'hall-4'
-          ? 'Creating 4 real Jira permits in parallel with inline com.zeroenergy.permit entity properties (<6s budget)…'
-          : blueprint === 'microgrid-500'
-            ? 'Creating 3 Substation 500 Microgrid BESS/PV Jira permits with 800V DC discharge & 13.8kV step-up backfeed model…'
-            : 'Creating Process Unit 200 Jira permits in parallel with inline com.zeroenergy.permit entity properties…',
-      );
+
+      setStatusNote('Creating Jira permits…');
       const res = await callResolver('seedPresetSite', {
         presetId: blueprint,
         projectKey: cleanProjectKey,
         issueTypeId: selectedProject?.issueTypeId,
       });
-      setProgressStep(100);
+
       if (res.ok) {
         setStatusNote(
           `Seeded ${res.data.createdIssueKeys.join(', ')} in ${(res.data.durationMs / 1000).toFixed(2)}s.`,
@@ -218,225 +217,26 @@ export function OnboardingCard({
     }
   };
 
-  return (
-    <div className="ze-page-section">
-      <section className="ze-card">
-        <div className="ze-row">
-          <div>
-            <h2 className="ze-brand-title">Initialize ZeroEnergy Facility Digital Twin</h2>
-            <p className="ze-help-text">
-              Select a compatible Jira project (supports both company-managed and team-managed schemas) and launch a verified IEEE/ISA blueprint or custom netlist.
-            </p>
-          </div>
-          {onCancel && (
-            <button type="button" className="ze-btn ze-btn-sm" onClick={onCancel}>
-              Back to Studio
-            </button>
-          )}
-        </div>
-
-        {/* Step 1: Compatible Jira Project Selector */}
-        <div className="ze-form-field">
-          <label className="ze-field-label" htmlFor="ze-onboard-project">
-            1. Target Jira Project for Maintenance Permits
-          </label>
-          {compatibleProjects.length > 0 ? (
-            <div className="ze-row-wrap">
-              <select
-                id="ze-onboard-project"
-                className="ze-select"
-                value={selectedProjectKey}
-                onChange={(e) => setSelectedProjectKey(e.target.value)}
-              >
-                {compatibleProjects.map((proj) => (
-                  <option key={proj.key} value={proj.key}>
-                    {proj.key} — {proj.name} ({proj.style} · {proj.issueTypeName})
-                  </option>
-                ))}
-              </select>
-              {selectedProject && (
-                <span className="ze-pill" data-tone="verified">
-                  {selectedProject.style.toUpperCase()} · {selectedProject.issueTypeName}
-                </span>
-              )}
-            </div>
-          ) : (
-            <div className="ze-card" data-tone="warning" data-testid="empty-projects-guidance">
-              <div className="ze-row-wrap">
-                <div className="ze-col">
-                  <strong className="ze-mono">No compatible Jira projects found on this site</strong>
-                  <span className="ze-help-text">
-                    Create a company-managed or team-managed Jira project with create-issue permission first, then refresh Studio.
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="ze-btn"
-                  data-variant="primary"
-                  onClick={() => void openCreateJiraProject()}
-                >
-                  Create a Jira project ↗
-                </button>
-              </div>
-              <div className="ze-row-wrap">
-                <label className="ze-help-text" htmlFor="ze-onboard-project">
-                  Or enter an existing project key manually:
-                </label>
-                <input
-                  id="ze-onboard-project"
-                  type="text"
-                  className="ze-input ze-mono"
-                  value={selectedProjectKey}
-                  onChange={(e) => setSelectedProjectKey(e.target.value.toUpperCase())}
-                  placeholder="PROJECT KEY"
-                />
-              </div>
-            </div>
-          )}
-          {compatibleProjects.length > 0 ? (
-            <>
-              {activeProjectNotes.map((note) => (
-                <p key={note} className="ze-help-text">
-                  {formatSkippedProjectNote(note)}
-                </p>
-              ))}
-              {skippedProjectNotes.length > 0 && (
-                <details className="ze-skipped-projects" data-testid="skipped-projects-details">
-                  <summary className="ze-help-text ze-skipped-projects-summary">
-                    {skippedProjectNotes.length} unavailable project(s) skipped
-                  </summary>
-                  <ul className="ze-skipped-projects-list">
-                    {skippedProjectNotes.map((note) => (
-                      <li key={note} className="ze-help-text">
-                        {formatSkippedProjectNote(note)}
-                      </li>
-                    ))}
-                  </ul>
-                </details>
-              )}
-            </>
-          ) : (
-            filteredProjectNotes.map((note) => (
-              <p key={note} className="ze-help-text" data-testid="empty-projects-filter-note">
-                {note}
-              </p>
-            ))
-          )}
-        </div>
-
-        {/* Step 2: 4 Facility Blueprint Cards */}
-        <div className="ze-field-label">2. Choose Facility Blueprint</div>
-        <div className="ze-grid-2">
-          <button
-            type="button"
-            className="ze-blueprint-card"
-            data-selected={blueprint === 'hall-4' ? 'true' : 'false'}
-            onClick={() => setBlueprint('hall-4')}
-          >
-            <div className="ze-col">
-              <div className="ze-row">
-                <span className="ze-pill" data-tone="verified">RECOMMENDED DEFAULT</span>
-                <span className="ze-mono">24N / 4 PERMITS</span>
-              </div>
-              <strong>Hall 4 — AI Data Center Dual-Bus 480V &amp; Liquid Cooling</strong>
-              <span className="ze-help-text">
-                Dual UPS/Bus A+B with tie-breaker TB-1, reserve QB, GPU Rack R4, glycol pump P-201, 185 PSI accumulator A4, BV4 bleed, and live SIMOPS hot-work conflict.
-              </span>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            className="ze-blueprint-card"
-            data-selected={blueprint === 'process-200' ? 'true' : 'false'}
-            onClick={() => setBlueprint('process-200')}
-          >
-            <div className="ze-col">
-              <div className="ze-row">
-                <span className="ze-pill" data-tone="warning">REFINERY / PROCESS</span>
-                <span className="ze-mono">20N / BY FAULT</span>
-              </div>
-              <strong>Process Unit 200 — Steam-Jacketed Hydrocarbon Pump Loop</strong>
-              <span className="ze-help-text">
-                Multi-carrier 480V + Steam + Hydrocarbon loop featuring FAILED_OPEN bypass valve BY, dual bleeds BS/BH, and reverse-leakage check valve CV proof divergence.
-              </span>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            className="ze-blueprint-card"
-            data-selected={blueprint === 'microgrid-500' ? 'true' : 'false'}
-            data-testid="blueprint-microgrid-500"
-            onClick={() => setBlueprint('microgrid-500')}
-          >
-            <div className="ze-col">
-              <div className="ze-row">
-                <span className="ze-pill" data-tone="elec">UTILITY MICROGRID</span>
-                <span className="ze-mono">22N / 3 PERMITS</span>
-              </div>
-              <strong>Substation 500 — Utility Microgrid BESS &amp; Solar PV (480V→13.8kV Step-Up Backfeed)</strong>
-              <span className="ze-help-text">
-                Cross-carrier 800V DC→480V AC CONVERT inverter &amp; bidirectional 480V→13.8kV step-up transformer backfeed, 800V DC capacitor discharge (GND-DC), and unapproved PLC-ESTOP trap.
-              </span>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            className="ze-blueprint-card"
-            data-selected={blueprint === 'custom-blank' ? 'true' : 'false'}
-            onClick={() => setBlueprint('custom-blank')}
-          >
-            <div className="ze-col">
-              <div className="ze-row">
-                <span className="ze-pill">0 EXAMPLE ISSUES</span>
-                <span className="ze-mono">CSV / JSON</span>
-              </div>
-              <strong>Custom Netlist / Blank Canvas</strong>
-              <span className="ze-help-text">
-                Creates zero example tickets. Opens Mode 2 Topology Editor directly so you can build visually or import your own RFC 4180 CSV / JSON v1 netlist.
-              </span>
-            </div>
-          </button>
-        </div>
-
-        {/* Step 3: Progress & Launch CTA */}
-        {seeding && (
-          <div className="ze-col">
-            <progress className="ze-progress" value={progressStep} max={100} />
-            <span className="ze-mono">{statusNote}</span>
-          </div>
-        )}
-        {!seeding && statusNote && (
-          <div className="ze-card" data-tone="warning">
-            <span className="ze-mono">{statusNote}</span>
-          </div>
-        )}
-
-        <div className="ze-row-wrap">
-          <button
-            type="button"
-            className="ze-btn"
-            data-variant="primary"
-            disabled={seeding || !selectedProjectKey.trim()}
-            onClick={() => void handleLaunch()}
-          >
-            {seeding
-              ? 'Provisioning Facility…'
-              : blueprint === 'hall-4'
-                ? `Seed Hall 4 in ${selectedProjectKey || 'Project'} (4 Live Jira Permits)`
-                : blueprint === 'process-200'
-                  ? `Seed Process Unit 200 in ${selectedProjectKey || 'Project'}`
-                  : blueprint === 'microgrid-500'
-                    ? `Seed Substation 500 in ${selectedProjectKey || 'Project'} (3 Live Jira Permits)`
-                    : 'Open Custom Netlist Canvas'}
-          </button>
-          <span className="ze-help-text">
-            1-click cleanup deletes only unmodified <code>[ZeroEnergy Example]</code> issues; user-owned tickets are never deleted.
-          </span>
-        </div>
-      </section>
-    </div>
-  );
+ const drawing=useMemo(()=>{
+  if(blueprint==='custom-blank')return;
+  const build={'hall-4':buildHall4Fixture,'process-200':buildProcess200Fixture,'microgrid-500':buildMicrogrid500Fixture}[blueprint];
+  const snapshot=build({siteId:'preview',projectKey:'EX',currentUser:{accountId:'example',displayName:'Example'}});
+  return {snapshot,observedReachability:evaluateReachability(snapshot,'OBSERVED'),deviceLocks:computeAllDeviceLocks(snapshot)};
+ },[blueprint]);
+ const options: [BlueprintChoice,string,string][]=[
+ ['hall-4','Hall 4 — AI Data Center','Rack R4 is dark. Closing TB-1 could expose three protected permits.'],
+ ['process-200','Process Unit 200','A failed-open bypass leaves the pump exposed even with the inlet shut.'],
+ ['microgrid-500','Substation 500','Closing the battery tie could backfeed a line crew through the step-up transformer.'],
+ ['custom-blank','Custom netlist','Start with a feed and a breaker, then import or draw the facility.']];
+ return <main className="onboard"><aside><div className="ze-row"><Mark/><h2>ZeroEnergy</h2>{onCancel&&<button onClick={onCancel}>Back</button>}</div>
+ <label>Jira project<select value={selectedProjectKey} onChange={e=>setSelectedProjectKey(e.target.value)}>{compatibleProjects.map(p=><option key={p.key} value={p.key}>{p.key} · {p.name}</option>)}</select></label>
+ {activeProjectNotes.map((n,i)=><p key={i}>{formatSkippedProjectNote(n)}</p>)}
+ {!!skippedProjectNotes.length&&<details open={!compatibleProjects.length}><summary>Skipped projects · {skippedProjectNotes.length}</summary>{skippedProjectNotes.map((n,i)=><p key={i}>{formatSkippedProjectNote(n)}</p>)}</details>}
+ {!compatibleProjects.length&&<><p>Choose a Jira project where you can create issues.</p><button onClick={openCreateJiraProject}>Open Jira projects</button></>}
+ <h3>Choose an incident</h3>
+ {options.map(([id,label,description])=><button key={id} disabled={seeding} className="list-row" aria-pressed={blueprint===id} onClick={()=>setBlueprint(id)}><b>{label}</b><span>{description}</span></button>)}
+ {drawing&&<p>Creates {Object.keys(drawing.snapshot.permits).length} example issues in {selectedProjectKey} · removable from More</p>}
+ <button className="primary" disabled={seeding||!selectedProject} onClick={handleLaunch}>{seeding?'Creating…':drawing?'Seed example facility':'Start blank'}</button>
+ <p role="status">{statusNote}</p></aside>
+ {drawing?<SchematicCanvas site={drawing} preview/>:<div className="blank">FEED-1 ─── o╱ o ─── BKR-1</div>}</main>
 }

@@ -21,17 +21,23 @@ export interface AppProps {
   surfaceContext: ResolvedSurfaceContext;
 }
 
-export function App({ surfaceContext }: AppProps): React.ReactElement {
+export function App(props: AppProps) {
+  return <div className="ze-surface"><Surface {...props} /></div>;
+}
+
+function Surface({ surfaceContext }: AppProps): React.ReactElement {
   const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(surfaceContext.surface !== 'automationConfig');
   const [activeAlert, setActiveAlert] = useState<BridgeAlert | null>(null);
   const [retryCountdown, setRetryCountdown] = useState<number>(0);
+  const request=useRef(0);
   const activeSiteIdRef = useRef<Id | undefined>(surfaceContext.siteId);
 
   const isAutomationSurface = surfaceContext.surface === 'automationConfig';
 
   const loadBootstrap = useCallback(
     async (explicitSiteId?: Id | null, options?: { preserveAlert?: boolean }) => {
+      const token=++request.current;
       if (explicitSiteId === null) {
         activeSiteIdRef.current = undefined;
       }
@@ -51,6 +57,7 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
         },
         { silent: isAutomationSurface },
       );
+      if(token!==request.current)return;
       if (!isAutomationSurface) {
         setLoading(false);
       }
@@ -96,7 +103,7 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
       if (alert.code === 'STALE_SNAPSHOT') {
         void loadBootstrap(undefined, { preserveAlert: true });
       } else if (
-        alert.code === 'GUARD_BLOCKED' &&
+        alert.code==='EVIDENCE_IMPLAUSIBLE' || alert.code === 'GUARD_BLOCKED' &&
         (alert.details?.eventType === 'METER_LIVE_DETECTED' ||
           alert.message.includes('METER_LIVE_DETECTED') ||
           alert.message.toUpperCase().includes('LIVE ENERGY'))
@@ -104,7 +111,7 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
         const sid = activeSiteIdRef.current;
         if (sid) {
           void callResolver('getSiteState', { siteId: sid }, { silent: true }).then((res) => {
-            if (res.ok) {
+            if (res.ok && activeSiteIdRef.current===sid) {
               handleSiteUpdated(res.data, { preserveAlert: true });
             }
           });
@@ -124,9 +131,9 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
 
   const alertBanner = activeAlert && (
     <div
-      className="ze-banner"
+      className="ze-banner ze-alert"
       data-tone={
-        activeAlert.code === 'NEEDS_AUTHENTICATION' || activeAlert.code === 'GUARD_BLOCKED'
+        activeAlert.code === 'EVIDENCE_IMPLAUSIBLE' || activeAlert.code === 'NEEDS_AUTHENTICATION' || activeAlert.code === 'GUARD_BLOCKED'
           ? 'danger'
           : activeAlert.code === 'ROVO_FALLBACK'
             ? 'discovery'
@@ -191,9 +198,7 @@ export function App({ surfaceContext }: AppProps): React.ReactElement {
     return (
       <div className="ze-surface-compact ze-col">
         {alertBanner}
-        <div className="ze-skeleton-block" />
-        <div className="ze-skeleton-block" />
-        <div className="ze-skeleton-block" />
+        <span role="status">Reading facility state…</span>
       </div>
     );
   }
