@@ -3,6 +3,8 @@ import type {
   DeviceLockSummary,
   DeviceObservation,
   Fault,
+  FaultResilienceClassification,
+  LoadRedundancyTier,
   NodeKind,
   SwitchState,
   TopologyNode,
@@ -33,7 +35,14 @@ export interface ScadaNodeVisualProps {
   feedAEnergized?: boolean;
   feedBEnergized?: boolean;
   calloutBadge?: { label: string; kind: 'isolator' | 'bleed' | 'meter' };
+  resilienceStatus?: FaultResilienceClassification;
+  loadSlaTier?: LoadRedundancyTier;
+  whatIfStepNumber?: number;
+  whatIfInteractive?: boolean;
+  arrangeMode?: boolean;
+  dragging?: boolean;
   onSelect?: (nodeId: string) => void;
+  onNodePointerDown?: (nodeId: string, event: React.PointerEvent<SVGGElement>) => void;
 }
 
 function renderSymbolInterior(
@@ -48,6 +57,8 @@ function renderSymbolInterior(
     feedAEnergized: boolean;
     feedBEnergized: boolean;
     clipId: string;
+    ratedLabel?: string;
+    isBackfeed?: boolean;
   },
 ): React.ReactNode {
   const isBreakerOpen =
@@ -100,27 +111,56 @@ function renderSymbolInterior(
           <line x1="8" y1="6.8" x2="8" y2="10.2" className="ze-sym-stroke" />
           <line x1="12" y1="5" x2="12" y2="12" className="ze-sym-stroke" strokeWidth="2.4" />
           <rect x="3" y="-13" width="16" height="8" rx="2" className="ze-sym-fill-elec" />
-          <text x="11" y="-7" textAnchor="middle" fill="#111" fontSize="6.5" fontWeight="800" fontFamily="monospace">
+          <text
+            x="11"
+            y="-7"
+            textAnchor="middle"
+            fill="var(--ze-text-inverse)"
+            fontSize="6.5"
+            fontWeight="800"
+            fontFamily="var(--ze-font-mono)"
+          >
             INV
           </text>
         </g>
       );
 
-    case 'TRANSFORMER':
+    case 'TRANSFORMER': {
+      const ratioLabel = opts.ratedLabel ? opts.ratedLabel.slice(0, 11) : undefined;
       return (
         <g>
           <path
-            d="M -11,-15 A 5,5 0 0,1 -11,-5 A 5,5 0 0,1 -11,5 A 5,5 0 0,1 -11,15"
+            d="M -12,-17 A 4.5,4.5 0 0,1 -12,-8 A 4.5,4.5 0 0,1 -12,1 A 4.5,4.5 0 0,1 -12,10"
             className="ze-sym-stroke"
           />
-          <line x1="-2.2" y1="-16" x2="-2.2" y2="16" className="ze-sym-stroke" />
-          <line x1="2.2" y1="-16" x2="2.2" y2="16" className="ze-sym-stroke" />
+          <line x1="-2.2" y1="-18" x2="-2.2" y2="11" className="ze-sym-stroke" />
+          <line x1="2.2" y1="-18" x2="2.2" y2="11" className="ze-sym-stroke" />
           <path
-            d="M 11,-15 A 5,5 0 0,0 11,-5 A 5,5 0 0,0 11,5 A 5,5 0 0,0 11,15"
+            d="M 12,-17 A 4.5,4.5 0 0,0 12,-8 A 4.5,4.5 0 0,0 12,1 A 4.5,4.5 0 0,0 12,10"
             className="ze-sym-stroke"
           />
+          {opts.isBackfeed && (
+            <g className="ze-xfmr-backfeed-indicator">
+              <line x1="18" y1="-4" x2="-18" y2="-4" stroke="var(--ze-hazard)" strokeWidth="2.4" />
+              <polyline
+                points="-13,-9 -19,-4 -13,1"
+                fill="none"
+                stroke="var(--ze-hazard)"
+                strokeWidth="2.4"
+              />
+            </g>
+          )}
+          <text
+            x="0"
+            y="20"
+            textAnchor="middle"
+            className={opts.isBackfeed ? 'ze-sym-text-hazard' : 'ze-sym-text'}
+          >
+            {opts.isBackfeed ? 'STEP-UP!' : ratioLabel ?? 'XFMR'}
+          </text>
         </g>
       );
+    }
 
     case 'BUS':
       return (
@@ -241,10 +281,30 @@ function renderSymbolInterior(
             rx="2"
             className={opts.feedBEnergized ? 'ze-sym-fill-verified' : 'ze-sym-fill-dead'}
           />
-          <text x="-11" y="-4" textAnchor="middle" fill="#FFF" fontSize="8" fontWeight="800" fontFamily="monospace">
+          <text
+            x="-11"
+            y="-4"
+            textAnchor="middle"
+            className="ze-rack-feed-text"
+            data-energized={opts.feedAEnergized ? 'true' : 'false'}
+            fill={opts.feedAEnergized ? 'var(--ze-text-inverse)' : 'var(--ze-text)'}
+            fontSize="8"
+            fontWeight="800"
+            fontFamily="var(--ze-font-mono)"
+          >
             A
           </text>
-          <text x="11" y="-4" textAnchor="middle" fill="#FFF" fontSize="8" fontWeight="800" fontFamily="monospace">
+          <text
+            x="11"
+            y="-4"
+            textAnchor="middle"
+            className="ze-rack-feed-text"
+            data-energized={opts.feedBEnergized ? 'true' : 'false'}
+            fill={opts.feedBEnergized ? 'var(--ze-text-inverse)' : 'var(--ze-text)'}
+            fontSize="8"
+            fontWeight="800"
+            fontFamily="var(--ze-font-mono)"
+          >
             B
           </text>
           <text x="-11" y="11" textAnchor="middle" className="ze-sym-text">
@@ -577,7 +637,14 @@ export function ScadaNodeGlyph({
   feedAEnergized = false,
   feedBEnergized = false,
   calloutBadge,
+  resilienceStatus,
+  loadSlaTier,
+  whatIfStepNumber,
+  whatIfInteractive = false,
+  arrangeMode = false,
+  dragging = false,
   onSelect,
+  onNodePointerDown,
 }: ScadaNodeVisualProps): React.ReactElement {
   const position: SwitchState =
     observation?.position ??
@@ -590,6 +657,37 @@ export function ScadaNodeGlyph({
       ? residualPressureText
       : node.ratedLabel ?? node.kind;
 
+  const isControlCircuitTrap = Boolean(
+    node.device &&
+      !node.device.approvedIsolationDevice &&
+      node.kind !== 'CHECK_VALVE' &&
+      node.kind !== 'BLEED_VALVE',
+  );
+
+  const slaBadgeMeta =
+    loadSlaTier === '2N_FULL'
+      ? {
+          label: '2N FULL',
+          fill: 'var(--ze-verified-bg)',
+          stroke: 'var(--ze-verified)',
+          textFill: 'var(--ze-verified)',
+        }
+      : loadSlaTier === 'N_DEGRADED'
+        ? {
+            label: 'N DEGRADED',
+            fill: 'var(--ze-residual-bg)',
+            stroke: 'var(--ze-residual-stroke)',
+            textFill: 'var(--ze-residual)',
+          }
+        : loadSlaTier === '0N_BLACKOUT'
+          ? {
+              label: '0N BLACKOUT',
+              fill: 'var(--ze-hazard-bg)',
+              stroke: 'var(--ze-hazard)',
+              textFill: 'var(--ze-hazard)',
+            }
+          : null;
+
   return (
     <g
       className="ze-node-group"
@@ -599,6 +697,15 @@ export function ScadaNodeGlyph({
       data-energy={verifiedZeroEnergy ? 'verified' : energyVisual}
       data-selected={selected ? 'true' : 'false'}
       data-locked={lockSummary && lockSummary.lockCount > 0 ? 'true' : 'false'}
+      data-resilience={resilienceStatus}
+      data-whatif-interactive={whatIfInteractive && node.device ? 'true' : undefined}
+      data-arrange-mode={arrangeMode ? 'true' : undefined}
+      data-dragging={dragging ? 'true' : undefined}
+      onPointerDown={(e) => {
+        if (onNodePointerDown) {
+          onNodePointerDown(node.id, e);
+        }
+      }}
       onClick={(e) => {
         e.stopPropagation();
         onSelect?.(node.id);
@@ -606,6 +713,53 @@ export function ScadaNodeGlyph({
     >
       {/* 64x64 local frame hit area */}
       <rect x="-32" y="-32" width="64" height="64" rx="9" className="ze-node-hit" />
+
+      {/* N-1 Fault Resilience Heatmap Halo */}
+      {resilienceStatus === 'SINGLE_POINT_SAFETY_BREACH' && (
+        <rect
+          x="-37"
+          y="-35"
+          width="74"
+          height="66"
+          rx="12"
+          className="ze-resilience-halo"
+          data-classification="SINGLE_POINT_SAFETY_BREACH"
+          fill="none"
+          stroke="var(--ze-hazard)"
+          strokeWidth="3"
+          strokeDasharray="6 3"
+        />
+      )}
+      {(resilienceStatus === 'SPOF_LOAD_BLACKOUT' ||
+        resilienceStatus === 'DEGRADED_REDUNDANCY') && (
+        <rect
+          x="-37"
+          y="-35"
+          width="74"
+          height="66"
+          rx="12"
+          className="ze-resilience-halo"
+          data-classification={resilienceStatus}
+          fill="none"
+          stroke="var(--ze-residual-stroke)"
+          strokeWidth="2.5"
+          strokeDasharray="5 3"
+        />
+      )}
+      {resilienceStatus === 'DEFENSE_IN_DEPTH_OK' && (
+        <rect
+          x="-35"
+          y="-33"
+          width="70"
+          height="62"
+          rx="11"
+          className="ze-resilience-halo"
+          data-classification="DEFENSE_IN_DEPTH_OK"
+          fill="none"
+          stroke="var(--ze-verified)"
+          strokeWidth="1.8"
+        />
+      )}
 
       {/* Outer verified double-ring */}
       {verifiedZeroEnergy && (
@@ -637,6 +791,8 @@ export function ScadaNodeGlyph({
         feedAEnergized,
         feedBEnergized,
         clipId: `ze-acc-clip-${node.id}`,
+        ratedLabel: node.ratedLabel,
+        isBackfeed: energyVisual === 'backfeed',
       })}
 
       {/* Bottom Monospace Equipment Nameplate */}
@@ -654,6 +810,194 @@ export function ScadaNodeGlyph({
         <g transform="translate(0 28)">
           <text x="0" y="9" className="ze-nameplate-text">
             {node.id}
+          </text>
+        </g>
+      )}
+
+      {/* Tier III/IV Load Redundancy SLA Pill (2N FULL / N DEGRADED / 0N BLACKOUT) */}
+      {slaBadgeMeta && (
+        <g
+          transform="translate(0 53)"
+          className="ze-load-sla-pill"
+          data-tier={loadSlaTier}
+          data-testid={`load-sla-${node.id}`}
+        >
+          <rect
+            x="-36"
+            y="0"
+            width="72"
+            height="14"
+            rx="3.5"
+            fill={slaBadgeMeta.fill}
+            stroke={slaBadgeMeta.stroke}
+            strokeWidth="1.2"
+          />
+          <text
+            x="0"
+            y="10"
+            textAnchor="middle"
+            fill={slaBadgeMeta.textFill}
+            fontFamily="var(--ze-font-mono)"
+            fontSize="7.8"
+            fontWeight="800"
+          >
+            {slaBadgeMeta.label}
+          </text>
+        </g>
+      )}
+
+      {/* Unapproved Control-Circuit Trap Badge (OSHA 1910.147(b) Non-Isolating Device) */}
+      {isControlCircuitTrap && !slaBadgeMeta && (
+        <g
+          transform="translate(0 53)"
+          className="ze-non-isolating-badge"
+          data-testid={`non-isolating-badge-${node.id}`}
+        >
+          <title>Non-isolating control circuit — rejected by OSHA 1910.147(b) Min-Cut</title>
+          <rect
+            x="-38"
+            y="0"
+            width="76"
+            height="14"
+            rx="3.5"
+            fill="var(--ze-residual-bg)"
+            stroke="var(--ze-residual-stroke)"
+            strokeWidth="1.3"
+          />
+          <text
+            x="0"
+            y="10"
+            textAnchor="middle"
+            fill="var(--ze-residual)"
+            fontFamily="var(--ze-font-mono)"
+            fontSize="7.5"
+            fontWeight="800"
+          >
+            CTRL ONLY
+          </text>
+        </g>
+      )}
+
+      {/* N-1 Fault Resilience Classification Tag */}
+      {resilienceStatus === 'SINGLE_POINT_SAFETY_BREACH' && (
+        <g
+          transform="translate(0 -42)"
+          className="ze-resilience-tag"
+          data-classification="SINGLE_POINT_SAFETY_BREACH"
+          data-testid={`resilience-tag-${node.id}`}
+        >
+          <rect
+            x="-18"
+            y="0"
+            width="36"
+            height="14"
+            rx="3.5"
+            fill="var(--ze-hazard)"
+            stroke="var(--ze-bg-panel)"
+            strokeWidth="1.2"
+          />
+          <text
+            x="0"
+            y="10"
+            textAnchor="middle"
+            fill="var(--ze-text-inverse)"
+            fontFamily="var(--ze-font-mono)"
+            fontSize="8.5"
+            fontWeight="800"
+          >
+            N-1!
+          </text>
+        </g>
+      )}
+      {(resilienceStatus === 'SPOF_LOAD_BLACKOUT' ||
+        resilienceStatus === 'DEGRADED_REDUNDANCY') && (
+        <g
+          transform="translate(0 -42)"
+          className="ze-resilience-tag"
+          data-classification={resilienceStatus}
+          data-testid={`resilience-tag-${node.id}`}
+        >
+          <rect
+            x="-20"
+            y="0"
+            width="40"
+            height="14"
+            rx="3.5"
+            fill="var(--ze-residual-bg)"
+            stroke="var(--ze-residual-stroke)"
+            strokeWidth="1.3"
+          />
+          <text
+            x="0"
+            y="10"
+            textAnchor="middle"
+            fill="var(--ze-residual)"
+            fontFamily="var(--ze-font-mono)"
+            fontSize="8"
+            fontWeight="800"
+          >
+            {resilienceStatus === 'SPOF_LOAD_BLACKOUT' ? 'SPOF' : '2N→N'}
+          </text>
+        </g>
+      )}
+      {resilienceStatus === 'DEFENSE_IN_DEPTH_OK' && (
+        <g
+          transform="translate(0 -42)"
+          className="ze-resilience-tag"
+          data-classification="DEFENSE_IN_DEPTH_OK"
+          data-testid={`resilience-tag-${node.id}`}
+        >
+          <rect
+            x="-20"
+            y="0"
+            width="40"
+            height="14"
+            rx="3.5"
+            fill="var(--ze-verified-bg)"
+            stroke="var(--ze-verified)"
+            strokeWidth="1.2"
+          />
+          <text
+            x="0"
+            y="10"
+            textAnchor="middle"
+            fill="var(--ze-verified)"
+            fontFamily="var(--ze-font-mono)"
+            fontSize="8"
+            fontWeight="800"
+          >
+            N-1 ✓
+          </text>
+        </g>
+      )}
+
+      {/* What-If Queued Multi-Step Switch Pill */}
+      {whatIfStepNumber !== undefined && whatIfStepNumber > 0 && (
+        <g
+          transform={calloutBadge ? 'translate(-40 -46)' : 'translate(-35 -31)'}
+          className="ze-whatif-step-pill"
+          data-testid={`whatif-step-${node.id}`}
+        >
+          <rect
+            x="0"
+            y="0"
+            width="38"
+            height="15"
+            rx="3.5"
+            fill="var(--ze-brand)"
+            stroke="var(--ze-bg-panel)"
+            strokeWidth="1.3"
+          />
+          <text
+            x="19"
+            y="10.5"
+            textAnchor="middle"
+            fill="var(--ze-text-inverse)"
+            fontFamily="var(--ze-font-mono)"
+            fontSize="8"
+            fontWeight="800"
+          >
+            STEP {whatIfStepNumber}
           </text>
         </g>
       )}

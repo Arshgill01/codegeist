@@ -1,15 +1,20 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   Carrier,
+  FaultResilienceClassification,
   Id,
   IsolationPlan,
+  LayoutCoord,
+  LoadRedundancyTier,
+  ResilienceReport,
   SimulationResult,
+  SwitchAction,
   TopologyEdge,
   TopologyNode,
   Witness,
 } from '../../../../src/domain/zeroenergy/types';
 import type { SiteViewPayload } from '../../../../src/handlers/resolverContract';
-import { isExactZeroReading } from '../mockData';
+import { isExactZeroReading } from '../utils/cryptoAndFormat';
 import {
   ScadaNodeGlyph,
   ZoneBoundaryFrame,
@@ -17,6 +22,14 @@ import {
 } from './scadaSymbols';
 
 const CIRCLED_NUMERALS = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨'];
+const CAD_GRID_SNAP_PX = 10;
+
+const RESILIENCE_SEVERITY_RANK: Record<FaultResilienceClassification, number> = {
+  SINGLE_POINT_SAFETY_BREACH: 0,
+  SPOF_LOAD_BLACKOUT: 1,
+  DEGRADED_REDUNDANCY: 2,
+  DEFENSE_IN_DEPTH_OK: 3,
+};
 
 function isElectricalCarrier(carrier: Carrier): boolean {
   return carrier === 'ELECTRICAL_480V' || carrier === 'ELECTRICAL_DC';
@@ -174,6 +187,15 @@ export interface SchematicCanvasProps {
   onQuickSimulateTb1?: () => void;
   miniFocusNodeId?: Id;
   miniIncludeNodeIds?: Id[];
+  whatIfInteractive?: boolean;
+  queuedSwitchActions?: SwitchAction[];
+  onCanvasToggleDevice?: (deviceId: Id) => void;
+  arrangeMode?: boolean;
+  onToggleArrangeMode?: () => void;
+  onNodeDragEnd?: (nodeId: Id, coord: LayoutCoord) => void;
+  resilienceReport?: ResilienceReport | null;
+  highlightedWitness?: Witness | null;
+  replayActive?: boolean;
 }
 
 export function SchematicCanvas({
@@ -186,6 +208,15 @@ export function SchematicCanvas({
   onQuickSimulateTb1,
   miniFocusNodeId,
   miniIncludeNodeIds,
+  whatIfInteractive = false,
+  queuedSwitchActions,
+  onCanvasToggleDevice,
+  arrangeMode = false,
+  onToggleArrangeMode,
+  onNodeDragEnd,
+  resilienceReport,
+  highlightedWitness,
+  replayActive = false,
 }: SchematicCanvasProps): React.ReactElement {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const dragRef = useRef<{ active: boolean; startX: number; startY: number; origX: number; origY: number }>({
@@ -195,15 +226,57 @@ export function SchematicCanvas({
     origX: 0,
     origY: 0,
   });
+  const nodeDragRef = useRef<{
+    active: boolean;
+    nodeId: Id;
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+    lastX: number;
+    lastY: number;
+    moved: boolean;
+  }>({
+    active: false,
+    nodeId: '',
+    pointerId: -1,
+    startClientX: 0,
+    startClientY: 0,
+    origX: 0,
+    origY: 0,
+    lastX: 0,
+    lastY: 0,
+    moved: false,
+  });
+  const suppressClickNodeRef = useRef<Id | null>(null);
 
   const { snapshot, observedReachability, permitEvaluations, deviceLocks, simopsPlan } = site;
   const { topology } = snapshot;
 
-  // Filter nodes & edges when in mini 2-hop focused mode (IssuePanel / CommandModal)
-  const { visibleNodes, visibleEdges, visibleZones } = useMemo(() => {
+  const [draftCoords, setDraftCoords] = useState<Record<Id, LayoutCoord>>({});
+  const [draggingNodeId, setDraggingNodeId] = useState<Id | null>(null);
+
+  // Clear optimistic drag overrides when snapshot updates or topology switches
+  useEffect(() => {
+    setDraftCoords({});
+    setDraggingNodeId(null);
+  }, [topology.id, snapshot.stamp]);
+
+  // Apply live 60fps drag coordinates to nodes so connected conduits reroute smoothly
+  const effectiveNodes = useMemo(() => {
+    const keys = Object.keys(draftCoords);
+    if (keys.length === 0) return topology.nodes;
+    return topology.nodes.map((n) =>
+      draftCoords[n.id] ? { ...n, layout: draftCoords[n.id] } : n,
+    );
+  }, [topology.nodes, draftCoords]);
+
+  // Base visible subset (used for auto-fit on topology switch without jumping during drags)
+  const { baseVisibleNodes, visibleEdges, visibleZones } = useMemo(() => {
     if (!miniFocusNodeId) {
       return {
-        visibleNodes: topology.nodes,
+        baseVisibleNodes: topology.nodes,
         visibleEdges: topology.edges,
         visibleZones: topology.zones,
       };
@@ -230,20 +303,27 @@ export function SchematicCanvas({
     const nodes = topology.nodes.filter((n) => keep.has(n.id));
     const edges = topology.edges.filter((e) => keep.has(e.from.nodeId) && keep.has(e.to.nodeId));
     return {
-      visibleNodes: nodes,
+      baseVisibleNodes: nodes,
       visibleEdges: edges,
       visibleZones: [],
     };
   }, [topology, miniFocusNodeId, miniIncludeNodeIds]);
 
+  const visibleNodes = useMemo(() => {
+    if (Object.keys(draftCoords).length === 0) return baseVisibleNodes;
+    return baseVisibleNodes.map((n) =>
+      draftCoords[n.id] ? { ...n, layout: draftCoords[n.id] } : n,
+    );
+  }, [baseVisibleNodes, draftCoords]);
+
   const initialFit = useMemo(
     () =>
-      computeSchematicFitTransform(visibleNodes, visibleZones, {
+      computeSchematicFitTransform(baseVisibleNodes, visibleZones, {
         viewW: miniFocusNodeId ? 540 : 880,
         viewH: miniFocusNodeId ? 185 : 560,
         isMini: Boolean(miniFocusNodeId),
       }),
-    [visibleNodes, visibleZones, miniFocusNodeId],
+    [baseVisibleNodes, visibleZones, miniFocusNodeId],
   );
 
   const [zoom, setZoom] = useState<number>(initialFit.zoom);
@@ -251,34 +331,45 @@ export function SchematicCanvas({
 
   const nodeById = useMemo(() => {
     const map = new Map<Id, TopologyNode>();
-    for (const n of topology.nodes) map.set(n.id, n);
+    for (const n of effectiveNodes) map.set(n.id, n);
     return map;
-  }, [topology.nodes]);
+  }, [effectiveNodes]);
+
+  const fitToBoundsForNodes = useCallback(
+    (targetNodes: TopologyNode[]) => {
+      if (targetNodes.length === 0) return;
+      const svgEl = svgRef.current;
+      const viewW = svgEl?.clientWidth || (miniFocusNodeId ? 540 : 880);
+      const viewH = svgEl?.clientHeight || (miniFocusNodeId ? 185 : 560);
+      const fit = computeSchematicFitTransform(targetNodes, visibleZones, {
+        viewW,
+        viewH,
+        isMini: Boolean(miniFocusNodeId),
+      });
+      setZoom(fit.zoom);
+      setPan(fit.pan);
+    },
+    [visibleZones, miniFocusNodeId],
+  );
 
   const fitToBounds = useCallback(() => {
-    if (visibleNodes.length === 0) return;
-    const svgEl = svgRef.current;
-    const viewW = svgEl?.clientWidth || (miniFocusNodeId ? 540 : 880);
-    const viewH = svgEl?.clientHeight || (miniFocusNodeId ? 185 : 560);
-    const fit = computeSchematicFitTransform(visibleNodes, visibleZones, {
-      viewW,
-      viewH,
-      isMini: Boolean(miniFocusNodeId),
-    });
-    setZoom(fit.zoom);
-    setPan(fit.pan);
-  }, [visibleNodes, visibleZones, miniFocusNodeId]);
+    fitToBoundsForNodes(visibleNodes);
+  }, [fitToBoundsForNodes, visibleNodes]);
+
+  const fitToBaseBounds = useCallback(() => {
+    fitToBoundsForNodes(baseVisibleNodes);
+  }, [fitToBoundsForNodes, baseVisibleNodes]);
 
   useEffect(() => {
-    fitToBounds();
+    fitToBaseBounds();
     const timer = setTimeout(() => {
-      fitToBounds();
+      fitToBaseBounds();
     }, 20);
     const svgEl = svgRef.current;
     let observer: ResizeObserver | undefined;
     if (miniFocusNodeId && svgEl && typeof ResizeObserver !== 'undefined') {
       observer = new ResizeObserver(() => {
-        fitToBounds();
+        fitToBaseBounds();
       });
       observer.observe(svgEl);
     }
@@ -286,7 +377,7 @@ export function SchematicCanvas({
       clearTimeout(timer);
       observer?.disconnect();
     };
-  }, [topology.id, miniFocusNodeId, fitToBounds]);
+  }, [topology.id, miniFocusNodeId, fitToBaseBounds]);
 
   // Keyboard shortcuts (F = Fit, +/- = Zoom, Esc = clear simulation) in full Studio canvas
   useEffect(() => {
@@ -319,8 +410,9 @@ export function SchematicCanvas({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [miniFocusNodeId, fitToBounds, onClearSimulation]);
 
-  // Active witness extraction (from What-If Simulation or Min-Cut CANNOT_ISOLATE)
+  // Active witness extraction (N-1 highlighted witness > What-If Simulation > Min-Cut CANNOT_ISOLATE)
   const primaryWitness: Witness | undefined = useMemo(() => {
+    if (highlightedWitness) return highlightedWitness;
     const simWitness = selectPrimarySimulationWitness(simulation, selectedNodeId);
     if (simWitness) return simWitness;
     if (isolationPlan && isolationPlan.blockingWitnesses.length > 0) {
@@ -335,7 +427,47 @@ export function SchematicCanvas({
       );
     }
     return undefined;
-  }, [simulation, isolationPlan, selectedNodeId]);
+  }, [highlightedWitness, simulation, isolationPlan, selectedNodeId]);
+
+  // N-1 Fault Resilience classifications & Load SLA tiers
+  const { resilienceStatusMap, loadSlaMap } = useMemo(() => {
+    const statusMap = new Map<Id, FaultResilienceClassification>();
+    const slaMap = new Map<Id, LoadRedundancyTier>();
+    if (!resilienceReport) {
+      return { resilienceStatusMap: statusMap, loadSlaMap: slaMap };
+    }
+    for (const impact of resilienceReport.deviceImpacts) {
+      const existing = statusMap.get(impact.deviceId);
+      if (
+        !existing ||
+        RESILIENCE_SEVERITY_RANK[impact.classification] < RESILIENCE_SEVERITY_RANK[existing]
+      ) {
+        statusMap.set(impact.deviceId, impact.classification);
+      }
+    }
+    for (const load of resilienceReport.loadSlaStatuses) {
+      slaMap.set(load.loadNodeId, load.tier);
+    }
+    return { resilienceStatusMap: statusMap, loadSlaMap: slaMap };
+  }, [resilienceReport]);
+
+  // Queued What-If multi-step action indices (STEP 1, STEP 2, ...)
+  const whatIfStepMap = useMemo(() => {
+    const map = new Map<Id, number>();
+    const actions =
+      queuedSwitchActions && queuedSwitchActions.length > 0
+        ? queuedSwitchActions
+        : whatIfInteractive
+          ? simulation?.requestedActions
+          : undefined;
+    if (!actions) return map;
+    actions.forEach((act, idx) => {
+      if (!map.has(act.deviceId)) {
+        map.set(act.deviceId, idx + 1);
+      }
+    });
+    return map;
+  }, [queuedSwitchActions, whatIfInteractive, simulation]);
 
   // Map witness edges & numbered hop medallions
   const { witnessEdgeIds, witnessNodeIds, hopMedallions } = useMemo(() => {
@@ -507,6 +639,61 @@ export function SchematicCanvas({
     });
   };
 
+  const handleNodePointerDown = useCallback(
+    (nodeId: Id, e: React.PointerEvent<SVGGElement>) => {
+      if (!arrangeMode || miniFocusNodeId || replayActive || e.button !== 0) return;
+      const node = nodeById.get(nodeId);
+      if (!node) return;
+      e.stopPropagation();
+      nodeDragRef.current = {
+        active: true,
+        nodeId,
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        origX: node.layout.x,
+        origY: node.layout.y,
+        lastX: node.layout.x,
+        lastY: node.layout.y,
+        moved: false,
+      };
+      setDraggingNodeId(nodeId);
+      svgRef.current?.setPointerCapture(e.pointerId);
+    },
+    [arrangeMode, miniFocusNodeId, replayActive, nodeById],
+  );
+
+  const handleNodeSelect = useCallback(
+    (nodeId: Id) => {
+      if (suppressClickNodeRef.current === nodeId) {
+        suppressClickNodeRef.current = null;
+        return;
+      }
+      onSelectNode?.(nodeId);
+      if (
+        whatIfInteractive &&
+        !arrangeMode &&
+        !replayActive &&
+        !miniFocusNodeId &&
+        onCanvasToggleDevice
+      ) {
+        const node = nodeById.get(nodeId);
+        if (node?.device && node.kind !== 'CHECK_VALVE') {
+          onCanvasToggleDevice(nodeId);
+        }
+      }
+    },
+    [
+      onSelectNode,
+      whatIfInteractive,
+      arrangeMode,
+      replayActive,
+      miniFocusNodeId,
+      onCanvasToggleDevice,
+      nodeById,
+    ],
+  );
+
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     if (e.button !== 0) return;
     const target = e.target as Element;
@@ -522,6 +709,29 @@ export function SchematicCanvas({
   };
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (nodeDragRef.current.active) {
+      const drag = nodeDragRef.current;
+      const rawDx = e.clientX - drag.startClientX;
+      const rawDy = e.clientY - drag.startClientY;
+      if (!drag.moved && Math.hypot(rawDx, rawDy) > 3) {
+        drag.moved = true;
+      }
+      const snappedX =
+        Math.round((drag.origX + rawDx / zoom) / CAD_GRID_SNAP_PX) * CAD_GRID_SNAP_PX;
+      const snappedY =
+        Math.round((drag.origY + rawDy / zoom) / CAD_GRID_SNAP_PX) * CAD_GRID_SNAP_PX;
+      if (snappedX !== drag.lastX || snappedY !== drag.lastY) {
+        drag.lastX = snappedX;
+        drag.lastY = snappedY;
+        const draggedId = drag.nodeId;
+        setDraftCoords((prev) => ({
+          ...prev,
+          [draggedId]: { x: snappedX, y: snappedY },
+        }));
+      }
+      return;
+    }
+
     if (!dragRef.current.active) return;
     const dx = e.clientX - dragRef.current.startX;
     const dy = e.clientY - dragRef.current.startY;
@@ -531,7 +741,26 @@ export function SchematicCanvas({
     });
   };
 
-  const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+  const finishPointerDrag = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (nodeDragRef.current.active) {
+      const drag = nodeDragRef.current;
+      nodeDragRef.current.active = false;
+      setDraggingNodeId(null);
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      if (drag.moved) {
+        suppressClickNodeRef.current = drag.nodeId;
+        window.setTimeout(() => {
+          if (suppressClickNodeRef.current === drag.nodeId) {
+            suppressClickNodeRef.current = null;
+          }
+        }, 120);
+        onNodeDragEnd?.(drag.nodeId, { x: drag.lastX, y: drag.lastY });
+      }
+      return;
+    }
+
     if (!dragRef.current.active) return;
     dragRef.current.active = false;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
@@ -543,9 +772,7 @@ export function SchematicCanvas({
     const touchesLatchedResidual = topology.residuals.some(
       (r) =>
         unresolvedResidualSet.has(r.id) &&
-        (edge.from.nodeId === r.reservoir.nodeId ||
-          edge.to.nodeId === r.reservoir.nodeId ||
-          edge.type === 'STORED_RESIDUAL'),
+        (edge.from.nodeId === r.reservoir.nodeId || edge.to.nodeId === r.reservoir.nodeId),
     );
     if (touchesLatchedResidual) return 'residual';
     if (!energizedEdgeSet.has(edge.id)) return 'dead';
@@ -615,6 +842,16 @@ export function SchematicCanvas({
       else if (hasFluid) energyVisual = 'fluid';
     }
 
+    // Tier III/IV Load SLA tier (from ResilienceReport or live dual-feed ports on RACK_LOAD)
+    let loadSlaTier: LoadRedundancyTier | undefined = miniFocusNodeId
+      ? undefined
+      : loadSlaMap.get(node.id);
+    if (!miniFocusNodeId && !loadSlaTier && node.kind === 'RACK_LOAD') {
+      const activeFeeds = (feedAEnergized ? 1 : 0) + (feedBEnergized ? 1 : 0);
+      loadSlaTier =
+        activeFeeds >= 2 ? '2N_FULL' : activeFeeds === 1 ? 'N_DEGRADED' : '0N_BLACKOUT';
+    }
+
     return {
       observation: obs,
       lockSummary,
@@ -628,6 +865,12 @@ export function SchematicCanvas({
       feedAEnergized,
       feedBEnergized,
       calloutBadge: calloutMap.get(node.id),
+      resilienceStatus: miniFocusNodeId ? undefined : resilienceStatusMap.get(node.id),
+      loadSlaTier,
+      whatIfStepNumber: whatIfStepMap.get(node.id),
+      whatIfInteractive: whatIfInteractive && !arrangeMode && !replayActive && !miniFocusNodeId,
+      arrangeMode: arrangeMode && !replayActive && !miniFocusNodeId,
+      dragging: draggingNodeId === node.id,
     };
   };
 
@@ -635,10 +878,14 @@ export function SchematicCanvas({
     <svg
       ref={svgRef}
       className={miniFocusNodeId ? 'ze-mini-schematic-svg' : 'ze-schematic-svg'}
+      data-arrange-mode={arrangeMode && !replayActive ? 'true' : 'false'}
+      data-whatif-interactive={whatIfInteractive && !arrangeMode && !replayActive ? 'true' : 'false'}
+      data-replay-active={replayActive ? 'true' : 'false'}
       onWheel={handleWheel}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
+      onPointerUp={finishPointerDrag}
+      onPointerCancel={finishPointerDrag}
       role="img"
       aria-label={`ZeroEnergy SCADA Schematic for ${topology.name}`}
     >
@@ -739,7 +986,8 @@ export function SchematicCanvas({
               key={node.id}
               node={node}
               selected={selectedNodeId === node.id}
-              onSelect={onSelectNode}
+              onSelect={handleNodeSelect}
+              onNodePointerDown={arrangeMode && !replayActive ? handleNodePointerDown : undefined}
               {...props}
             />
           );
@@ -767,14 +1015,44 @@ export function SchematicCanvas({
   }
 
   return (
-    <div className="ze-canvas-stage">
+    <div
+      className="ze-canvas-stage"
+      data-replay={replayActive ? 'true' : 'false'}
+      data-arrange={arrangeMode ? 'true' : 'false'}
+    >
       <div className="ze-canvas-toolbar">
         <div className="ze-canvas-toolbar-group">
           <span className="ze-pill" data-tone={topology.verified ? 'verified' : 'warning'}>
             {topology.verified ? 'TOPOLOGY VERIFIED' : 'UNVERIFIED TOPOLOGY'}
           </span>
           <span className="ze-mono">{topology.nodes.length} Nodes · {topology.edges.length} Conduits</span>
-          {onQuickSimulateTb1 && topology.nodes.some((n) => n.id === 'TB-1') && (
+          {replayActive && (
+            <span className="ze-pill" data-tone="rovo" data-testid="canvas-replay-pill">
+              ⏱ REPLAY FRAME (READ-ONLY)
+            </span>
+          )}
+          {whatIfInteractive && !arrangeMode && !replayActive && (
+            <span className="ze-pill" data-tone="warning" data-testid="canvas-whatif-interactive-pill">
+              🧪 CLICK SWITCHES ON CANVAS
+            </span>
+          )}
+          {arrangeMode && !replayActive && (
+            <span className="ze-pill" data-tone="fluid" data-testid="canvas-arrange-pill">
+              ✥ DRAG NODES (10px SNAP)
+            </span>
+          )}
+          {onToggleArrangeMode && !replayActive && (
+            <button
+              type="button"
+              className="ze-btn ze-btn-sm"
+              data-variant={arrangeMode ? 'primary' : 'default'}
+              data-testid="canvas-arrange-toggle"
+              onClick={onToggleArrangeMode}
+            >
+              {arrangeMode ? '✓ Done Arranging' : '✥ Arrange Layout'}
+            </button>
+          )}
+          {onQuickSimulateTb1 && !replayActive && topology.nodes.some((n) => n.id === 'TB-1') && (
             <button
               type="button"
               className="ze-btn ze-btn-sm"
@@ -847,6 +1125,11 @@ export function SchematicCanvas({
         <span className="ze-legend-item">
           <span className="ze-pill" data-tone="rovo">GROUP LOCKBOX</span>
         </span>
+        {resilienceReport && (
+          <span className="ze-legend-item">
+            <span className="ze-pill" data-tone="danger">N-1! SPOF</span>
+          </span>
+        )}
       </div>
     </div>
   );
