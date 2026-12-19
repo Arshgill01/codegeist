@@ -22,14 +22,14 @@ export function TimeRail({site,ledger,time,change,expanded,expand,preview}:{site
  const finishLabel=preview?`Recorded ${recorded} → Preview ${finish(preview.after,clock)}`:plan.before.length?'Finish '+recorded:recorded;
  return <footer className="time">
  <div className="axis">
- <div><button aria-expanded={expanded==='ledger'} onClick={()=>expand(expanded==='ledger'?undefined:'ledger')}>Ledger · {n}<span>SHA-256</span></button>
+ <div><button className="drawer-pill" aria-expanded={expanded==='ledger'} onClick={()=>expand(expanded==='ledger'?undefined:'ledger')}><b>Ledger · {n} <i className="chevron" aria-hidden="true">{expanded==='ledger'?'▼':'▲'}</i></b><span>SHA-256</span></button>
  <div className="track"><small>{n===1?'#1 · genesis':n?<>{'#1'}<span>#{seq}</span></>:'No events'}</small>
  <svg ref={ref} viewBox={`0 0 ${width} 20`}><path d={`M8 10H${width-8}`} stroke="var(--ze-rule)"/>
  {Array.from({length:count},(_,i)=><circle key={i} cx={bead(i/Math.max(count-1,1))} cy="10" r="3" fill="var(--ze-ink)"/>)}
  {n>0&&<path transform={`translate(${bead((seq-1)/Math.max(n-1,1))} 10)`} d="M0 -5L5 0 0 5 -5 0Z" fill="var(--ze-focus)"/>}</svg>
  <input type="range" aria-label="Ledger block" min="1" max={Math.max(n,1)} value={seq||1} disabled={!n} onChange={e=>change({sequence:+e.target.value})} onClick={e=>change({sequence:+e.currentTarget.value})}/></div></div>
  <button className="now" aria-pressed={!time} onClick={()=>{expand(undefined);change(undefined)}}>NOW</button>
- <div><button aria-expanded={expanded==='schedule'} onClick={()=>expand(expanded==='schedule'?undefined:'schedule')}>SIMOPS · {conflicts.length}<span>{conflicts.length===1?'conflict':'conflicts'}</span></button>
+ <div><button className="drawer-pill" data-alert={conflicts.length>0||undefined} aria-expanded={expanded==='schedule'} onClick={()=>expand(expanded==='schedule'?undefined:'schedule')}><b>SIMOPS · {conflicts.length} <i className="chevron" aria-hidden="true">{expanded==='schedule'?'▼':'▲'}</i></b><span>{conflicts.length===1?'conflict':'conflicts'}</span></button>
  <div className="track schedule-track"><small>{!preview&&<span>{clock(start)}–{clock(end)}</span>}{finishLabel}</small>
  <svg ref={plot} viewBox={`0 0 ${W} 20`}><path d={`M${x(start)} 10H${x(end)}`} stroke="var(--ze-rule)"/>{plan.before.map(a=><rect key={a.permitId} x={x(a.startMinute)} width={x(a.endMinute)-x(a.startMinute)} y={preview?2:6} height={preview?6:8} fill="var(--ze-idle)"/>)}
  {preview?.after.map(a=><rect key={a.permitId} x={x(a.startMinute)} width={x(a.endMinute)-x(a.startMinute)} y="12" height="6" fill="none" stroke="var(--ze-focus)"/>)}

@@ -64,6 +64,9 @@ let cachedBridgePromise: Promise<BridgeModule> | null = null;
 let cachedMockModulePromise: Promise<typeof import('./mockData')> | null = null;
 
 async function loadMockInvoke(): Promise<(typeof import('./mockData'))['mockInvoke']> {
+  if (inForgeIframe) {
+    throw new Error('Standalone mockData runtime is disabled inside Forge Custom UI.');
+  }
   if (!cachedMockModulePromise) {
     cachedMockModulePromise = import('./mockData');
   }
@@ -413,14 +416,14 @@ export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
 
 let readOnly=false;
 export function setStudioReadOnly(value:boolean){readOnly=value}
-const reads=new Set<ResolverMethodName>(['getBootstrap','getSiteState','getSiteHeadStatus','getReplayFrame','getAuditLedger','analyzeN1Resilience','generateSwitchingRunbook','computeMinCut','simulateSwitch','searchJiraIssues','exportTopology','inspectAuditForensics']);
+const reads=new Set<string>(['getBootstrap','getSiteState','getSiteHeadStatus','getReplayFrame','getAuditLedger','analyzeN1Resilience','generateSwitchingRunbook','computeMinCut','simulateSwitch','searchJiraIssues','exportTopology','inspectAuditForensics','listCompatibleProjects','testMcpTool','auditProposedMopSequence']);
 
 export async function callResolver<M extends ResolverMethodName>(
   method: M,
   req: ResolverMethodMap[M]['req'],
   options?: { silent?: boolean },
 ): Promise<ResolverResponse<ResolverMethodMap[M]['res']>> {
-  if(readOnly&&!reads.has(method)&&!(method==='optimizeSimops'&&'commit' in req&&req.commit===false)){
+  if(readOnly&&!reads.has(String(method))&&!(method==='optimizeSimops'&&'commit' in req&&req.commit===false)){
     return {ok:false,code:'GUARD_BLOCKED',message:'Return to Live to record changes.'};
   }
   if (!inForgeIframe) {

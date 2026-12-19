@@ -2,7 +2,7 @@ import type { Id, Permit } from '../../../../src/domain/zeroenergy/types';
 import type {BootstrapResponse,SiteViewPayload} from '../../../../src/handlers/resolverContract';
 import {navigateToStudio} from '../bridge';
 import {nextAction,permitStatus,restricted} from '../components/evidence';
-import {human} from '../utils/cryptoAndFormat';
+import {equipmentHeading,human,plural} from '../utils/cryptoAndFormat';
 
 export interface IssueContextLozengeView {
   label: string;
@@ -76,10 +76,13 @@ export function IssueContextView({bootstrap,issueKey}:{bootstrap:BootstrapRespon
  const status=permitStatus(site,p);
  const lozenge=resolveFrontendIssueContextLozenge(site,p);
  const rank={removed:0,new:1,success:2,moved:3,inprogress:4}[lozenge.tone];
+ const targetNode=site.snapshot.topology.nodes.find(n=>n.id===p.scope.targetNodeId);
+ const targetTitle=targetNode?equipmentHeading(targetNode):p.scope.targetNodeId;
+ const lockCount=site.permitEvaluations[p.id]?.lockCount??0;
  return <button className="context" onClick={()=>navigateToStudio(site.snapshot.projectKey,site.snapshot.siteId)}>
   <b data-rank={rank}>{human(lozenge.label)}</b>
-  <span className="context-scope">{p.scope.targetNodeId} · {status.label==='Stored energy'?status.next:status.label}
-   <small>Next: {nextAction(site,p).replace(/\.$/,'')}.</small></span>
+  <span className="context-scope">{targetTitle} · {status.label==='Stored energy'?status.next:status.label}
+   <small>{p.summary} · {plural(lockCount,'lock')} · Next: {nextAction(site,p).replace(/\.$/,'')}.</small></span>
   <span className="focus">Open Studio ↗</span>
  </button>
 }

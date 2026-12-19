@@ -3,7 +3,7 @@ import type {Hazard,Id,TopologyNode} from '../../../../src/domain/zeroenergy/typ
 import type {BootstrapResponse,SiteViewPayload} from '../../../../src/handlers/resolverContract';
 import {callResolver,navigateToStudio} from '../bridge';
 import {requiredDevices} from '../../../../src/domain/zeroenergy/lockbox';
-import {human,units,utc} from '../utils/cryptoAndFormat';
+import {equipmentHeading,human,plural,units,utc} from '../utils/cryptoAndFormat';
 import {useDecayClock,useGateRefresh} from '../components/decay';
 import {proof,restricted,permitStatus,meterChecks} from '../components/evidence';
 import {PermitStepper} from '../components/PermitStepper';
@@ -215,8 +215,11 @@ function BoundPermitPanel({site,permit,e,bootstrap,onSiteUpdated,sim,explore}:{
   const isolators=requiredDevices(permit).filter(id=>!permit.isolationRequirements.some(r=>r.deviceId===id&&r.purpose==='DISSIPATE'));
   const status=permitStatus(site,permit);
   const checks=meterChecks(site,permit,now);
+  const targetNode=site.snapshot.topology.nodes.find(n=>n.id===permit.scope.targetNodeId);
+  const targetTitle=targetNode?equipmentHeading(targetNode):permit.scope.targetNodeId;
   return <main className="ze-surface-compact panel">
-  <div className="ze-row"><b>{permit.issueKey} · {permit.scope.targetNodeId}</b><button onClick={()=>explore(!sim)}>{sim?'Return to Live':'What-if'}</button></div>
+  <div className="ze-row"><b>{permit.issueKey} · {targetTitle}</b><button onClick={()=>explore(!sim)}>{sim?'Return to Live':'What-if'}</button></div>
+  <p className="permit-summary">{permit.summary} · {plural(e.lockCount,'personal lock')}</p>
   {sim?<EmbeddedSimulation site={site} target={permit.scope.targetNodeId}/>:<>
   <p className={status.rank<=2?'hazard':''}>{status.rank<=2?'Blocked':status.label} · {status.next}</p>
   <EnergyStrip site={site} label={path?`Proof path · 1 of ${cert.paths.length}`:'Required isolators'} ids={path?.nodeIds??isolators}/>

@@ -509,13 +509,15 @@ async function checkDrawing(page,count,context) {
         if(b.left<bounds.left+15||b.right>bounds.right-15||b.top<bounds.top+15||b.bottom>bounds.bottom-15)errors.push(`Out of bounds: ${id}`);
       }
       const b=text.getBoundingClientRect();
+      if(!el.querySelector('.nameplate rect.label-plate'))errors.push(`Missing backplate on ${id}`);
+      if(getComputedStyle(text).stroke!=='none')errors.push(`Fragile stroke halo on ${id}`);
       if(['PV-INV','CB-LOAD'].includes(id)&&b.top>=point.y)errors.push(`${id} not above device`);
       if(['R4','CRIT-LOAD'].includes(id)&&b.top<=point.y)errors.push(`${id} not below device`);
       const status=el.querySelector('.nameplate').textContent;
-      if(id==='R4'&&!/0 feeds.*Blackout/.test(status))errors.push('Missing recorded blackout');
+      if(id==='R4'&&!/BLACKOUT.*0\/2|RESTORED.*1\/2|0 feeds.*Blackout/i.test(status))errors.push('Missing recorded blackout');
       if(id==='PLC-ESTOP'&&!status.includes('Control only'))errors.push('Missing control-only label');
       if(id==='BY'&&!status.includes('Failed open'))errors.push('Missing bypass fault');
-      if(el.dataset.kind==='ACCUMULATOR'&&!/Trapped|Discharging/.test(status))errors.push(`Missing reading at ${id}`);
+      if(el.dataset.kind==='ACCUMULATOR'&&!/TRAPPED|Trapped|Discharging/.test(status))errors.push(`Missing reading at ${id}`);
     }
     let conductor=Infinity,labelGap=Infinity;
     const labels=[];
@@ -664,6 +666,8 @@ async function checkKeyboard(page){
   }
   await press('Escape');
   await page.locator('[aria-label=More]:focus').waitFor();
+  await press('Tab');
+  await focused('.incident-strip .beat-pill');
   await press('Tab');
   await focused('[data-node=UA]');
   await press('ArrowRight');
@@ -857,7 +861,7 @@ async function runSmoke() {
      const assertReadOnly=async()=>{
        const calls=await page.evaluate(()=>window.resolverCalls);
        assert.ok(calls.includes('getBootstrap'),'Resolver observer inactive');
-       assert.deepEqual(calls.filter(c=>!['getBootstrap','getSiteState','getAuditLedger','getSiteHeadStatus','getReplayFrame','inspectAuditForensics','analyzeN1Resilience','computeMinCut','simulateSwitch','generateSwitchingRunbook','previewSimops'].includes(c)),[]);
+       assert.deepEqual(calls.filter(c=>!['getBootstrap','getSiteState','getAuditLedger','getSiteHeadStatus','getReplayFrame','inspectAuditForensics','analyzeN1Resilience','computeMinCut','simulateSwitch','generateSwitchingRunbook','previewSimops','listCompatibleProjects','testMcpTool','auditProposedMopSequence'].includes(c)),[]);
      };
      const errors=[];
      page.on('pageerror',err=>errors.push(err.message));
@@ -872,6 +876,7 @@ async function runSmoke() {
      const captures=[];
      const capture=async id=>{
        if(!process.env.ZE_CAPTURE_DIR)return;
+       fs.mkdirSync(process.env.ZE_CAPTURE_DIR,{recursive:true});
        await page.screenshot({path:path.join(process.env.ZE_CAPTURE_DIR,id+'.png'),animations:'disabled'});
        captures.push(id);
      };
@@ -883,12 +888,19 @@ async function runSmoke() {
          await page.setViewportSize({width,height});
          await checkDrawing(page,count,`${id} ${width}x${height}`);
          const box=await page.locator('.ze-canvas-stage').boundingBox();
-         assert.equal(box.y,48);
+         const strip=await page.locator('.incident-strip').boundingBox();
+         assert.equal(box.y,48+(strip?.height??0));
          assert.equal(box.width,width<760?width:width-Math.max(300,Math.min(360,width*.25)));
          assert.equal((await page.locator('.time').boundingBox()).height,56);
          assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width);
          const title=await page.locator('.title-block').boundingBox();
          assert.deepEqual([title.width,title.height],box.width<560?[216,60]:[300,48]);
+         if(id==='hall-4'&&width>=760){
+           const zTexts=await page.locator('.zone-label').allTextContents();
+           assert.ok(zTexts.some(t=>/Z-SWGR · /.test(t))&&zTexts.some(t=>/Z-COOL · /.test(t))&&zTexts.some(t=>/Z-POD · /.test(t)),`Zone headers stripped at ${width}: ${zTexts.join(', ')}`);
+           assert.match(await page.locator('[data-node="TB-1"] .nameplate').textContent(),/Tie/);
+           assert.match(await page.locator('[data-node="P-201"] .nameplate').textContent(),/Pump/);
+         }
          if(id==='hall-4'&&width<=760)await capture('width-'+width);
        }
        await page.setViewportSize({width:1280,height:800});
@@ -901,7 +913,7 @@ async function runSmoke() {
      await page.locator('.permit-row').filter({hasText:'DC-101'}).click();
      await page.evaluate(()=>{const now=Date.now;Date.now=()=>now()-3600000});
      await click('Runbook & danger tag');
-     await page.locator('.certificate h2').filter({hasText:'Zero-energy certificate'}).waitFor();
+     await page.locator('.certificate h2').filter({hasText:'Pre-Window MOP Isolation & Verification Packet'}).waitFor();
      await page.locator('.certificate td').filter({hasText:'Accepted'}).first().waitFor();
      const captured=await page.locator('.certificate p').filter({hasText:'Captured '}).innerText();
      assert.ok(Math.abs(Date.parse(captured.slice(9))-Date.now())<60000,captured);
@@ -920,9 +932,17 @@ async function runSmoke() {
         await page.getByText(/SHA-256 Verified in browser/).waitFor();
         assert.equal(await page.locator('[data-collision]').count(),0);
         assert.equal(await page.locator('[data-node]').count(),24);
+        assert.equal(await page.locator('.incident-strip .beat-pill').count(),4);
+        assert.equal(await page.locator('.axis .drawer-pill .chevron').count(),2);
+        assert.ok(await page.locator('.lockbox-strip .padlock-chip').count()>=3);
+        assert.equal(await page.getByRole('button',{name:'Preview MOP Packet & Field Tag'}).count(),1);
+        assert.match(await page.locator('.permit-row').first().innerText(),/CDU Primary Glycol Pump[\s\S]*P-201 CDU Pump Seal Swap & Coolant Opening/);
         assert.equal(await page.locator('.ze-canvas-stage').evaluate(el=>getComputedStyle(el).backgroundColor),theme==='dark'?'rgb(18, 25, 31)':'rgb(243, 245, 243)');
         await capture(theme);
-        await lens('What-if');
+        // Verify R4 click dead-end fix -> Find Safe Power Restoration Route CTA jumps directly into What-if
+        await page.locator('[data-node="R4"] .hardware').click();
+        await page.getByRole('button',{name:'Find Safe Power Restoration Route'}).waitFor();
+        await click('Find Safe Power Restoration Route');
         await page.getByRole('heading',{name:'BLOCKED'}).waitFor();
         assert.equal(await page.locator('.witness .arrow').count(),3);
         assert.equal(await page.locator('.hud').innerText(),'What-if · BLOCKED · TB-1 · 3 permits');
@@ -932,14 +952,31 @@ async function runSmoke() {
         assert.equal(await page.locator('.blocker').count(),3);
         await checkDrawing(page,24,'Hall 4 witness');
         await capture('witness-'+theme);
-        await click('Compare QB route');
+        await click('2. Compare & Restore via QB');
+        await page.getByRole('heading',{name:'SAFE RESTORATION PROVEN · CLOSE QB'}).waitFor();
+        assert.equal(await page.locator('.witness-ghost .trace').count(),3,'Blocked crimson path must remain ghosted during comparison');
         assert.equal(await page.locator('.comparison .arrow').count(),4);
+        assert.equal(await page.getAttribute('[data-node="R4"]','data-crisis'),'restored');
         await checkDrawing(page,24,'Hall 4 comparison');
         await capture('comparison-'+theme);
         await assertReadOnly();
         await lens('Live');
+        await page.getByRole('button',{name:/Turnaround/}).click();
         await page.locator('.permit-row').filter({hasText:'DC-102'}).click();
         assert.equal(await page.locator('.step-head').count(),7);
+        // Verify Menger proof lanes auto-display on Step 3 before clicking Step 1!
+        await page.locator('.proof-lane').first().waitFor();
+        assert.equal(await page.locator('.proof-lane').count(),4);
+        const proofToggle=page.getByRole('button',{name:'Show Menger Proof Lanes (P1..P4)'});
+        assert.equal(await proofToggle.getAttribute('aria-pressed'),'true');
+        await proofToggle.click();
+        await page.waitForFunction(()=>document.querySelectorAll('.proof-lane').length===0);
+        await proofToggle.click();
+        await page.locator('.proof-lane').first().waitFor();
+        assert.equal(await page.locator('.proof-lane').count(),4);
+        await page.locator('.step-head').nth(3).click();
+        assert.equal(await page.getByRole('button',{name:'Test Early 0.0 PSI (Physics Guard)'}).count(),1);
+        assert.equal(await page.getByRole('button',{name:'Prefill Valid 0.0 Live-Dead-Live'}).count(),1);
         await page.locator('.step-head').first().click();
         await page.getByText(/4 independent paths/).waitFor();
         assert.equal(await page.locator('.proof-lane').count(),4);
@@ -971,6 +1008,18 @@ async function runSmoke() {
         await checkRecord(page);
         await page.keyboard.press('Escape');
         await page.locator('.stepper>button:focus').waitFor();
+        // Verify 3-Minute MCP Verification Console
+        await click('More');
+        await click('MCP Connect');
+        const mcpDialog=page.locator('[data-testid="mcp-console"]');
+        await mcpDialog.waitFor();
+        assert.match(await mcpDialog.innerText(),/admin\.atlassian\.com[\s\S]*11 available MCP & Rovo tools/);
+        await click('Prime asUser() Consent');
+        await mcpDialog.getByText(/Consent primed/).waitFor();
+        await click('Run Live Tool Test');
+        await mcpDialog.getByLabel('MCP tool output').getByText(/BLOCKED/).waitFor();
+        await capture('mcp-console-'+theme);
+        await page.keyboard.press('Escape');
         await lens('Barriers');
         await page.locator('.ze-evidence .list-row').first().click();
         assert.match(await page.locator('.ze-evidence').innerText(),/Recorded R4 · 0 feeds · Blackout/);
@@ -982,60 +1031,76 @@ async function runSmoke() {
         await lens('Permits');
         await click('Bind existing Jira ticket');
         await page.locator('[aria-label="Bind Existing Jira Ticket to Equipment Node"]').waitFor();
-       }else if(surface==='issuePanel'){
-        assert.match(await page.locator('.panel').innerText(),/Proof path · 1 of 4/);
-        assert.match(await page.locator('.panel').innerText(),/Isolators · QA, TB-1, VR, VS/);
-        await capture('issue-panel-'+theme);
-        await page.locator('.step-head').nth(4).click();
-        assert.match(await page.locator('.step-body').innerText(),/Jira workflow validator · BLOCK[\s\S]*Proof digest[\s\S]*Expires ·/);
-       }else if(surface==='issueContext'){
-        assert.match(await page.locator('.context').innerText(),/P-201 · Stored energy at A4\s*Next: Review BV4, then verify ME and MG\./);
-        await capture('issue-context-'+theme);
-       }else if(surface==='gadgetView'){
-        await page.getByText('Review GND-DC and meter evidence',{exact:true}).waitFor();
-        assert.match(await page.locator('.gadget').innerText(),/Review both discharge routes/);
-        await capture('gadget-'+theme);
-       }else if(surface==='cmdBackfeed'){
-        await page.locator('.commands .energy-strip').waitFor();
-        await checkActiveControl(page.locator('.command-tabs [aria-pressed=true]'));
-        const review=await page.getByRole('button',{name:'Review in Studio'}).boundingBox();
-        assert.ok(review.y+review.height<650);
-        await capture('cmd-backfeed-'+theme);
-        if(theme==='light'){
-          await page.getByLabel('Device 1').selectOption('QB');
-          await page.getByRole('heading',{name:'No modeled conflict'}).waitFor();
+       }else{
+        if(surface!=='project'){
+          assert.equal(await page.locator('.ze-surface').evaluate(el=>getComputedStyle(el).minHeight),'0px',`${surface} must not force 100dvh min-height`);
         }
-        await assertReadOnly();
-        await click('Review in Studio');
-        await page.locator('.ze-studio .simulation').waitFor();
-        if(theme==='light'){
-          await page.getByRole('heading',{name:'No modeled conflict'}).waitFor();
-          assert.equal(await page.getByLabel('Device 1').inputValue(),'QB');
-          assert.equal(await page.getByLabel('Proposed position 1').inputValue(),'CLOSED');
-          await capture('cmd-qb-arrival');
-        }else await page.locator('.ze-studio .witness').first().waitFor();
-        assert.ok(new URL(page.url()).searchParams.has('revision'));
-        assert.ok(await page.evaluate(()=>window.resolverCalls.includes('simulateSwitch')));
-        await assertReadOnly();
-        assert.equal(new URL(page.url()).searchParams.get('siteId'),'hall-4');
-        assert.equal(await page.locator('[role=radio][aria-checked=true]').innerText(),'What-if');
-       }else if(surface==='cmdSimops'){
-        await click('Preview repair');
-        await page.getByText(/Finish 12:00/).waitFor();
-        await checkSchedule(page,true);
-        await assertReadOnly();
-        await click('Review in Studio');
-        await page.locator('.ze-studio .schedule-review').getByText(/Finish 12:00/).waitFor();
-        assert.ok(await page.evaluate(()=>window.resolverCalls.includes('previewSimops')));
-        await checkSchedule(page,true);
-        await capture('cmd-schedule-arrival-'+theme);
-        await assertReadOnly();
-       }else if(surface==='automationConfig'){
-        await page.selectOption('#ze-auto-action','compute-safe-isolation');
-        for(const field of ['proofDigest','doubleBlockProven','observedVsProofDivergence'])
-          assert.ok((await page.locator('body').innerText()).includes(`{{getZeroenergyIsolation.${field}}}`));
-        await page.selectOption('#ze-auto-action','inspect-audit-forensics');
-        assert.equal(await page.inputValue('#ze-auto-issue'),'');
+        if(surface==='issuePanel'){
+         assert.match(await page.locator('.panel').innerText(),/CDU Primary Glycol Pump[\s\S]*P-201 CDU Pump Seal Swap & Coolant Opening/);
+         assert.match(await page.locator('.panel').innerText(),/Proof path · 1 of 4/);
+         assert.match(await page.locator('.panel').innerText(),/Isolators · QA, TB-1, VR, VS/);
+         await capture('issue-panel-'+theme);
+         await page.locator('.step-head').nth(4).click();
+         assert.match(await page.locator('.step-body').innerText(),/Jira workflow validator · BLOCK[\s\S]*Proof digest[\s\S]*Expires ·/);
+        }else if(surface==='issueContext'){
+         assert.match(await page.locator('.context').innerText(),/P-201 · CDU Primary Glycol Pump · Stored energy at A4[\s\S]*P-201 CDU Pump Seal Swap & Coolant Opening[\s\S]*Next: Review BV4, then verify ME and MG\./);
+         await capture('issue-context-'+theme);
+        }else if(surface==='gadgetView'){
+         await page.getByText('Review GND-DC and meter evidence',{exact:true}).waitFor();
+         assert.equal(await page.locator('.kpi-strip .kpi-tile').count(),4);
+         assert.ok(await page.locator('.facility-bars .readiness-bar').count()>=3);
+         assert.match(await page.locator('.gadget').innerText(),/Review both discharge routes/);
+         await capture('gadget-'+theme);
+        }else if(surface==='cmdBackfeed'){
+         await page.locator('.commands .energy-strip').waitFor();
+         assert.equal(await page.locator('.command-tabs button').count(),3);
+         assert.equal(await page.locator('.commands-canvas [data-node]').count(),24);
+         await checkActiveControl(page.locator('.command-tabs [aria-pressed=true]'));
+         const review=await page.getByRole('button',{name:'Review in Studio'}).boundingBox();
+         assert.ok(review.y+review.height<650);
+         await capture('cmd-backfeed-'+theme);
+         await click('Audit Chain');
+         await page.locator('.commands .audit').getByText(/SHA-256 · Verified in browser/).waitFor();
+         await capture('cmd-audit-'+theme);
+         await click('Backfeed');
+         await page.locator('.commands .energy-strip').waitFor();
+         if(theme==='light'){
+           await page.getByLabel('Device 1').selectOption('QB');
+           await page.getByRole('heading',{name:'No modeled conflict'}).waitFor();
+         }
+         await assertReadOnly();
+         await click('Review in Studio');
+         await page.locator('.ze-studio .simulation').waitFor();
+         if(theme==='light'){
+           await page.getByRole('heading',{name:'No modeled conflict'}).waitFor();
+           assert.equal(await page.getByLabel('Device 1').inputValue(),'QB');
+           assert.equal(await page.getByLabel('Proposed position 1').inputValue(),'CLOSED');
+           await capture('cmd-qb-arrival');
+         }else await page.locator('.ze-studio .witness').first().waitFor();
+         assert.ok(new URL(page.url()).searchParams.has('revision'));
+         assert.ok(await page.evaluate(()=>window.resolverCalls.includes('simulateSwitch')));
+         await assertReadOnly();
+         assert.equal(new URL(page.url()).searchParams.get('siteId'),'hall-4');
+         assert.equal(await page.locator('[role=radio][aria-checked=true]').innerText(),'What-if');
+        }else if(surface==='cmdSimops'){
+         assert.equal(await page.locator('.commands-canvas [data-node]').count(),24);
+         await click('Preview repair');
+         await page.getByText(/Finish 12:00/).waitFor();
+         await checkSchedule(page,true);
+         await assertReadOnly();
+         await click('Review in Studio');
+         await page.locator('.ze-studio .schedule-review').getByText(/Finish 12:00/).waitFor();
+         assert.ok(await page.evaluate(()=>window.resolverCalls.includes('previewSimops')));
+         await checkSchedule(page,true);
+         await capture('cmd-schedule-arrival-'+theme);
+         await assertReadOnly();
+        }else if(surface==='automationConfig'){
+         await page.selectOption('#ze-auto-action','compute-safe-isolation');
+         for(const field of ['proofDigest','doubleBlockProven','observedVsProofDivergence'])
+           assert.ok((await page.locator('body').innerText()).includes(`{{getZeroenergyIsolation.${field}}}`));
+         await page.selectOption('#ze-auto-action','inspect-audit-forensics');
+         assert.equal(await page.inputValue('#ze-auto-issue'),'');
+        }
        }
        await page.setViewportSize({width:390,height:800});
        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390,`${surface} overflows mobile`);
@@ -1053,14 +1118,24 @@ async function runSmoke() {
      await capture('auto-theme-light');
      await page.setViewportSize({width:1280,height:800});
      await goto('global','dark');
-     await page.locator('[aria-label="Ledger block"]').click();
+     const slider=page.locator('[aria-label="Ledger block"]');
+     await slider.fill('1');
      await page.getByText(/Facility seeded/).waitFor();
+     assert.equal(await page.locator('[data-node="TB-1"] .padlock').count(),0);
      assert.equal(await page.getByRole('radio',{name:'Live'}).isDisabled(),true);
      assert.equal(await page.locator('[role=radio][aria-checked=true]').count(),0);
-     await checkDrawing(page,24,'Replay');
+     await checkDrawing(page,24,'Replay #1');
+     await slider.fill('2');
+     await page.getByText(/Bus A isolated/).first().waitFor();
+     assert.equal(await page.locator('[data-node="TB-1"] .padlock text').textContent(),'2');
+     await slider.fill('3');
+     await page.getByText(/Coolant Pump P-201 isolated/).first().waitFor();
+     assert.equal(await page.locator('[data-node="TB-1"] .padlock text').textContent(),'3');
+     await checkDrawing(page,24,'Replay #3');
      await capture('replay-dark');
      await page.locator('.axis button').first().click();
-     await page.getByText('Audit forensics · 1 recent event',{exact:true}).waitFor();
+     assert.equal(await page.locator('.axis .drawer-pill .chevron').first().innerText(),'▼');
+     await page.getByText('Audit forensics · 4 recent events',{exact:true}).waitFor();
      await assertReadOnly();
      await click('NOW');
      await page.locator('.permit-row').first().waitFor();

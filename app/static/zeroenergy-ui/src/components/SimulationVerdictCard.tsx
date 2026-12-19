@@ -2,7 +2,7 @@ import {useEffect,useState} from 'react';
 import type {BlockingPermit,SimulationResult, SwitchAction, Witness, ServiceGoal} from '../../../../src/domain/zeroenergy/types';
 import type { SiteViewPayload } from '../../../../src/handlers/resolverContract';
 import {callResolver,openJiraIssue} from '../bridge';
-import {human,plural,prose,units} from '../utils/cryptoAndFormat';
+import {equipmentHeading,human,plural,prose,units} from '../utils/cryptoAndFormat';
 import { Icon } from './icons';
 
 export function serviceGoal(site:SiteViewPayload,target?:string):ServiceGoal|undefined {
@@ -99,12 +99,20 @@ export function SimulationVerdictCard({site,result,error,queue,setQueue,goal,wit
  const proofOnly=result?.allBlockingPermits.filter(p=>!p.redacted).flatMap(p=>p.witnesses).find(w=>
   !w.residualId&&w.nodeIds.join('/')!==witness?.nodeIds.join('/')&&w.nodeIds.some(id=>
    proposed.has(id)&&nodes.find(n=>n.id===id)?.device?.isolationPosition===proposed.get(id)));
+ const altActionTitle=alt?.actions.map(a=>`${a.desiredPosition==='CLOSED'?'CLOSE':'OPEN'} ${a.deviceId}`).join(' + ');
+ const targetNode=site.snapshot.topology.nodes.find(n=>n.id===goal?.targetNodeId);
+ const targetPortTotal=Math.max(1,targetNode?.ports.length??2);
+ const restoredFeeds=Math.min(targetPortTotal,Math.max(recorded+1,goal?.minEnergizedPorts??1));
+ const dualSafe=!!(compare&&alt&&altActionTitle);
+ const headingText=error??(!queue.length?'Select a device':dualSafe?`SAFE RESTORATION PROVEN · ${altActionTitle}`:verdict(result));
+ const headingClass=dualSafe?'verified':result?.decision==='BLOCKED'?'hazard':result?.decision==='UNKNOWN'?'elec':'';
  return <section className="simulation">
- <small>What-if · exploration only</small>
- <h2 aria-live="polite" className={result?.decision==='BLOCKED'?'hazard':result?.decision==='UNKNOWN'?'elec':''}>{error??(!queue.length?'Select a device':verdict(result))}</h2>
+ <small>{dualSafe?'What-if · dual comparison (blocked vs safe restore)':'What-if · exploration only'}</small>
+ <h2 aria-live="polite" className={headingClass}>{headingText}</h2>
+ {dualSafe&&<p className="verified">{goal?`${goal.targetNodeId} Restored (${recorded} → ${restoredFeeds}/${targetPortTotal} Feeds) · `:''}0 Padlocks Violated</p>}
  {embedded&&route?.length?<EnergyStrip site={site} ids={route} label={compare?'Comparison':'What-if'}/>:null}
  {queue.map(({deviceId,desiredPosition},i)=><div className="ze-row operation" key={i}>
- <select aria-label={'Device '+(i+1)} value={deviceId} onChange={e=>setQueue(queue.map((a,k)=>i===k?suggestion(site,e.target.value)[0]??a:a))}>{nodes.map(n=><option key={n.id}>{n.id}</option>)}</select>
+ <select aria-label={'Device '+(i+1)} value={deviceId} onChange={e=>setQueue(queue.map((a,k)=>i===k?suggestion(site,e.target.value)[0]??a:a))}>{nodes.map(n=><option key={n.id} value={n.id}>{equipmentHeading(n)}</option>)}</select>
  <select aria-label={'Proposed position '+(i+1)} value={desiredPosition} onChange={e=>setQueue(queue.map((a,k)=>i===k?{deviceId,desiredPosition:e.target.value as SwitchAction['desiredPosition']}:a))}><option value="OPEN">Open</option><option value="CLOSED">Closed</option></select></div>)}
  {goal&&<p>Service goal · {goal.targetNodeId} ≥ {plural(goal.minEnergizedPorts??1,'feed')}</p>}
  {result&&<>
@@ -131,7 +139,7 @@ export function SimulationVerdictCard({site,result,error,queue,setQueue,goal,wit
  <BlockingPermits site={site} rows={result.allBlockingPermits}/>
  </>}
  <div className="ze-row-wrap"><button disabled={!queue.length} onClick={()=>setQueue(queue.slice(0,-1))}>Undo</button><button disabled={!queue.length} onClick={()=>setQueue([])}>Clear</button>
- <select aria-label="Add operation" value="" onChange={e=>setQueue([...queue,...suggestion(site,e.target.value)])}><option value="" disabled>Add operation</option>{nodes.map(n=><option key={n.id}>{n.id}</option>)}</select></div>
+ <select aria-label="Add operation" value="" onChange={e=>setQueue([...queue,...suggestion(site,e.target.value)])}><option value="" disabled>Add operation</option>{nodes.map(n=><option key={n.id} value={n.id}>{equipmentHeading(n)}</option>)}</select></div>
  </section>
 }
 export function EmbeddedSimulation({site,target,review}:{site:SiteViewPayload;target?:string;review?:(actions:SwitchAction[])=>void}){

@@ -122,10 +122,94 @@ async function appendAuditEvent(
 const builders = { 'hall-4': buildHall4Fixture, 'process-200': buildProcess200Fixture, 'microgrid-500': buildMicrogrid500Fixture };
 
 async function createRecord(siteId: keyof typeof builders, projectKey: string) {
-  const snapshot = builders[siteId]({siteId, projectKey, currentUser: CURRENT_USER, nowIso: new Date().toISOString()});
-  const rec: MockSiteRecord = { snapshot, stagedDrafts: [], events: [], simopsCommitted: false };
-  await appendAuditEvent(rec, { actor: CURRENT_USER.accountId, actorDisplayName: CURRENT_USER.displayName,
-    commandId: 'seed', eventType: 'SITE_SEEDED', summary: snapshot.topology.name + ' seeded' });
+  const nowIso = new Date().toISOString();
+  const finalSnap = builders[siteId]({siteId, projectKey, currentUser: CURRENT_USER, nowIso});
+  if (siteId !== 'hall-4') {
+    const rec: MockSiteRecord = { snapshot: finalSnap, stagedDrafts: [], events: [], simopsCommitted: false };
+    await appendAuditEvent(rec, { actor: CURRENT_USER.accountId, actorDisplayName: CURRENT_USER.displayName,
+      commandId: 'seed', eventType: 'SITE_SEEDED', summary: finalSnap.topology.name + ' seeded' });
+    return rec;
+  }
+
+  // Seed 4 realistic progressive hash-chained replay frames (#1..#4) on Hall 4
+  const snap1 = structuredClone(finalSnap);
+  snap1.revision = 1;
+  snap1.stamp = 'seed-1';
+  for (const did of ['QA', 'TB-1', 'VS', 'VR']) {
+    if (snap1.observations[did]) snap1.observations[did].position = 'OPEN';
+  }
+  snap1.equipmentLocks = {};
+  snap1.personalLocks = {};
+  snap1.claims = {};
+  if (snap1.lockboxes['BOX-1']) {
+    snap1.lockboxes['BOX-1'].equipmentLockIds = [];
+    snap1.lockboxes['BOX-1'].personalLockIds = [];
+  }
+  for (const p of Object.values(snap1.permits)) p.phase = 'DRAFT';
+  for (const k of Object.keys(snap1.meters)) snap1.meters[k] = [];
+
+  const snap2 = structuredClone(finalSnap);
+  snap2.revision = 2;
+  snap2.stamp = 'seed-2';
+  for (const did of ['VS', 'VR']) {
+    if (snap2.observations[did]) snap2.observations[did].position = 'OPEN';
+    delete snap2.equipmentLocks['EL-' + did];
+  }
+  delete snap2.personalLocks['PL-DC-102'];
+  for (const cid of Object.keys(snap2.claims)) {
+    if (snap2.claims[cid].permitId === 'DC-102') delete snap2.claims[cid];
+  }
+  if (snap2.lockboxes['BOX-1']) {
+    snap2.lockboxes['BOX-1'].equipmentLockIds = Object.keys(snap2.equipmentLocks);
+    snap2.lockboxes['BOX-1'].personalLockIds = Object.keys(snap2.personalLocks);
+  }
+  if (snap2.permits['DC-102']) snap2.permits['DC-102'].phase = 'DRAFT';
+
+  const snap3 = structuredClone(finalSnap);
+  snap3.revision = 3;
+  snap3.stamp = 'seed-3';
+
+  finalSnap.revision = 4;
+  finalSnap.stamp = 'seed-4';
+
+  const rec: MockSiteRecord = { snapshot: snap1, stagedDrafts: [], events: [], simopsCommitted: false };
+  await appendAuditEvent(rec, {
+    actor: CURRENT_USER.accountId,
+    actorDisplayName: CURRENT_USER.displayName,
+    commandId: 'seed-1',
+    eventType: 'SITE_SEEDED',
+    summary: finalSnap.topology.name + ' seeded',
+  });
+  rec.snapshot = snap2;
+  await appendAuditEvent(rec, {
+    actor: 'alice',
+    actorDisplayName: 'Alice Chen',
+    commandId: 'seed-2',
+    eventType: 'PADLOCK_AFFIXED',
+    issueKey: 'DC-101',
+    equipmentId: 'BA',
+    summary: 'Bus A isolated: QA and TB-1 locked open by Alice Chen (DC-101) and Maya Patel (DC-103).',
+  });
+  rec.snapshot = snap3;
+  await appendAuditEvent(rec, {
+    actor: CURRENT_USER.accountId,
+    actorDisplayName: CURRENT_USER.displayName,
+    commandId: 'seed-3',
+    eventType: 'PADLOCK_AFFIXED',
+    issueKey: 'DC-102',
+    equipmentId: 'P-201',
+    summary: 'Coolant Pump P-201 isolated: VS and VR locked closed; QA and TB-1 shared lock count 3; A4 185.0 PSI trapped.',
+  });
+  rec.snapshot = finalSnap;
+  await appendAuditEvent(rec, {
+    actor: CURRENT_USER.accountId,
+    actorDisplayName: CURRENT_USER.displayName,
+    commandId: 'seed-4',
+    eventType: 'PERMIT_BOUND',
+    issueKey: 'DC-104',
+    equipmentId: 'R4',
+    summary: 'Hot work RFC DC-104 scheduled at 09:30 UTC (2 SIMOPS conflicts); Reserve QB open with AI GPU Rack R4 in 0/2 blackout.',
+  });
   return rec;
 }
 
@@ -1361,11 +1445,132 @@ export async function mockInvoke<M extends ResolverMethodName>(
       }));
       return {ok:true,data:{siteId,snapshotRevision:rec.snapshot.revision,headEventHash:ledger.data.verification.headEventHash,verification:ledger.data.verification,activeDriftAlerts:[],recentEvents,eventDeltas,summary:recentEvents.length===1?'1 recent event':recentEvents.length+' recent events'} as ResolverMethodMap[M]['res']};
     }
-    default:
+    default: {
+      const mName = String(method);
+      if (mName === 'listCompatibleProjects') {
+        return {
+          ok: true,
+          data: {
+            compatibleProjects: [
+              { id: '10001', key: 'DC', name: 'Hall 4 Data Center Ops', style: 'company-managed', issueTypeId: '10010', issueTypeName: 'Task', supportsDueDate: true },
+              { id: '10002', key: 'PU', name: 'Process Unit 200 Turnaround', style: 'team-managed', issueTypeId: '10011', issueTypeName: 'Task', supportsDueDate: true },
+              { id: '10003', key: 'MG', name: 'Substation 500 Grid Ops', style: 'company-managed', issueTypeId: '10012', issueTypeName: 'Task', supportsDueDate: true },
+            ],
+            filteredProjectNotes: [],
+          } as unknown as ResolverMethodMap[M]['res'],
+        };
+      }
+      if (mName === 'auditProposedMopSequence' || mName === 'testMcpTool') {
+        const rawReq = (req ?? {}) as Record<string, unknown>;
+        const toolKey = mName === 'testMcpTool' ? String(rawReq.toolKey ?? rawReq.tool ?? 'list-sites') : 'audit-proposed-mop-sequence';
+        if (toolKey === 'stage-isolation-remediation') {
+          return { ok: false, code: 'GUARD_BLOCKED', message: 'Live MCP tester only executes read-only GET tools.' };
+        }
+        const inputs = (mName === 'testMcpTool' && (rawReq.inputs ?? rawReq.args) && typeof (rawReq.inputs ?? rawReq.args) === 'object'
+          ? (rawReq.inputs ?? rawReq.args)
+          : rawReq) as Record<string, unknown>;
+        const wrap = (output: Record<string, unknown>) => ({
+          ok: true as const,
+          data: (mName === 'testMcpTool'
+            ? { toolKey, actionVerb: 'GET' as const, durationMs: 4, output }
+            : output) as unknown as ResolverMethodMap[M]['res'],
+        });
+        const targetSiteId = String(inputs.siteId ?? mockStore.activeSiteId);
+        const rec = mockStore.sites[targetSiteId] ?? mockStore.sites[mockStore.activeSiteId];
+        if (toolKey === 'list-sites') {
+          const list = Object.values(mockStore.sites).map(buildSiteSummary);
+          return wrap({
+            siteCount: list.length,
+            defaultSiteId: list[0]?.siteId ?? 'hall-4',
+            siteIds: list.map((s) => s.siteId),
+            sitesJson: JSON.stringify(list),
+            summary: `${list.length} active facility digital twins (${list.map((s) => s.siteId).join(', ')}).`,
+          });
+        }
+        if (toolKey === 'compute-safe-isolation' && rec) {
+          const plan = computeMinimumIsolation(rec.snapshot, String(inputs.equipmentId ?? 'P-201'), {
+            minBarriers: inputs.minBarriers === 2 ? 2 : 1,
+          });
+          return wrap({
+            status: plan.status,
+            isolatorIds: plan.isolators.map((i) => i.deviceId),
+            bleedDeviceIds: plan.dischargeRequirements.map((d) => d.deviceId),
+            requiredMeterIds: plan.meterIds,
+            optimalityProven: plan.optimalityProven,
+            doubleBlockProven: plan.doubleBlockProven,
+            proofDigest: plan.certificate?.proofDigest ?? '',
+            snapshotRevision: rec.snapshot.revision,
+          });
+        }
+        if (toolKey === 'inspect-audit-forensics' && rec) {
+          const fRes = await mockInvoke('inspectAuditForensics', { siteId: rec.snapshot.siteId, maxEvents: 5 });
+          if (!fRes.ok) return fRes as unknown as ResolverResponse<ResolverMethodMap[M]['res']>;
+          return wrap({
+            chainValid: fRes.data.verification.valid,
+            checkedEventCount: fRes.data.verification.checkedCount,
+            headEventHash: fRes.data.headEventHash,
+            activeDriftAlarmCount: fRes.data.activeDriftAlerts.length,
+            summary: fRes.data.summary,
+            snapshotRevision: fRes.data.snapshotRevision,
+          });
+        }
+        if (toolKey === 'optimize-simops-schedule' && rec) {
+          const plan = evaluateAndRepairSimops(rec.snapshot);
+          return wrap({
+            status: plan.status,
+            initialConflictCount: plan.initialConflicts.length,
+            repairedConflictCount: plan.repairedConflicts.length,
+            optimalMakespanMinutes: plan.optimalMakespanMinutes,
+            summary: `${plan.initialConflicts.length} -> ${plan.repairedConflicts.length} conflicts (${plan.status}).`,
+          });
+        }
+        if (rec) {
+          let parsedSteps: Array<{ deviceId: string; desiredPosition: 'OPEN' | 'CLOSED' }> = [
+            { deviceId: 'TB-1', desiredPosition: 'CLOSED' },
+          ];
+          if (typeof inputs.stepsJson === 'string' && inputs.stepsJson.trim()) {
+            try {
+              const arr = JSON.parse(inputs.stepsJson);
+              if (Array.isArray(arr) && arr.length) parsedSteps = arr;
+            } catch {
+              // Keep default step if prose string supplied in standalone fallback
+            }
+          } else if (Array.isArray(inputs.actions) && inputs.actions.length) {
+            parsedSteps = inputs.actions as Array<{ deviceId: string; desiredPosition: 'OPEN' | 'CLOSED' }>;
+          } else if (typeof inputs.deviceId === 'string') {
+            parsedSteps = [{
+              deviceId: inputs.deviceId,
+              desiredPosition: inputs.desiredPosition === 'OPEN' ? 'OPEN' : 'CLOSED',
+            }];
+          }
+          const sim = simulateSwitchAction(rec.snapshot, parsedSteps, {
+            serviceGoal: { targetNodeId: String(inputs.restoreTargetNodeId ?? 'R4'), minEnergizedPorts: 1 },
+          });
+          const witnessPath = sim.allBlockingPermits[0]?.witnesses[0]?.nodeIds.join(' -> ') ??
+            sim.bleedBlowoutHazards?.[0]?.witness.join(' -> ') ?? '';
+          const altDev = sim.safeAlternative?.actions[0]?.deviceId ?? '';
+          const altPath = sim.safeAlternative?.energizedPathNodeIds.join(' -> ') ?? '';
+          return wrap({
+            verdict: sim.decision,
+            decision: sim.decision,
+            failedStepIndex: sim.decision === 'BLOCKED' ? 1 : -1,
+            blockingPermitCount: sim.allBlockingPermits.length,
+            blockingIssueKeys: sim.allBlockingPermits.map((b) => b.issueKey),
+            witnessPath,
+            safeAlternativeDeviceId: altDev,
+            safeAlternativePath: altPath,
+            summary: sim.decision === 'BLOCKED'
+              ? `BLOCKED (${sim.allBlockingPermits.length} protected permits via ${witnessPath || 'lockbox'}). Safe alternative: Close ${altDev || 'QB'}.`
+              : `No modeled conflict at r${sim.snapshotRevision}.`,
+            snapshotRevision: sim.snapshotRevision,
+          });
+        }
+      }
       return {
         ok: false,
         code: 'NOT_FOUND',
         message: `Mock resolver method "${String(method)}" pending Wave 1/2 wiring.`,
       };
+    }
   }
 }
