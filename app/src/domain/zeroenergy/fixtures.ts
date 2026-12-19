@@ -1,5 +1,6 @@
 import type { Carrier, Hazard, Id, NodeKind, NormalPhase, PortRef, PresetId, SiteSnapshot, SwitchState, Topology } from './types';
 import { computeTopologyHash } from './topology';
+import { MICROGRID_500_PERMIT_BLUEPRINTS } from './microgridFixture';
 
 export interface PresetPermitBlueprint {
   permitId: Id;
@@ -33,9 +34,9 @@ export const PRESET_PERMIT_BLUEPRINTS: Record<PresetId, PresetPermitBlueprint[]>
   'process-200': [
     blueprint('PU-201', 'P1 Hydrocarbon Seal & Steam Jacket Opening', 'P1', 'Z-PROC'),
     blueprint('PU-202', 'MCC Feeder Inspection', 'D1', 'Z-MCC'),
-    blueprint('PU-203', 'Fabrication Bay Hot Work', 'H', 'Z-FAB'),
+    blueprint('PU-203', 'Fabrication Bay Hot Work', 'CV', 'Z-FAB'),
   ],
-  'microgrid-500': [],
+  'microgrid-500': MICROGRID_500_PERMIT_BLUEPRINTS,
 };
 
 const E = 'ELECTRICAL_480V';
@@ -69,17 +70,17 @@ function fixture(options: FixtureBuildOptions, preset: keyof typeof PRESET_PERMI
     return id;
   }
   function node(id: Id, kind: NodeKind, zoneId: Id, x: number, y: number,
-    ports: Record<string, Carrier>, sourcePorts: Id[] = []) {
+    ports: Record<string, Carrier>, sourcePorts: Id[] = [], ratedLabel?: string) {
     const n: Topology['nodes'][number] = {
-      id, label: id, kind, layout: { x, y }, zoneIds: [zoneId], sourcePorts,
+      id, label: id, ...(ratedLabel ? { ratedLabel } : {}), kind, layout: { x, y }, zoneIds: [zoneId], sourcePorts,
       ports: Object.entries(ports).map(([id, carrier]) => ({ id, carrier })), transfers: [],
       criticality: kind === 'RACK_LOAD' ? 10 : kind === 'PUMP' ? 1 : 0,
     };
     topology.nodes.push(n);
     return n;
   }
-  function device(id: Id, kind: NodeKind, zoneId: Id, x: number, y: number, carrier: Carrier, position: SwitchState) {
-    const n = node(id, kind, zoneId, x, y, { i: carrier, o: carrier });
+  function device(id: Id, kind: NodeKind, zoneId: Id, x: number, y: number, carrier: Carrier, position: SwitchState, ratedLabel?: string) {
+    const n = node(id, kind, zoneId, x, y, { i: carrier, o: carrier }, [], ratedLabel);
     const check = kind === 'CHECK_VALVE';
     const lockable = !check && kind !== 'BLEED_VALVE';
     n.device = { lockable, approvedIsolationDevice: lockable, procedureId: 'ISO-' + id,
@@ -87,13 +88,14 @@ function fixture(options: FixtureBuildOptions, preset: keyof typeof PRESET_PERMI
     n.transfers.push({ id: 'T-' + id, kind: check ? 'CHECK' : 'SWITCH', from: 'i', to: 'o',
       direction: check || kind === 'BLEED_VALVE' ? 'FORWARD' : 'BOTH' });
     site.observations[id] = { deviceId: id, position, fault: 'NONE', observedAt: now, observedBy: coordinatorId, revision: 1 };
+    return n;
   }
   function edge(from: string, to: string, carrier: Carrier, both = false, residual = false) {
     topology.edges.push({ id: 'E' + (topology.edges.length + 1), from: ref(from), to: ref(to), carrier,
       type: residual ? 'STORED_RESIDUAL' : carrier, direction: both ? 'BOTH' : 'FORWARD' });
   }
-  function meter(id: Id, zoneId: Id, x: number, y: number, carrier: Carrier, ...covers: string[]) {
-    node(id, 'METER_POINT', zoneId, x, y, { m: carrier });
+  function meter(id: Id, zoneId: Id, x: number, y: number, carrier: Carrier, ratedLabel: string, ...covers: string[]) {
+    node(id, 'METER_POINT', zoneId, x, y, { m: carrier }, [], ratedLabel);
     topology.meters.push({ id, nodeId: id, label: id, covers: covers.map(ref), unit: carrier === E ? 'V' : 'PSI',
       procedureId: 'TEST-' + id, precision: 1, maximumAgeSeconds: 3600 });
     site.meters[id] = [];
@@ -164,34 +166,34 @@ export function buildHall4Fixture(options: FixtureBuildOptions): SiteSnapshot {
   const pod = zone('Z-POD', 'AI GPU Rack Pod 4', 1030, 150);
   for (const side of ['A', 'B']) {
     const y = side === 'A' ? 120 : 500;
-    node('U' + side, 'UTILITY_FEED', sw, 55, y, { e: E }, ['e']);
-    node('UPS-' + side, 'UPS', sw, 170, y, { e: E }, ['e']);
-    device('Q' + side, 'BREAKER', sw, 285, y, E, side === 'A' ? 'LOCKED_OPEN' : 'OPEN');
-    node('B' + side, 'BUS', sw, 400, y, { e: E });
-    node('PD' + side, 'PDU', sw, 515, y, { e: E });
+    node('U' + side, 'UTILITY_FEED', sw, 55, y, { e: E }, ['e'], '480V UTIL');
+    node('UPS-' + side, 'UPS', sw, 170, y, { e: E }, ['e'], '480V UPS');
+    device('Q' + side, 'BREAKER', sw, 285, y, E, side === 'A' ? 'LOCKED_OPEN' : 'OPEN', '480V CB');
+    node('B' + side, 'BUS', sw, 400, y, { e: E }, [], '480V BUS');
+    node('PD' + side, 'PDU', sw, 515, y, { e: E }, [], '480V PDU');
     edge('U' + side + '.e', 'UPS-' + side + '.e', E);
     edge('UPS-' + side + '.e', 'Q' + side + '.i', E);
     edge('Q' + side + '.o', 'B' + side + '.e', E);
     edge('B' + side + '.e', 'PD' + side + '.e', E);
     edge('PD' + side + '.e', 'R4.' + side.toLowerCase(), E);
   }
-  node('R4', 'RACK_LOAD', pod, 1105, 315, { a: E, b: E });
-  device('TB-1', 'TIE_BREAKER', sw, 285, 315, E, 'LOCKED_OPEN');
+  node('R4', 'RACK_LOAD', pod, 1105, 315, { a: E, b: E }, [], '480V 2N RACK');
+  device('TB-1', 'TIE_BREAKER', sw, 285, 315, E, 'LOCKED_OPEN', '480V TIE');
   edge('UPS-B.e', 'TB-1.i', E, true);
   edge('TB-1.o', 'BA.e', E, true);
-  meter('MA', sw, 400, 270, E, 'BA.e');
-  meter('MD', sw, 515, 270, E, 'PDA.e');
+  meter('MA', sw, 400, 270, E, '480V MTR', 'BA.e');
+  meter('MD', sw, 515, 270, E, '480V MTR', 'PDA.e');
   edge('BA.e', 'MA.m', E);
   edge('PDA.e', 'MD.m', E);
-  node('P-201', 'PUMP', cool, 800, 300, { e: E, g: G });
-  node('CH4', 'CHILLER', cool, 650, 100, { s: G }, ['s']);
-  node('CDU4', 'CDU', cool, 950, 100, { r: G }, ['r']);
-  device('VS', 'VALVE', cool, 650, 300, G, 'LOCKED_CLOSED');
-  device('VR', 'VALVE', cool, 950, 300, G, 'LOCKED_CLOSED');
-  device('BV4', 'BLEED_VALVE', cool, 800, 545, G, 'CLOSED');
-  node('DRAIN4', 'EQUIPMENT', cool, 950, 545, { g: G });
-  meter('ME', cool, 800, 100, E, 'P-201.e');
-  meter('MG', cool, 650, 430, G, 'P-201.g', 'A4.p');
+  node('P-201', 'PUMP', cool, 800, 300, { e: E, g: G }, [], '480V · 185 PSI');
+  node('CH4', 'CHILLER', cool, 650, 100, { s: G }, ['s'], '185 PSI CHLR');
+  node('CDU4', 'CDU', cool, 950, 100, { r: G }, ['r'], '185 PSI CDU');
+  device('VS', 'VALVE', cool, 650, 300, G, 'LOCKED_CLOSED', '185 PSI VLV');
+  device('VR', 'VALVE', cool, 950, 300, G, 'LOCKED_CLOSED', '185 PSI VLV');
+  device('BV4', 'BLEED_VALVE', cool, 800, 545, G, 'CLOSED', '185 PSI BLD');
+  node('DRAIN4', 'EQUIPMENT', cool, 950, 545, { g: G }, [], 'GLYCOL DRN');
+  meter('ME', cool, 800, 100, E, '480V MTR', 'P-201.e');
+  meter('MG', cool, 650, 430, G, '185 PSI GGE', 'P-201.g', 'A4.p');
   edge('BA.e', 'P-201.e', E);
   edge('P-201.e', 'ME.m', E);
   edge('CH4.s', 'VS.i', G);
@@ -214,28 +216,28 @@ export function buildProcess200Fixture(options: FixtureBuildOptions): SiteSnapsh
   const mcc = zone('Z-MCC', 'MCC Electrical Room', 0, 230);
   const proc = zone('Z-PROC', 'Hydrocarbon Pump Bay', 240, 780);
   const fab = zone('Z-FAB', 'Adjacent Fabrication Bay', 1030, 150);
-  node('U', 'UTILITY_FEED', mcc, 110, 100, { e: E }, ['e']);
-  device('Q1', 'BREAKER', mcc, 110, 220, E, 'CLOSED');
-  device('D1', 'DISCONNECT', mcc, 110, 340, E, 'LOCKED_OPEN');
-  node('P1', 'PUMP', proc, 630, 320, { e: E, si: S, so: S, hi: H, ho: H });
-  meter('ME', mcc, 110, 490, E, 'P1.e');
+  node('U', 'UTILITY_FEED', mcc, 110, 100, { e: E }, ['e'], '480V UTIL');
+  device('Q1', 'BREAKER', mcc, 110, 220, E, 'CLOSED', '480V CB');
+  device('D1', 'DISCONNECT', mcc, 110, 340, E, 'LOCKED_OPEN', '480V DISC');
+  node('P1', 'PUMP', proc, 630, 320, { e: E, si: S, so: S, hi: H, ho: H }, [], '480V · 120/80 PSI');
+  meter('ME', mcc, 110, 490, E, '480V MTR', 'P1.e', 'D1.i', 'D1.o');
   edge('U.e', 'Q1.i', E);
   edge('Q1.o', 'D1.i', E);
   edge('D1.o', 'P1.e', E);
   edge('P1.e', 'ME.m', E);
-  node('S', 'EQUIPMENT', proc, 630, 90, { s: S, r: S }, ['s', 'r']);
-  device('VS', 'VALVE', proc, 475, 190, S, 'LOCKED_CLOSED');
-  device('VSR', 'VALVE', proc, 785, 190, S, 'LOCKED_CLOSED');
+  node('S', 'EQUIPMENT', proc, 630, 90, { s: S, r: S }, ['s', 'r'], '120 PSI STM');
+  device('VS', 'VALVE', proc, 475, 190, S, 'LOCKED_CLOSED', '120 PSI VLV');
+  device('VSR', 'VALVE', proc, 785, 190, S, 'LOCKED_CLOSED', '120 PSI VLV');
   edge('S.s', 'VS.i', S);
   edge('VS.o', 'P1.si', S);
   edge('S.r', 'VSR.i', S);
   edge('VSR.o', 'P1.so', S);
-  node('H', 'EQUIPMENT', fab, 1105, 325, { s: H, r: H }, ['s', 'r']);
-  device('V0', 'VALVE', proc, 945, 445, H, 'LOCKED_CLOSED');
-  device('VI', 'VALVE', proc, 785, 445, H, 'OPEN');
-  device('BY', 'BYPASS_VALVE', proc, 785, 550, H, 'FAILED_OPEN');
-  device('VO', 'VALVE', proc, 945, 285, H, 'LOCKED_CLOSED');
-  device('CV', 'CHECK_VALVE', proc, 785, 285, H, 'OPEN');
+  node('H', 'EQUIPMENT', fab, 1105, 325, { s: H, r: H }, ['s', 'r'], '80 PSI HC');
+  device('V0', 'VALVE', proc, 945, 445, H, 'LOCKED_CLOSED', '80 PSI VLV');
+  device('VI', 'VALVE', proc, 785, 445, H, 'OPEN', '80 PSI VLV');
+  device('BY', 'BYPASS_VALVE', proc, 785, 550, H, 'FAILED_OPEN', '80 PSI BYP');
+  device('VO', 'VALVE', proc, 945, 285, H, 'LOCKED_CLOSED', '80 PSI VLV');
+  device('CV', 'CHECK_VALVE', proc, 785, 285, H, 'OPEN', '80 PSI CHK');
   edge('H.s', 'V0.i', H);
   for (const valve of ['VI', 'BY']) {
     edge('V0.o', valve + '.i', H);
@@ -244,10 +246,10 @@ export function buildProcess200Fixture(options: FixtureBuildOptions): SiteSnapsh
   edge('P1.ho', 'CV.i', H, true);
   edge('CV.o', 'VO.i', H, true);
   edge('VO.o', 'H.r', H, true);
-  device('BS', 'BLEED_VALVE', proc, 310, 90, S, 'CLOSED');
-  device('BH', 'BLEED_VALVE', proc, 310, 550, H, 'CLOSED');
-  meter('MS', proc, 310, 220, S, 'P1.si', 'P1.so', 'AS.p');
-  meter('MH', proc, 310, 425, H, 'P1.hi', 'P1.ho', 'AH.p');
+  device('BS', 'BLEED_VALVE', proc, 310, 90, S, 'CLOSED', '120 PSI BLD');
+  device('BH', 'BLEED_VALVE', proc, 310, 550, H, 'CLOSED', '80 PSI BLD');
+  meter('MS', proc, 310, 220, S, '120 PSI GGE', 'P1.si', 'P1.so', 'AS.p');
+  meter('MH', proc, 310, 425, H, '80 PSI GGE', 'P1.hi', 'P1.ho', 'AH.p', 'CV.i', 'CV.o');
   accumulator('AS', proc, 475, 90, S, 'P1.si', 'BS', 'MS', '120.0');
   accumulator('AH', proc, 475, 550, H, 'P1.hi', 'BH', 'MH', '80.0');
   edge('AH.p', 'MH.m', H);

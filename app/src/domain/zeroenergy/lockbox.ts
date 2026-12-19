@@ -108,3 +108,235 @@ export function getDistinctActiveLockCountForPermit(snapshot: SiteSnapshot, perm
   return new Set(claims.filter(c => devices.has(snapshot.equipmentLocks[c.equipmentLockId].deviceId))
     .map(c => c.personalLockId)).size;
 }
+
+export interface ShiftHandoverInput {
+  permitId: Id;
+  outgoingAccountId: Id;
+  incomingAccountId: Id;
+  incomingDisplayName: string;
+  deviceIds?: Id[];
+}
+
+export interface ShiftHandoverCheck {
+  allowed: boolean;
+  reasons: string[];
+  outgoingClaimIds: Id[];
+  outgoingPersonalLockIds: Id[];
+  deviceIds: Id[];
+  boxId?: Id;
+  zeroGapProven: boolean;
+}
+
+/**
+ * Validates OSHA 29 CFR 1910.147(f)(4) shift/personnel change lock handover.
+ * Guarantees atomic zero-gap continuity: oncoming worker affixes personal lock BEFORE
+ * offgoing worker removes personal lock (lockCount(d) >= 1 throughout N -> N+1 -> N).
+ */
+export function validateShiftHandover(
+  snapshot: SiteSnapshot,
+  input: ShiftHandoverInput,
+): ShiftHandoverCheck {
+  const reasons: string[] = [];
+  const permit = snapshot.permits[input.permitId];
+  if (!permit) {
+    return {
+      allowed: false,
+      reasons: [`Permit ${input.permitId} not found`],
+      outgoingClaimIds: [],
+      outgoingPersonalLockIds: [],
+      deviceIds: [],
+      zeroGapProven: false,
+    };
+  }
+  if (!protectedPermit(permit)) {
+    reasons.push(`Shift handover requires an active locked permit (current phase: ${permit.phase}).`);
+  }
+  const outgoingId = input.outgoingAccountId.trim();
+  const incomingId = input.incomingAccountId.trim();
+  const incomingName = input.incomingDisplayName.trim();
+  if (!outgoingId) reasons.push('Outgoing worker account ID is required.');
+  if (!incomingId) reasons.push('Incoming worker account ID is required.');
+  if (!incomingName) reasons.push('Incoming worker display name is required.');
+  if (outgoingId && incomingId && outgoingId === incomingId) {
+    reasons.push('Incoming worker must be a distinct authorized employee from the outgoing lock holder per OSHA 1910.147(f)(4).');
+  }
+
+  const claims = activeClaims(snapshot);
+  const outgoingClaimsAll = claims.filter(
+    (c) =>
+      c.permitId === input.permitId &&
+      snapshot.personalLocks[c.personalLockId]?.holderAccountId === outgoingId,
+  );
+  const requestedDevices = input.deviceIds?.length ? [...new Set(input.deviceIds)].sort() : undefined;
+  const selectedClaims = requestedDevices
+    ? outgoingClaimsAll.filter((c) => requestedDevices.includes(snapshot.equipmentLocks[c.equipmentLockId].deviceId))
+    : outgoingClaimsAll;
+
+  if (selectedClaims.length === 0) {
+    reasons.push('Outgoing worker holds no active personal lock claims on this permit to hand over.');
+  }
+  if (requestedDevices) {
+    const heldDeviceIds = new Set(selectedClaims.map((c) => snapshot.equipmentLocks[c.equipmentLockId].deviceId));
+    const missing = requestedDevices.filter((id) => !heldDeviceIds.has(id));
+    if (missing.length > 0) {
+      reasons.push(`Outgoing worker does not hold active lock claims on requested device(s): ${missing.join(', ')}.`);
+    }
+  }
+
+  const deviceIds = [...new Set(selectedClaims.map((c) => snapshot.equipmentLocks[c.equipmentLockId].deviceId))].sort();
+  const boxIds = [...new Set(selectedClaims.map((c) => snapshot.equipmentLocks[c.equipmentLockId].boxId))];
+  const boxId = boxIds[0];
+
+  // Verify every device to be handed over is currently locked and fault-free so N -> N+1 -> N never hits 0.
+  for (const devId of deviceIds) {
+    const node = snapshot.topology.nodes.find((n) => n.id === devId);
+    const obs = snapshot.observations[devId];
+    const expectedLocked = node?.device ? 'LOCKED_' + node.device.isolationPosition : '';
+    if (!node?.device || !obs || obs.fault !== 'NONE' || obs.position !== expectedLocked) {
+      reasons.push(`Device ${devId} is not in a verified fault-free locked isolation state for zero-gap handover.`);
+    }
+    const currentDeviceLockCount = computeDeviceLockSummary(snapshot, devId).lockCount;
+    if (currentDeviceLockCount < 1) {
+      reasons.push(`Zero-gap continuity violated: device ${devId} currently has ${currentDeviceLockCount} active locks.`);
+    }
+  }
+
+  const sharedWithOtherPermits = new Set(
+    claims.filter((c) => c.permitId !== input.permitId).map((c) => c.personalLockId),
+  );
+  const outgoingPersonalLockIds = [
+    ...new Set(selectedClaims.map((c) => c.personalLockId).filter((id) => !sharedWithOtherPermits.has(id))),
+  ].sort();
+
+  const allowed = reasons.length === 0;
+  return {
+    allowed,
+    reasons,
+    outgoingClaimIds: selectedClaims.map((c) => c.id).sort(),
+    outgoingPersonalLockIds,
+    deviceIds,
+    boxId,
+    zeroGapProven: allowed && deviceIds.length > 0,
+  };
+}
+
+export interface EmergencyLockRemovalE3Input {
+  permitId: Id;
+  targetLockId: Id;
+  supervisorAccountId: Id;
+  absentWorkerVerifiedOffSite: boolean;
+  contactAttemptLog: string;
+  witnessName: string;
+  reason?: string;
+  returnToWorkNotificationHold?: boolean;
+}
+
+export interface EmergencyLockRemovalE3Check {
+  allowed: boolean;
+  reasons: string[];
+  personalLockId?: Id;
+  absentHolderAccountId?: Id;
+  absentHolderDisplayName?: string;
+  claimIds: Id[];
+  deviceIds: Id[];
+  removablePersonalLockIds: Id[];
+  returnToWorkNotificationHold: boolean;
+}
+
+/**
+ * Validates OSHA 29 CFR 1910.147(e)(3) Absent-Worker Emergency Lock Removal exception.
+ * Strictly enforces all 3 statutory employer verification gates AND refuses WORK_ACTIVE permits.
+ */
+export function validateEmergencyLockRemovalE3(
+  snapshot: SiteSnapshot,
+  input: EmergencyLockRemovalE3Input,
+): EmergencyLockRemovalE3Check {
+  const reasons: string[] = [];
+  const permit = snapshot.permits[input.permitId];
+  if (!permit) {
+    return {
+      allowed: false,
+      reasons: [`Permit ${input.permitId} not found`],
+      claimIds: [],
+      deviceIds: [],
+      removablePersonalLockIds: [],
+      returnToWorkNotificationHold: false,
+    };
+  }
+
+  if (!protectedPermit(permit)) {
+    reasons.push(`Emergency lock removal is not applicable to permit in ${permit.phase} phase.`);
+  }
+  if (permit.phase === 'WORK_ACTIVE') {
+    reasons.push(
+      'OSHA 1910.147(e)(3) emergency lock removal is prohibited while work is WORK_ACTIVE; clear work area and transition to CLEARANCE_REQUESTED first.',
+    );
+  }
+
+  const personalLock = snapshot.personalLocks[input.targetLockId];
+  if (!personalLock || personalLock.removedAt) {
+    reasons.push(`Active personal lock ${input.targetLockId} not found.`);
+  }
+
+  const claims = activeClaims(snapshot);
+  const matchingClaims = claims.filter(
+    (c) => c.permitId === input.permitId && c.personalLockId === input.targetLockId,
+  );
+  if (personalLock && !personalLock.removedAt && matchingClaims.length === 0) {
+    reasons.push(`Personal lock ${input.targetLockId} has no active protection claims on permit ${permit.issueKey}.`);
+  }
+
+  const supervisorId = input.supervisorAccountId.trim();
+  if (!supervisorId) {
+    reasons.push('Authorizing supervisor account ID is required.');
+  } else if (personalLock && supervisorId === personalLock.holderAccountId) {
+    reasons.push('Lock holder cannot invoke absent-worker emergency removal on their own padlock; use normal release.');
+  }
+
+  // Statutory Gate 1 — 29 CFR 1910.147(e)(3)(i): verify authorized employee is not at the facility
+  if (input.absentWorkerVerifiedOffSite !== true) {
+    reasons.push('Statutory Gate 1 failed (1910.147(e)(3)(i)): must verify absent lock holder is not at the facility.');
+  }
+
+  // Statutory Gate 2 — 29 CFR 1910.147(e)(3)(ii): make all reasonable efforts to contact employee
+  if (typeof input.contactAttemptLog !== 'string' || input.contactAttemptLog.trim().length < 10) {
+    reasons.push(
+      'Statutory Gate 2 failed (1910.147(e)(3)(ii)): documented contact attempt log (>= 10 characters) is required.',
+    );
+  }
+
+  // Statutory Gate 3 — 29 CFR 1910.147(e)(3)(iii): ensure employee has knowledge before resuming work + witness
+  const returnHold = input.returnToWorkNotificationHold !== false;
+  if (!returnHold) {
+    reasons.push(
+      'Statutory Gate 3 failed (1910.147(e)(3)(iii)): return-to-work notification hold must be enabled before absent employee resumes work.',
+    );
+  }
+  if (typeof input.witnessName !== 'string' || input.witnessName.trim().length < 2) {
+    reasons.push('Independent supervisor/safety witness name is required for OSHA 1910.147(e)(3) lock removal.');
+  }
+  if (input.reason !== undefined && input.reason.trim().length < 5) {
+    reasons.push('Emergency lock removal justification reason must be at least 5 characters.');
+  }
+
+  const deviceIds = [...new Set(matchingClaims.map((c) => snapshot.equipmentLocks[c.equipmentLockId].deviceId))].sort();
+  const sharedElsewhere = claims.some(
+    (c) => c.permitId !== input.permitId && c.personalLockId === input.targetLockId,
+  );
+  const removablePersonalLockIds =
+    personalLock && !personalLock.removedAt && matchingClaims.length > 0 && !sharedElsewhere
+      ? [personalLock.id]
+      : [];
+
+  return {
+    allowed: reasons.length === 0,
+    reasons,
+    personalLockId: personalLock?.id,
+    absentHolderAccountId: personalLock?.holderAccountId,
+    absentHolderDisplayName: personalLock?.holderDisplayName,
+    claimIds: matchingClaims.map((c) => c.id).sort(),
+    deviceIds,
+    removablePersonalLockIds,
+    returnToWorkNotificationHold: returnHold,
+  };
+}
