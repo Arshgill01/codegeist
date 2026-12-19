@@ -512,10 +512,10 @@ async function checkDrawing(page,count,context) {
       if(['PV-INV','CB-LOAD'].includes(id)&&b.top>=point.y)errors.push(`${id} not above device`);
       if(['R4','CRIT-LOAD'].includes(id)&&b.top<=point.y)errors.push(`${id} not below device`);
       const status=el.querySelector('.nameplate').textContent;
-      if(id==='R4'&&!/0 feeds.*Blackout/.test(status))errors.push('Missing recorded blackout');
+      if(id==='R4'&&!/BLACKOUT.*0\/2|0 feeds.*Blackout/i.test(status))errors.push('Missing recorded blackout');
       if(id==='PLC-ESTOP'&&!status.includes('Control only'))errors.push('Missing control-only label');
       if(id==='BY'&&!status.includes('Failed open'))errors.push('Missing bypass fault');
-      if(el.dataset.kind==='ACCUMULATOR'&&!/Trapped|Discharging/.test(status))errors.push(`Missing reading at ${id}`);
+      if(el.dataset.kind==='ACCUMULATOR'&&!/TRAPPED|Trapped|Discharging/.test(status))errors.push(`Missing reading at ${id}`);
     }
     let conductor=Infinity,labelGap=Infinity;
     const labels=[];
@@ -989,7 +989,7 @@ async function runSmoke() {
         await page.locator('.step-head').nth(4).click();
         assert.match(await page.locator('.step-body').innerText(),/Jira workflow validator · BLOCK[\s\S]*Proof digest[\s\S]*Expires ·/);
        }else if(surface==='issueContext'){
-        assert.match(await page.locator('.context').innerText(),/P-201 · Stored energy at A4\s*Next: Review BV4, then verify ME and MG\./);
+        assert.match(await page.locator('.context').innerText(),/P-201 · CDU Primary Glycol Pump · Stored energy at A4[\s\S]*P-201 CDU Pump Seal Swap & Coolant Opening[\s\S]*Next: Review BV4, then verify ME and MG\./);
         await capture('issue-context-'+theme);
        }else if(surface==='gadgetView'){
         await page.getByText('Review GND-DC and meter evidence',{exact:true}).waitFor();

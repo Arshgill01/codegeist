@@ -104,7 +104,7 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
  const taps=useMemo(()=>junctions.filter(([a,b])=>routes.some(r=>r.points.slice(1).some(([u,v],i)=>{
    const [c,d]=r.points[i];return a>=Math.min(c,u)&&a<=Math.max(c,u)&&b>=Math.min(d,v)&&b<=Math.max(d,v);
  }))),[junctions,routes]);
- const {labels,missing:unplaced,tags,hops,badges}=useMemo(()=>drawingLabels({t,site,z,stretch,now,routes,taps,lanes,trace:parts,comparison:!!comparison,selected,path:selectedPath,certificate,mono}),
+ const {labels,missing:unplaced,tags,hops,badges,zoneLabels}=useMemo(()=>drawingLabels({t,site,z,stretch,now,routes,taps,lanes,trace:parts,comparison:!!comparison,selected,path:selectedPath,certificate,mono}),
   [t,site,z,stretch,now,routes,taps,lanes,parts,comparison,selected,selectedPath,certificate,mono]);
  useLayoutEffect(()=>{
   const root=svg.current!;
@@ -165,14 +165,20 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
  <g transform={world} className="world">
  {t.zones.map(zone=>{const {x,y,width:a,height:b}=zone.bounds;
   const active=zones?.includes(zone.id);
+  const zl=zoneLabels.get(zone.id);
   return <g key={zone.id} transform={'translate('+x+' '+y+')'} data-zone={zone.id} data-collision={active||undefined}>
   <rect width={a} height={b} className="perimeter" fill={active?'url(#'+prefix+'hatch)':'none'}/>
   <path className="ticks" d={'M0 12V0H12 M'+(a-12)+' 0H'+a+'V12 M0 '+(b-12)+'V'+b+'H12 M'+(a-12)+' '+b+'H'+a+'V'+(b-12)}/>
-  <text x={7/z} y={-7/z} fontSize={11/z} className="zone-label">{a*z>(zone.id.length+zone.label.length+6)*7?zone.id+'  /  '+units(zone.label):zone.id}</text></g>;
+  <text x={zl?zl.localX:7/z} y={-7/z} fontSize={11/z} className={'zone-label'+(zl?.anchor==='end'?' zone-label-end':'')}>{zl?zl.text:zone.id}</text></g>;
  })}
  {routes.map(({edge,points})=>{
   const unknown=[edge.from,edge.to].some(p=>obs.unknownDeviceIds.includes(p.nodeId)||s.observations[p.nodeId]?.position==='UNKNOWN');
-  return <path key={edge.id} data-edge={edge.id} className={'conduit '+(unknown?'unknown':live.has(edge.id)?edge.carrier.startsWith('ELECTRICAL')?'elec':'fluid':'idle')} d={pathData(points)} pathLength={reveal&&live.has(edge.id)?100:undefined}/>;
+  const energized=!unknown&&live.has(edge.id);
+  const carrierClass=edge.carrier.startsWith('ELECTRICAL')?'elec':'fluid';
+  return <g key={edge.id}>
+   <path data-edge={edge.id} className={'conduit '+(unknown?'unknown':energized?carrierClass:'idle')} d={pathData(points)} pathLength={reveal&&energized?100:undefined}/>
+   {energized&&!replay&&!frozenAt&&<path className={'carrier-flow '+carrierClass} d={pathData(points)}/>}
+  </g>;
  })}
  {gaps.map(([a,b],i)=><g key={i}><circle cx={a} cy={b} r={4/z} fill="var(--ze-sheet)"/>
  {routes.filter(r=>r.points.slice(1).some(([u,v],j)=>r.points[j][1]===v&&v===b&&(u-a)*(r.points[j][0]-a)<0)).map(r=><path key={r.edge.id} d={'M'+(a-5/z)+' '+b+'h'+10/z} className={'conduit '+(live.has(r.edge.id)?r.edge.carrier.startsWith('ELECTRICAL')?'elec':'fluid':'idle')}/>)}</g>)}
@@ -189,6 +195,7 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
   {segments.map((points,k)=><path key={k} d={pathData(points)}/>)}
   {tag&&<g transform={`translate(${tag.anchor.x} ${tag.anchor.y}) scale(${1/z})`}>
    {tag.leader&&<line className="leader" x2={tag.leader[0]} y2={tag.leader[1]}/>}
+   <rect className="label-plate proof-plate" x={tag.x-tag.w} y={tag.y-7.5} width={tag.w*2} height="15" rx="2.5"/>
    <text x={tag.x} y={tag.y+4} fontSize="11">{tag.tag}</text></g>}</g>;
  })}
  {parts.map((points,i)=>{const p=hops[i];return <g className={comparison?'comparison':'witness'} data-from={selectedPath?.[i]} data-to={selectedPath?.[i+1]} key={(selectedPath?.join('/')??'')+i}>
@@ -212,7 +219,10 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
   const meter=t.meters.find(m=>m.nodeId===n.id);
   const evidence=meter&&s.meters[meter.id]?.at(-1);
   const dc=ground(n)||n.ports.some(p=>p.carrier==='ELECTRICAL_DC')||n.kind==='METER_POINT'&&n.ports[0]?.carrier.startsWith('ELECTRICAL');
-  return <g key={n.id} data-node={n.id} data-kind={n.kind} data-proof={cuts?.includes(n.id)?'cut':chosen?.nodeIds.includes(n.id)?'path':undefined} data-trace={traced?(comparison?'comparison':'witness'):undefined} transform={'translate('+x+' '+y+')'} className="equipment" role={preview?undefined:'button'} aria-label={name} tabIndex={preview?undefined:current===n.id?0:-1}
+  const isBlackout=n.kind==='RACK_LOAD'&&obs.energizedPorts.filter(p=>p.nodeId===n.id).length===0;
+  const isTrapped=t.residuals.some(r=>r.reservoir.nodeId===n.id&&obs.unresolvedResidualIds.includes(r.id));
+  const crisis=isBlackout?'blackout':isTrapped?'trapped':undefined;
+  return <g key={n.id} data-node={n.id} data-kind={n.kind} data-crisis={crisis} data-proof={cuts?.includes(n.id)?'cut':chosen?.nodeIds.includes(n.id)?'path':undefined} data-trace={traced?(comparison?'comparison':'witness'):undefined} transform={'translate('+x+' '+y+')'} className="equipment" role={preview?undefined:'button'} aria-label={name} tabIndex={preview?undefined:current===n.id?0:-1}
     onKeyDown={e=>{
      if(e.key==='Enter'||e.key===' '){e.preventDefault();onSelect?.(n.id);return}
      const direction:Record<string,Point>={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]};
@@ -231,9 +241,12 @@ export function SchematicCanvas({site,preview,reveal,selected,ledger,replay,onSe
   {certificate?.cutDeviceIds.includes(n.id)&&<path className="cut-bar" transform={`rotate(${angle}) translate(${-14*z} 0)`} d="M-4 -9H4V-6H1V9H-1V-6H-4Z" fill={held?'var(--ze-lock)':'var(--ze-sheet)'}/>}
   {label?.leader&&<line className="leader" x2={label.leader[0]} y2={label.leader[1]}/>}
   {label&&<g className="nameplate" transform={'translate('+label.x+' '+label.y+')'}>
+   <rect className={'label-plate'+(label.tone?' '+label.tone:'')} x={-(label.w+2.5)} y={-(label.h+1.5)} width={(label.w+2.5)*2} height={(label.h+1.5)*2} rx="2.5"/>
    {label.lines.map((line,j)=>{
     const row=label.idBelow?(j||label.lines.length)-1:j;
-    return <text className={j?'rating':'tag-id'} key={j} y={4+14*row-(label.lines.length-1)*7} fontSize={j||z<.9?11:12}>{line}</text>;
+    const kind=label.kinds[j];
+    const lineClass=kind==='id'?'tag-id':kind==='crisis'?'rating crisis-text':kind==='trapped'?'rating trapped-text':kind==='role'?'rating role-text':'rating';
+    return <text className={lineClass} key={j} y={4+14*row-(label.lines.length-1)*7} fontSize={j||z<.9?11:12}>{line}</text>;
    })}
   </g>}
   </g></g>
