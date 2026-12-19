@@ -6,7 +6,7 @@ import {equipmentHeading,human,plural,prose,units,utc} from '../utils/cryptoAndF
 import {EquipmentRelease,PermitStepper,Protection,ReturnHolds,useRecording} from './PermitStepper';
 import {permitStatus,rankedPermits,restricted} from './evidence';
 import {Icon} from './icons';
-import {ground} from './scadaSymbols';
+import {ground,groundStatus} from './scadaSymbols';
 
 export function Lamp({rank}:{rank:number}){
  return <span aria-hidden="true" className="lamp" data-rank={rank}>{['▲','⟠','◐','✓','□','—'][rank]}</span>
@@ -28,9 +28,8 @@ export function InspectorDrawer({site,user,update,nodeId,permitId,select,simulat
  {!node&&<ReturnHolds {...{site,user,record}}/>}
  {record.failure&&<p role="alert" className="hazard">{prose(record.failure.error.message)}</p>}
  {!node&&site.activeDriftAlerts?.map(a=><button className="list-row hazard" key={a.eventSequence} onClick={()=>select(a.equipmentId,a.permitId)}>Drift · {a.issueKey} · {prose(a.summary)}</button>)}
- {node&&<><p>{human(node.kind)}{node.ratedLabel?' · '+units(node.ratedLabel):''}</p>
- {obs&&<b>{human(obs.position)} {obs.fault!=='NONE'?human(obs.fault):''}</b>}
- {ground(node)&&<p>Discharge route · {human(obs?.position??'Unknown')}</p>}
+ {node&&<><p>{ground(node)?'Grounding switch':human(node.kind)}{node.ratedLabel?' · '+units(node.ratedLabel):''}</p>
+ {obs&&<b>{ground(node)?groundStatus(obs.position):human(obs.position)} {obs.fault!=='NONE'?human(obs.fault):''}</b>}
  {node.device&&<><p>{node.device.approvedIsolationDevice?'Approved isolator':node.kind==='BLEED_VALVE'?'Discharge device':'Control only'} · {node.device.procedureId}</p>
  <button className="primary" onClick={()=>simulate(node.id)}>Simulate operating</button>
  <h3>Who remains protected</h3><Protection {...{site,id:node.id,user}}/>

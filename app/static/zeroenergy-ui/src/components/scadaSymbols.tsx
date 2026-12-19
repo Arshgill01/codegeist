@@ -40,4 +40,8 @@ export function ScadaSymbolPreview({kind}:{kind:NodeKind}) {
  return <svg aria-hidden="true" width="52" height="52" viewBox="-26 -26 52 52"><g className="hardware"><SymbolBody kind={kind} position="OPEN"/></g></svg>;
 }
 
-export function ground(node:TopologyNode) { return node.kind==='BLEED_VALVE' && node.ports.some(p=>p.carrier.startsWith('ELECTRICAL')); }
+export function ground(node?:TopologyNode) { return node?.kind==='BLEED_VALVE' && node.ports.some(p=>p.carrier.startsWith('ELECTRICAL_')); }
+export function groundStatus(position?:SwitchState) {
+ return position==='OPEN'||position==='LOCKED_OPEN'?'Ground engaged':
+  position==='CLOSED'||position==='LOCKED_CLOSED'?'Ground disengaged':position==='FAILED_OPEN'?'Failed open':'Unknown';
+}

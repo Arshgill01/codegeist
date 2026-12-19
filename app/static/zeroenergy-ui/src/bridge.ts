@@ -6,7 +6,16 @@ import type {
   ResolverMethodName,
   ResolverResponse,
 } from '../../../src/handlers/resolverContract';
-import type { Id } from '../../../src/domain/zeroenergy/types';
+import type { Id, SwitchAction } from '../../../src/domain/zeroenergy/types';
+import { isValidId } from '../../../src/domain/zeroenergy/validation';
+
+export type StudioView = {
+  lens: 'backfeed' | 'simops';
+  siteId?: Id;
+  revision?: number;
+  actions?: SwitchAction[];
+  preview?: boolean;
+};
 
 export type ResolvedSurfaceKind =
   | 'global'
@@ -27,7 +36,7 @@ export interface ResolvedSurfaceContext {
   issueKey?: string;
   issueId?: string;
   siteId?: Id;
-  studioView?: 'backfeed' | 'simops';
+  studioView?: StudioView;
   unboundPreview?: boolean;
   gadgetId?: string;
   gadgetConfig?: Record<string, unknown>;
@@ -254,9 +263,21 @@ export function extractAutomationExtensionData(ext: Record<string, unknown>): {
   };
 }
 
-function studioView(params:URLSearchParams) {
-  const lens=params.get('lens');
-  return lens==='backfeed'||lens==='simops'?lens:undefined;
+function studioView(params: URLSearchParams): StudioView | undefined {
+  const lens = params.get('lens');
+  if (lens !== 'backfeed' && lens !== 'simops') return;
+  const siteId = params.get('siteId') || undefined;
+  if (!params.has('revision')) return { lens, siteId };
+  const revision = Number(params.get('revision'));
+  if (!siteId || !Number.isSafeInteger(revision) || revision < 0) return;
+  if (lens === 'simops') return { lens, siteId, revision, preview: params.get('preview') === '1' };
+  const actions: SwitchAction[] = [];
+  for (const op of params.get('actions')?.split(',') ?? []) {
+    const [desiredPosition, deviceId, extra] = op.split(':');
+    if (extra !== undefined || !isValidId(deviceId) || (desiredPosition !== 'OPEN' && desiredPosition !== 'CLOSED')) return;
+    actions.push({ deviceId, desiredPosition });
+  }
+  return { lens, siteId, revision, actions };
 }
 
 export async function resolveSurfaceContext(): Promise<ResolvedSurfaceContext> {
@@ -496,16 +517,21 @@ export async function openJiraJql(jql: string): Promise<void> {
   await bridge.router.open(url);
 }
 
-export async function navigateToStudio(projectKey?: string, siteId?: string, lens?: ResolvedSurfaceContext['studioView']): Promise<void> {
+export async function navigateToStudio(projectKey?: string, siteId?: string, review?: StudioView): Promise<void> {
   const params=new URLSearchParams();
   if(siteId)params.set('siteId',siteId);
-  if(lens)params.set('lens',lens);
+  if (review) {
+    params.set('lens', review.lens);
+    if (review.revision !== undefined) params.set('revision', String(review.revision));
+    if (review.actions?.length) params.set('actions', review.actions.map(a => a.desiredPosition + ':' + a.deviceId).join(','));
+    if (review.preview) params.set('preview', '1');
+  }
   const route=params.size?{path:'/?'+params.toString()}:{};
   if (!inForgeIframe) {
     if (typeof window !== 'undefined') {
       const next = new URL(window.location.href);
       next.searchParams.set('surface', projectKey ? 'project' : 'global');
-      next.searchParams.delete('issueKey');
+      for (const key of ['issueKey', 'lens', 'revision', 'actions', 'preview']) next.searchParams.delete(key);
       for(const [name,value] of params)next.searchParams.set(name,value);
       if (projectKey) next.searchParams.set('projectKey', projectKey);
       window.location.assign(next.toString());

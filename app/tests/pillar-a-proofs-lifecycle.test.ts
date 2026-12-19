@@ -404,6 +404,18 @@ test('A2. Menger certificate: Hall 4 P-201 k = 4 eligible-device-disjoint paths 
   assert.equal(verifyIsolationCertificate(hall.topology, permitCert).valid, true);
 });
 
+test('A2b. Another permit’s claims cannot supply isolation credit for a shared device', () => {
+  const hall = buildHall4Fixture(opts);
+  const id = 'DC-102';
+  for (const [key, claim] of Object.entries(hall.claims)) {
+    if (claim.permitId === id && hall.equipmentLocks[claim.equipmentLockId].deviceId === 'TB-1') delete hall.claims[key];
+  }
+  const cert = evaluatePermit(hall, id, { nowIso }).certificate!;
+  assert.deepEqual(cert.cutDeviceIds, ['QA', 'VR', 'VS']);
+  assert.equal(cert.sufficient, false);
+  assert.ok(evaluatePermit(hall, 'DC-101', { nowIso }).certificate!.cutDeviceIds.includes('TB-1'));
+});
+
 test('A3. Menger verifier fails closed on forged digests, forged sufficiency, dropped/overlapping paths, non-isolating devices and topology drift', () => {
   const hall = buildHall4Fixture(opts);
   const cert = computeMinimumIsolation(hall, 'P-201', { nowIso }).certificate!;
@@ -609,6 +621,30 @@ test('A9. Open-bleed blowout & bolted-ground guard: simulateSwitchAction refuses
   assert.equal(simulateSwitchAction(mg, [{ deviceId: 'CB-PV', desiredPosition: 'CLOSED' }], { nowIso }).decision, 'NO_MODELED_CONFLICT');
 });
 
+test('A9b. An open BV4 blowout remains blocked after VR closes again', () => {
+  const hall = buildHall4Fixture(opts);
+  retire(hall, 'DC-102', ['VS', 'VR']);
+  hall.observations.BV4.position = 'OPEN';
+  const transient = simulateSwitchAction(hall, [
+    { deviceId: 'VR', desiredPosition: 'OPEN' }, { deviceId: 'VR', desiredPosition: 'CLOSED' },
+  ], { nowIso });
+  assert.equal(transient.decision, 'BLOCKED');
+  assert.deepEqual(transient.bleedBlowoutHazards?.map(h => h.witness), [['CDU4', 'VR', 'P-201', 'A4', 'BV4']]);
+});
+
+test('A9c. An engaged ground fault remains blocked after CB-PV opens again', () => {
+  const mg = buildMicrogrid500Fixture(opts);
+  retire(mg, 'MG-302', ['CB-PV', 'DC-PV']);
+  mg.observations['GND-DC'].position = 'OPEN';
+  const interrupted = simulateSwitchAction(mg, [
+    { deviceId: 'CB-PV', desiredPosition: 'CLOSED' }, { deviceId: 'CB-PV', desiredPosition: 'OPEN' },
+  ], { nowIso });
+  assert.equal(interrupted.decision, 'BLOCKED');
+  assert.deepEqual(interrupted.bleedBlowoutHazards?.map(h => h.witness), [
+    ['BESS-DC', 'INV-1', 'BUS-480', 'CB-PV', 'PV-INV', 'CAP-DC', 'GND-DC'],
+  ]);
+});
+
 test('A10. Runbook physics: shared-lock verification titles, rated Live-Dead-Live proving voltages, decay waits and port-derived in-series arc-flash guard', () => {
   const hall = composeSwitchingRunbook(buildHall4Fixture(opts), 'P-201', 'BOTH', { nowIso });
   const titles = hall.isolationSteps.map((s) => s.actionTitle);
@@ -625,7 +661,9 @@ test('A10. Runbook physics: shared-lock verification titles, rated Live-Dead-Liv
   const m13k = mv.steps.find((s) => s.meterId === 'M-13K')!;
   assert.equal(m13k.requiresLiveDeadLive, true);
   assert.match(m13k.instruction, /13800\.0 V/);
-  const pv = composeSwitchingRunbook(mg, 'PV-INV', 'ISOLATE', { nowIso });
+  const pv = composeSwitchingRunbook(mg, 'PV-INV', 'BOTH', { nowIso });
+  assert.match(pv.isolationSteps.find(s => s.deviceId === 'GND-DC')!.proofNote, /Ground engaged at GND-DC/);
+  assert.match(pv.restorationSteps.find(s => s.deviceId === 'GND-DC')!.proofNote, /Ground disengaged at GND-DC/);
   assert.equal(pv.status, 'PROVEN');
   assert.match(pv.steps.find((s) => s.meterId === 'M-DC')!.proofNote, /800\.0 V proving source after waiting for modeled stored-energy decay/);
   assert.match(pv.steps.find((s) => s.meterId === 'M-480')!.proofNote, /480\.0 V proving source/);

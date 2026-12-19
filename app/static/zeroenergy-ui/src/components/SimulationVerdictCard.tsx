@@ -134,10 +134,11 @@ export function SimulationVerdictCard({site,result,error,queue,setQueue,goal,wit
  <select aria-label="Add operation" value="" onChange={e=>setQueue([...queue,...suggestion(site,e.target.value)])}><option value="" disabled>Add operation</option>{nodes.map(n=><option key={n.id}>{n.id}</option>)}</select></div>
  </section>
 }
-export function EmbeddedSimulation({site,target}:{site:SiteViewPayload;target?:string}){
+export function EmbeddedSimulation({site,target,review}:{site:SiteViewPayload;target?:string;review?:(actions:SwitchAction[])=>void}){
  const [queue,change]=useState(()=>suggestion(site));
  const sim=useSimulation(site,queue);
  const witness=witnessFor(sim.result,target??'P-201');
  const [compare,toggle]=useState(false);
- return <SimulationVerdictCard embedded {...sim} {...{site,queue,witness,compare}} setQueue={q=>{toggle(false);change(q)}} onCompare={()=>toggle(!compare)}/>
+ return <><SimulationVerdictCard embedded {...sim} {...{site,queue,witness,compare}} setQueue={q=>{toggle(false);change(q)}} onCompare={()=>toggle(!compare)}/>
+ {review&&<button className="primary" onClick={()=>review(compare?alternative(sim.result)?.actions??queue:queue)}>Review in Studio</button>}</>
 }

@@ -137,6 +137,13 @@ export function simulateSwitchAction(
   let blocked = false;
   const conflicts = new Set<Id>(), recharged = new Set<Id>();
   const blockers = new Map<Id, BlockingPermit>(), exposed = new Map<Id, BlockingPermit>();
+  const hazards = new Map<Id, BleedBlowoutHazard>();
+  function checkDischargeRoutes() {
+    for (const hazard of detectBleedBlowoutHazards(site, current.graph)) {
+      blocked = true;
+      if (!hazards.has(hazard.bleedDeviceId)) hazards.set(hazard.bleedDeviceId, hazard);
+    }
+  }
   const claims = activeClaims(site);
   const permits = exposedWork(site).sort((a, b) => a.id < b.id ? -1 : 1);
   for (const { deviceId, desiredPosition } of actions) {
@@ -155,6 +162,7 @@ export function simulateSwitchAction(
     else if (changing) site.observations[deviceId] = { ...o, position: desiredPosition, observedAt: nowIso };
     const prior = current;
     current = inspect(site, now);
+    checkDischargeRoutes();
     for (const r of site.topology.residuals) {
       const k = portKey(r.reservoir);
       if (!prior.energy.primary.has(k) && current.energy.primary.has(k)) {
@@ -212,8 +220,8 @@ export function simulateSwitchAction(
       if (newlyLive || lostDischarge) exposed.set(p.id, item);
     }
   }
-  const bleedBlowoutHazards = detectBleedBlowoutHazards(site, current.graph);
-  if (bleedBlowoutHazards.length) blocked = true;
+  if (current === before) checkDischargeRoutes();
+  const bleedBlowoutHazards = [...hazards.values()];
   const decision = blocked || blockers.size ? 'BLOCKED' : unknown ? 'UNKNOWN' : 'NO_MODELED_CONFLICT';
   const refs = (keys: Iterable<string>) => [...keys].sort().map(k => current.graph.refs.get(k)!);
   return {

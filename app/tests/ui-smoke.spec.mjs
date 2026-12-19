@@ -275,6 +275,10 @@ async function verifyComponentsAndWebCryptoViaViteSsr() {
     assert.equal(proof(site,cert,{permit:{...scope.permit,id:'other'}}),undefined);
     assert.equal(proof(site,cert,{permit:{...scope.permit,scope:{...scope.permit.scope,protectedPorts:[scope.permit.scope.protectedPorts[0]]}}}),undefined);
     const {certifyIsolation}=await ssrServer.ssrLoadModule(path.join(REPO_ROOT,'app/src/domain/zeroenergy/certification.ts'));
+    const extra=certifyIsolation(site.snapshot,scope.permit.scope.protectedPorts,[...cert.cutDeviceIds,'QB'],cert.subject);
+    assert.equal(extra.sufficient,true);
+    assert.equal(proof(site,extra,scope),undefined,'A sufficient cut cannot credit an unsecured QB');
+    assert.equal(proof({...site,snapshot:{...site.snapshot,claims:{}}},cert,scope),undefined,'Permit claims are required');
     const sufficient=certifyIsolation(site.snapshot,scope.permit.scope.protectedPorts,[...cert.cutDeviceIds,'QB'],'plan:P-201');
     const largerCut={targetNodeId:'P-201',barriers:1,isolators:sufficient.cutDeviceIds};
     assert.equal(proof(site,sufficient,largerCut)?.optimalityCertified,false,'Valid non-minimal cut is sufficient, not optimal');
@@ -473,9 +477,10 @@ async function settleDrawing(page) {
   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
 }
 
+let minConductor=Infinity,minLabel=Infinity;
 async function checkDrawing(page,count,context) {
   await settleDrawing(page);
-  const defects=await page.locator('.world').evaluate((world,count)=>{
+  const {defects,conductor,labelGap}=await page.locator('.world').evaluate((world,count)=>{
     const all=selector=>[...world.querySelectorAll(selector)];
     const project=(el,x,y)=>new DOMPoint(x,y).matrixTransform(el.getScreenCTM());
     const nodes=all('[data-node]').map(el=>({id:el.dataset.node,el,...{point:project(el,0,0)}}));
@@ -512,22 +517,36 @@ async function checkDrawing(page,count,context) {
       if(id==='BY'&&!status.includes('Failed open'))errors.push('Missing bypass fault');
       if(el.dataset.kind==='ACCUMULATOR'&&!/Trapped|Discharging/.test(status))errors.push(`Missing reading at ${id}`);
     }
+    let conductor=Infinity,labelGap=Infinity;
     const labels=[];
     const obstacles=all('.tap,.hardware,.cut-bar,.padlock,.witness circle,.arrow').map(el=>({el,b:el.getBoundingClientRect()}));
     for(const text of all('.nameplate text,.proof-lane text,.witness text,.zone-label,.padlock text')){
       const b=text.getBoundingClientRect();
       const overlaps=r=>b.right>r.left&&b.left<r.right&&b.bottom>r.top&&b.top<r.bottom;
-      const hit=segments.find(overlaps);
-      if(hit)errors.push(`${text.textContent} on ${hit.source}`);
+      const gap=r=>Math.hypot(Math.max(0,b.left-r.right,r.left-b.right),Math.max(0,b.top-r.bottom,r.top-b.bottom));
+      for(const segment of segments){
+        const distance=gap(segment);
+        conductor=Math.min(conductor,distance);
+        if(distance<4)errors.push(`${text.textContent} only ${distance}px from ${segment.source}`);
+      }
       const mark=obstacles.find(o=>!o.el.contains(text)&&!(o.el.matches('circle')&&o.el.parentNode===text.parentNode)&&overlaps(o.b));
       if(mark)errors.push(`${text.textContent} overlaps ${mark.el.getAttribute('class')??mark.el.tagName}`);
-      const overlap=labels.find(label=>overlaps(label.b));
-      if(overlap)errors.push(`${text.textContent} overlaps ${overlap.label}`);
-      labels.push({b,label:text.textContent});
+      for(const label of labels){
+        if(text.parentNode===label.parent&&label.parent.matches('.nameplate')){
+          if(overlaps(label.b))errors.push(`${text.textContent} overlaps ${label.text}`);
+          continue;
+        }
+        const distance=gap(label.b);
+        labelGap=Math.min(labelGap,distance);
+        if(distance<6)errors.push(`${text.textContent} only ${distance}px from ${label.text}`);
+      }
+      labels.push({b,text:text.textContent,parent:text.parentNode});
     }
     if(all('.proof-lane,.witness').some(g=>!g.querySelector('text')))errors.push('Missing proof or hop label');
-    return errors;
+    return {defects:errors,conductor,labelGap};
   },count);
+  minConductor=Math.min(minConductor,conductor);
+  minLabel=Math.min(minLabel,labelGap);
   assert.deepEqual(defects,[],context);
   assert.equal(await page.locator('.drawing-warning').count(),0,context);
   const clipped=await page.locator('.title-block>*,.command,.proof-count,.hud,.track,.ze-evidence').evaluateAll(elements=>
@@ -715,8 +734,10 @@ async function checkRecord(page){
 
 async function checkMeterRefusal(page){
   const form=page.locator('[data-meter="M-DC"]');
-  await page.getByRole('button',{name:/Record ground engaged/}).click();
+  assert.match(await page.locator('.discharge').innerText(),/GND-DC · Ground disengaged/);
+  await page.getByRole('button',{name:/Record ground engagement/}).click();
   await page.locator('[data-discharging=true]').waitFor();
+  assert.match(await page.locator('.discharge').innerText(),/GND-DC · Ground engaged/);
   await page.locator('.step-head').nth(3).click();
   const label=page.locator('[data-node="CAP-DC"] .nameplate');
   assert.match(await label.textContent(),/Discharging.*00:\d+.*~[\d.]+\sV/);
@@ -877,12 +898,21 @@ async function runSmoke() {
      await page.setViewportSize({width:1440,height:900});
      await goto('global');
      await checkKeyboard(page);
+     await page.locator('.permit-row').filter({hasText:'DC-101'}).click();
+     await page.evaluate(()=>{const now=Date.now;Date.now=()=>now()-3600000});
+     await click('Runbook & danger tag');
+     await page.locator('.certificate h2').filter({hasText:'Zero-energy certificate'}).waitFor();
+     await page.locator('.certificate td').filter({hasText:'Accepted'}).first().waitFor();
+     const captured=await page.locator('.certificate p').filter({hasText:'Captured '}).innerText();
+     assert.ok(Math.abs(Date.parse(captured.slice(9))-Date.now())<60000,captured);
+     await capture('certificate-clock-skew');
      await assertReadOnly();
      for(const theme of THEMES){
       for(const surface of SURFACES){
        await page.setViewportSize(surface==='global'?{width:1440,height:900}:{width:1280,height:800});
        await goto(surface,theme);
        assert.equal(await page.getAttribute('html','data-ze-theme'),theme);
+       assert.equal(await page.locator('head meta[name=darkreader-lock]').count(),1);
        assert.equal(await page.locator('.ze-surface').count(),1);
        assert.equal(await page.locator('[style],style').count(),0);
        assert.doesNotMatch(await page.locator('body').innerText(),EMOJI);
@@ -916,6 +946,24 @@ async function runSmoke() {
         await checkActiveControl(page.locator('.barrier-choice [aria-pressed=true]'));
         await checkDrawing(page,24,'Hall 4 proof');
         await capture('proof-'+theme);
+        const active=page.locator('.step-head[aria-current=step]');
+        assert.equal(await active.getAttribute('aria-expanded'),'false');
+        const lanes=page.locator('.proof-lane[role=button][tabindex="0"]');
+        assert.equal(await lanes.count(),4);
+        await lanes.first().locator('text').click();
+        assert.equal(await lanes.first().getAttribute('aria-pressed'),'true');
+        const selectedCut=page.locator('[data-proof=cut]');
+        const cut=await selectedCut.getAttribute('data-node');
+        const detail=await page.locator('.lane-detail').innerText();
+        assert.ok(detail.startsWith('P1 · Cut '+cut+' · '));
+        assert.equal(detail.split(' · ')[2],(await lanes.first().getAttribute('aria-label')).split(' · ')[1]);
+        await checkDrawing(page,24,'Selected proof lane');
+        await capture('selected-path-'+theme);
+        await lanes.nth(1).press('Enter');
+        assert.equal(await lanes.first().getAttribute('aria-pressed'),'false');
+        assert.notEqual(await selectedCut.getAttribute('data-node'),cut);
+        await lanes.nth(1).press('Space');
+        assert.equal(await selectedCut.count(),0);
         await click('Runbook & danger tag');
         await page.getByRole('button',{name:'Download HTML',disabled:false}).waitFor();
         await page.getByText('Runbook · Proof incomplete',{exact:true}).waitFor();
@@ -953,15 +1001,34 @@ async function runSmoke() {
         const review=await page.getByRole('button',{name:'Review in Studio'}).boundingBox();
         assert.ok(review.y+review.height<650);
         await capture('cmd-backfeed-'+theme);
+        if(theme==='light'){
+          await page.getByLabel('Device 1').selectOption('QB');
+          await page.getByRole('heading',{name:'No modeled conflict'}).waitFor();
+        }
         await assertReadOnly();
         await click('Review in Studio');
-        await page.locator('.ze-studio .witness').first().waitFor();
+        await page.locator('.ze-studio .simulation').waitFor();
+        if(theme==='light'){
+          await page.getByRole('heading',{name:'No modeled conflict'}).waitFor();
+          assert.equal(await page.getByLabel('Device 1').inputValue(),'QB');
+          assert.equal(await page.getByLabel('Proposed position 1').inputValue(),'CLOSED');
+          await capture('cmd-qb-arrival');
+        }else await page.locator('.ze-studio .witness').first().waitFor();
+        assert.ok(new URL(page.url()).searchParams.has('revision'));
+        assert.ok(await page.evaluate(()=>window.resolverCalls.includes('simulateSwitch')));
+        await assertReadOnly();
         assert.equal(new URL(page.url()).searchParams.get('siteId'),'hall-4');
         assert.equal(await page.locator('[role=radio][aria-checked=true]').innerText(),'What-if');
        }else if(surface==='cmdSimops'){
         await click('Preview repair');
         await page.getByText(/Finish 12:00/).waitFor();
         await checkSchedule(page,true);
+        await assertReadOnly();
+        await click('Review in Studio');
+        await page.locator('.ze-studio .schedule-review').getByText(/Finish 12:00/).waitFor();
+        assert.ok(await page.evaluate(()=>window.resolverCalls.includes('previewSimops')));
+        await checkSchedule(page,true);
+        await capture('cmd-schedule-arrival-'+theme);
         await assertReadOnly();
        }else if(surface==='automationConfig'){
         await page.selectOption('#ze-auto-action','compute-safe-isolation');
@@ -998,6 +1065,18 @@ async function runSmoke() {
      await click('NOW');
      await page.locator('.permit-row').first().waitFor();
      await goto('global');
+     for(const width of [1440,1280,1024,760,759,600]){
+       await page.setViewportSize({width,height:800});
+       await settleDrawing(page);
+       const notch=await page.locator('.schedule-track path[stroke-width="6"]').first().boundingBox();
+       await page.mouse.click(notch.x+notch.width/2,notch.y+notch.height/2);
+       assert.equal(await page.getByLabel('Planned minute').getAttribute('aria-valuetext'),'09:30 UTC',`Notch at ${width}`);
+       assert.equal(await page.locator('[data-collision] .perimeter[fill^="url"]').count(),2);
+       if(width===760)await capture('collapsed-notch-760');
+       await click('NOW');
+       await page.locator('.permit-row').first().waitFor();
+     }
+     await page.setViewportSize({width:1280,height:800});
      await page.locator('.axis button').filter({hasText:'SIMOPS'}).click();
      await page.locator('.ze-evidence button').filter({hasText:'Spatial'}).first().click();
      assert.equal(await page.locator('[data-collision]').count(),2);
@@ -1062,6 +1141,7 @@ async function runSmoke() {
      await goto('global','dark','&siteId=microgrid-500');
      await checkRestoration(page);
      assert.deepEqual(errors,[]);
+     console.log(`[ui-smoke] Minimum clearances in CSS px: conductor ${minConductor}, independent labels ${minLabel}.`);
      console.log(`[ui-smoke] Playwright passed 9 routes × 2 themes, 66 IDs × ${sizes.length} widths, 3 incidents, proof, replay, SIMOPS (max error ${worst} CSS px), keyboard, print/HTML, meter refusals and E3 restoration.`);
      console.log(`[ui-smoke] No console errors, external requests or analysis writes. ${captures.length} captures.`);
     }finally{await browser.close()}
