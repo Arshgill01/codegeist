@@ -1,9 +1,47 @@
+import { parseCanonicalDecimal } from './canonical';
 import { activeClaims, getDistinctActiveLockCountForPermit, protectedPermit } from './lockbox';
 import { energySources, flood, freshZero, paths } from './reachability';
 import { expandGraph, portKey, secured } from './topology';
 import type {
-  Id, IsolationRequirement, JiraPermitEntityProperty, NormalPhase, PermitEvaluation, SiteSnapshot,
+  Id, IsolationRequirement, JiraPermitEntityProperty, LiveDeadLiveCheck, NormalPhase, PermitEvaluation, SiteSnapshot,
 } from './types';
+
+export interface LiveDeadLiveValidationResult {
+  valid: boolean;
+  reasons: string[];
+}
+
+/**
+ * Validates optional NFPA 70E 120.5(7) Live-Dead-Live 3-point instrument verification metadata.
+ * When attached to MeterEvidence, both pre-test and post-test known-live readings must be strictly
+ * positive canonical decimals and the target-dead reading must be exact zero at meter precision.
+ */
+export function validateLiveDeadLiveCheck(
+  check: LiveDeadLiveCheck,
+  expectedUnit: 'V' | 'PSI',
+  precision: number,
+): LiveDeadLiveValidationResult {
+  const reasons: string[] = [];
+  if (!check.knownLiveSourceLabel || !check.knownLiveSourceLabel.trim()) {
+    reasons.push('Known live source label is required for Live-Dead-Live verification.');
+  }
+  if (check.unit !== expectedUnit) {
+    reasons.push(`Live-Dead-Live unit ${check.unit} does not match meter unit ${expectedUnit}.`);
+  }
+  const pre = parseCanonicalDecimal(check.preTestLiveReading);
+  if (!pre || pre.negative || pre.isExactZero) {
+    reasons.push(`Pre-test live reading "${check.preTestLiveReading}" must be a positive live value.`);
+  }
+  const expectedZero = precision === 0 ? '0' : '0.' + '0'.repeat(precision);
+  if (check.targetDeadReading !== expectedZero) {
+    reasons.push(`Target dead reading "${check.targetDeadReading}" must match exact zero "${expectedZero}".`);
+  }
+  const post = parseCanonicalDecimal(check.postTestLiveReading);
+  if (!post || post.negative || post.isExactZero) {
+    reasons.push(`Post-test live reading "${check.postTestLiveReading}" must be a positive live value.`);
+  }
+  return { valid: reasons.length === 0, reasons };
+}
 
 export interface PermitEvalOptions {
   nowIso?: string;
@@ -53,7 +91,24 @@ export function evaluatePermit(
   }).sort();
   const meterIds = new Set(p.scope.requiredMeterIds);
   for (const r of t.residuals) if (residualIds.has(r.id)) for (const id of r.meterIds) meterIds.add(id);
-  const missingMeterIds = [...meterIds].filter(id => !freshZero(snapshot, id, p.isolationEpoch, now, -Infinity, p.id)).sort();
+  const failedLiveDeadLiveMeterIds: Id[] = [];
+  const missingMeterIds = [...meterIds].filter(id => {
+    if (!freshZero(snapshot, id, p.isolationEpoch, now, -Infinity, p.id)) return true;
+    const meter = t.meters.find(m => m.id === id);
+    const scoped = (snapshot.meters[id] ?? []).filter(e => e.isolationEpoch === p.isolationEpoch &&
+      'permitId' in e && e.permitId === p.id);
+    if (meter && scoped.length) {
+      const latestTime = Math.max(...scoped.map(e => Date.parse(e.measuredAt)));
+      const latestEntries = scoped.filter(e => Date.parse(e.measuredAt) === latestTime);
+      const invalidLdl = latestEntries.some(e =>
+        e.liveDeadLiveCheck !== undefined && !validateLiveDeadLiveCheck(e.liveDeadLiveCheck, meter.unit, meter.precision).valid);
+      if (invalidLdl) {
+        failedLiveDeadLiveMeterIds.push(id);
+        return true;
+      }
+    }
+    return false;
+  }).sort();
   const lockCount = getDistinctActiveLockCountForPermit(snapshot, permitId);
   const active = protectedPermit(p);
   const backfeed = p.holds.includes('BACKFEED_BLOCKED') || (active && witnesses.length > 0);
@@ -69,6 +124,9 @@ export function evaluatePermit(
   if (unresolvedResidualIds.length) blockingReasons.push('Stored energy at ' + unresolvedResidualIds.join(', '));
   if (targets.some(k => !t.meters.some(m => meterIds.has(m.id) && m.covers.some(ref => portKey(ref) === k)))) {
     blockingReasons.push('Missing meter coverage for protected ports');
+  }
+  if (failedLiveDeadLiveMeterIds.length) {
+    blockingReasons.push('Failed NFPA 70E Live-Dead-Live instrument check on ' + failedLiveDeadLiveMeterIds.sort().join(', '));
   }
   if (missingMeterIds.length) blockingReasons.push('Missing fresh zero readings from ' + missingMeterIds.join(', '));
   const zeroEnergyVerified = active && !blockingReasons.length;
