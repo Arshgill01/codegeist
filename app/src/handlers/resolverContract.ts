@@ -113,6 +113,11 @@ export interface BootstrapResponse {
   };
 }
 
+export interface CompatibleProjectsResponse {
+  compatibleProjects: CompatibleProjectInfo[];
+  filteredProjectNotes: string[];
+}
+
 export interface JiraSearchCandidate {
   issueId: string;
   issueKey: string;
@@ -461,6 +466,7 @@ export const LIFECYCLE_RESOLVER_METHODS = {
   acknowledgeEmergencyRemoval: 'acknowledgeEmergencyRemoval',
   reconcilePendingOutbox: 'reconcilePendingOutbox',
   inspectAuditForensics: 'inspectAuditForensics',
+  listCompatibleProjects: 'listCompatibleProjects',
 } as const;
 
 export const ALL_RESOLVER_METHODS = {
@@ -477,7 +483,11 @@ export type LifecycleResolverMethodName =
 export type ResolverMethodName = keyof ResolverMethodMap;
 
 export interface ResolverMethodMap {
-  getBootstrap: { req: { projectKey?: string; issueKey?: string; siteId?: Id }; res: BootstrapResponse };
+  getBootstrap: {
+    req: { projectKey?: string; issueKey?: string; siteId?: Id; includeProjects?: boolean };
+    res: BootstrapResponse;
+  };
+  listCompatibleProjects: { req: Record<string, never>; res: CompatibleProjectsResponse };
   getSiteState: { req: { siteId: Id; includeOutbox?: boolean }; res: SiteViewPayload };
   seedPresetSite: { req: SeedPresetRequest; res: SeedPresetResponse };
   cleanupExampleSite: { req: CleanupSiteRequest; res: CleanupSiteResponse };

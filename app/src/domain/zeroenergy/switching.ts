@@ -98,6 +98,7 @@ function alternative(
   const key = (s: SiteSnapshot) => devices.map(id => s.observations[id].position === 'OPEN' ? '0' : '1').join('');
   const queue = [{ site: initial, actions: [] as SwitchAction[] }];
   const seen = new Set([key(initial)]);
+  const maxQueue = Math.min(Math.max(max * 4, 64), 8000);
   for (let i = 0; i < queue.length; i++) {
     if (i >= max) return unavailable(true);
     const { site, actions } = queue[i];
@@ -117,6 +118,7 @@ function alternative(
       if (seen.has(k)) continue;
       if (simulateSwitchAction(site, [action], { nowIso }).decision !== 'NO_MODELED_CONFLICT') continue;
       seen.add(k);
+      if (queue.length >= maxQueue) return unavailable(true);
       queue.push({ site: next, actions: [...actions, action] });
     }
   }
@@ -235,7 +237,7 @@ export function simulateSwitchAction(
     residualsRecharged: [...recharged].sort(), conflictingLockIds: [...conflicts].sort(),
     ...(bleedBlowoutHazards.length ? { bleedBlowoutHazards } : {}),
     ...(decision === 'BLOCKED' && options.serviceGoal ? {
-      safeAlternative: alternative(snapshot, options.serviceGoal, nowIso, options.maxStates ?? 10000),
+      safeAlternative: alternative(snapshot, options.serviceGoal, nowIso, options.maxStates ?? 2000),
     } : {}),
   };
 }

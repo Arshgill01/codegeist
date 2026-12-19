@@ -1,6 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
+import { buildHall4Fixture, buildProcess200Fixture } from '../src/domain/zeroenergy/fixtures';
+import { buildMicrogrid500Fixture } from '../src/domain/zeroenergy/microgridFixture';
+import { computeMinimumIsolation } from '../src/domain/zeroenergy/isolation';
+import { evaluateResidualDecay } from '../src/domain/zeroenergy/decay';
+import { analyzeN1Resilience } from '../src/domain/zeroenergy/resilience';
+import { simulateSwitchAction } from '../src/domain/zeroenergy/switching';
+import {
+  MAX_IMPORT_NODES,
+  MAX_IMPORT_SWITCHES,
+  parseTopologyJson,
+} from '../src/domain/zeroenergy/topology';
+import type { Topology } from '../src/domain/zeroenergy/types';
 import {
   JiraAdapter,
   RECEIPT_COMMENT_PROPERTY_KEY,
@@ -9,10 +21,19 @@ import {
   type JiraHttpRequest,
   type JiraHttpResponse,
 } from '../src/jira/jiraAdapter';
-import { SafetyCommandService } from '../src/services/safetyCommandService';
-import { InMemoryKvsDriver, SafetyStore } from '../src/storage/safetyStore';
+import {
+  REDACTED_ISSUE_LABEL,
+  REDACTED_WORKER_LABEL,
+  redactDeviceLockSummaryForUser,
+  redactSiteViewForUser,
+  sanitizeText,
+} from '../src/services/redactionService';
+import { SafetyCommandError, SafetyCommandService } from '../src/services/safetyCommandService';
+import { MAX_TRACKED_COMMANDS, SafetyStore } from '../src/storage/safetyStore';
+import { InMemoryKvsDriver } from './helpers/inMemoryKvsDriver';
 import { createResolverDefinitions } from '../src/handlers/resolver';
-import { RESOLVER_METHODS } from '../src/handlers/resolverContract';
+import { LIFECYCLE_RESOLVER_METHODS, RESOLVER_METHODS } from '../src/handlers/resolverContract';
+import { createIssueUpdatedTriggerHandler } from '../src/handlers/issueTrigger';
 
 function extractZeProofGateExpression(manifestText: string): string {
   const start = manifestText.indexOf('    - key: ze-proof-gate');
@@ -548,4 +569,566 @@ test('CP1.3 Reset Demo Site cleanly deletes [ZeroEnergy Example] tickets contain
   assert.ok(mock.issuesById.has(issues[3].id));
   assert.equal(issues[3].properties['com.zeroenergy.permit'], undefined);
   assert.equal(await store.getSiteHead(siteId), undefined);
+});
+
+// =============================================================================
+// Checkpoint 2 Tests — Bootstrap Storm, 4-Frame Replay, Substation 500, Hardening
+// =============================================================================
+
+test('CP2.1 getBootstrap skips project discovery when sites exist, avoids double-loading activeSite, and exposes lazy listCompatibleProjects RPC', async () => {
+  const discoveryPaths: string[] = [];
+  const base = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const origRequest = base.jira['driver'];
+  const trackingJira = new JiraAdapter(async (req) => {
+    if (
+      req.path.startsWith('/rest/api/3/project/search') ||
+      req.path.startsWith('/rest/api/3/mypermissions') ||
+      req.path.startsWith('/rest/api/3/issue/createmeta')
+    ) {
+      discoveryPaths.push(req.path);
+    }
+    return origRequest(req);
+  });
+
+  const kvs = new InMemoryKvsDriver();
+  const store = new SafetyStore(kvs);
+  let loadCount = 0;
+  const origLoad = store.loadSiteSnapshot.bind(store);
+  store.loadSiteSnapshot = async (sid) => {
+    loadCount += 1;
+    return origLoad(sid);
+  };
+
+  const service = new SafetyCommandService({ jira: trackingJira, store });
+
+  // 1. With 0 sites, getBootstrap auto-discovers projects for 1-click onboarding
+  const emptyBoot = await service.getBootstrap({});
+  assert.equal(emptyBoot.sites.length, 0);
+  assert.equal(emptyBoot.compatibleProjects.length, 1);
+  assert.ok(discoveryPaths.length >= 3);
+
+  // Seed 2 sites (Hall 4 + Substation 500)
+  const s1 = await service.seedPresetSite({ presetId: 'hall-4', projectKey: 'OPS', issueTypeId: '10001' });
+  await service.seedPresetSite({ presetId: 'microgrid-500', projectKey: 'OPS', issueTypeId: '10001' });
+
+  // 2. With sites present, default getBootstrap performs ZERO project discovery calls and loads each site ONCE (no activeSite reload!)
+  discoveryPaths.length = 0;
+  loadCount = 0;
+  const fastBoot = await service.getBootstrap({ siteId: s1.site.snapshot.siteId });
+  assert.equal(discoveryPaths.length, 0, 'getBootstrap must NOT run discoverCompatibleProjects when sites exist');
+  assert.equal(fastBoot.compatibleProjects.length, 0);
+  assert.equal(fastBoot.sites.length, 2);
+  assert.equal(fastBoot.activeSite?.snapshot.siteId, s1.site.snapshot.siteId);
+  assert.equal(loadCount, 2, 'getBootstrap must load each of the 2 sites exactly once (no duplicate activeSite reload)');
+
+  // 3. Explicit includeProjects: true or lazy listCompatibleProjects RPC fetches projects on demand
+  const resolver = createResolverDefinitions(service) as unknown as (
+    req: unknown,
+  ) => Promise<{ ok: boolean; data?: { compatibleProjects: unknown[] } }>;
+  const lazyRes = await resolver({
+    call: { functionKey: LIFECYCLE_RESOLVER_METHODS.listCompatibleProjects, payload: {} },
+    context: {},
+  });
+  assert.equal(lazyRes.ok, true);
+  assert.equal(lazyRes.data?.compatibleProjects.length, 1);
+  assert.ok(discoveryPaths.length >= 3);
+});
+
+test('CP2.2 Hall 4 seeds 4 realistic SHA-256 hash-chained replay frames (#1-#4) animating baseline -> locks -> padlocks -> verified', async () => {
+  const mock = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const store = new SafetyStore(new InMemoryKvsDriver());
+  const service = new SafetyCommandService({ jira: mock.jira, store });
+
+  const seeded = await service.seedPresetSite({ presetId: 'hall-4', projectKey: 'OPS' });
+  const siteId = seeded.site.snapshot.siteId;
+
+  assert.equal(seeded.site.eventCount, 4);
+  const ledger = await service.getAuditLedger({ siteId });
+  assert.equal(ledger.events.length, 4);
+  assert.equal(ledger.verification.valid, true);
+
+  const [f1, f2, f3, f4] = await Promise.all([
+    service.getReplayFrame({ siteId, sequence: 1 }),
+    service.getReplayFrame({ siteId, sequence: 2 }),
+    service.getReplayFrame({ siteId, sequence: 3 }),
+    service.getReplayFrame({ siteId, sequence: 4 }),
+  ]);
+
+  // Frame #1: baseline energized, 0 locks, all permits DRAFT
+  assert.equal(f1.snapshot.observations.QA.position, 'CLOSED');
+  assert.equal(f1.snapshot.observations.VS.position, 'OPEN');
+  assert.equal(Object.keys(f1.snapshot.equipmentLocks).length, 0);
+  assert.equal(Object.keys(f1.snapshot.personalLocks).length, 0);
+  assert.equal(f1.snapshot.permits['DC-101'].phase, 'DRAFT');
+
+  // Frame #2: QA, TB-1, VS, VR locked open/closed in BOX-1
+  assert.equal(f2.snapshot.observations.QA.position, 'LOCKED_OPEN');
+  assert.equal(f2.snapshot.observations.VS.position, 'LOCKED_CLOSED');
+  assert.equal(Object.keys(f2.snapshot.equipmentLocks).length, 4);
+  assert.equal(Object.keys(f2.snapshot.personalLocks).length, 0);
+
+  // Frame #3: Crew A/B/C personal padlocks affixed -> DC-101/102/103 ISOLATION_LOCKED, no meters yet
+  assert.equal(Object.keys(f3.snapshot.personalLocks).length, 3);
+  assert.equal(f3.snapshot.permits['DC-101'].phase, 'ISOLATION_LOCKED');
+  assert.equal(f3.snapshot.permits['DC-103'].phase, 'ISOLATION_LOCKED');
+  assert.equal(f3.snapshot.meters.MA.length, 0);
+
+  // Frame #4: MA/MD 0.0 V verified -> DC-101 & DC-103 WORK_ACTIVE; A4 185.0 PSI trapped on DC-102
+  assert.equal(f4.snapshot.permits['DC-101'].phase, 'WORK_ACTIVE');
+  assert.equal(f4.snapshot.permits['DC-103'].phase, 'WORK_ACTIVE');
+  assert.equal(f4.snapshot.permits['DC-102'].phase, 'ISOLATION_LOCKED');
+  assert.equal(f4.snapshot.residuals.A4.energizedLatch, true);
+  assert.equal(f4.snapshot.meters.MA.length, 1);
+});
+
+test('CP2.3 Substation 500 cites OSHA 29 CFR 1910.269 with DS-13K LOCKED_OPEN + defense-in-depth, and demo placards are clearly annotated', () => {
+  const nowIso = '2026-12-19T12:00:00.000Z';
+  const mg = buildMicrogrid500Fixture({
+    siteId: 'mg-test',
+    projectKey: 'MG',
+    currentUser: { accountId: 'acc-1', displayName: 'Ops Lead' },
+    nowIso,
+  });
+  assert.match(mg.topology.name, /OSHA 29 CFR 1910\.269/);
+  assert.match(mg.permits['MG-301'].summary, /1910\.269/);
+  assert.equal(mg.observations['DS-13K'].position, 'LOCKED_OPEN');
+  assert.ok(mg.equipmentLocks['EL-DS-13K'], 'DS-13K must have an active equipment lock on MG-301');
+  assert.ok(
+    mg.permits['MG-301'].isolationRequirements.some((r) => r.deviceId === 'DS-13K'),
+    'MG-301 must require visible air disconnect DS-13K',
+  );
+
+  const resilience = analyzeN1Resilience(mg, { nowIso });
+  assert.ok(resilience.defenseInDepthDeviceIds.includes('DS-13K'));
+  assert.ok(resilience.defenseInDepthDeviceIds.includes('CB-13K'));
+
+  const hall = buildHall4Fixture({
+    siteId: 'h4-test',
+    projectKey: 'OPS',
+    currentUser: { accountId: 'acc-1', displayName: 'Ops Lead' },
+    nowIso,
+  });
+  const a4 = hall.topology.residuals.find((r) => r.id === 'A4')!;
+  const decay = evaluateResidualDecay(a4, nowIso, Date.parse(nowIso) + 2000, 1);
+  assert.match(decay.explanation, /configurable demo placard/i);
+});
+
+test('CP2.4 Word-boundary redaction avoids substring corruption (P-2 vs P-201, Al vs ALLOW), fixes shared PersonalLock over-redaction, and scrubs restricted jiraIssueId/scope', () => {
+  // 1. Word-boundary sanitization never corrupts equipment IDs or status words
+  assert.equal(sanitizeText('Pump P-201 permit P-2 ALLOW by Al', ['P-2'], ['Al']),
+    `Pump P-201 permit ${REDACTED_ISSUE_LABEL} ALLOW by ${REDACTED_WORKER_LABEL}`);
+
+  // 2. Shared PersonalLock across visible DC-102 + restricted DC-999 keeps holder visible on DC-102 while scrubbing DC-999
+  const nowIso = '2026-12-19T12:00:00.000Z';
+  const snap = buildHall4Fixture({
+    siteId: 'hall-redact',
+    projectKey: 'OPS',
+    currentUser: { accountId: 'acc-al', displayName: 'Al' },
+    nowIso,
+  });
+  snap.permits['DC-102'].issueKey = 'OPS-102';
+  snap.permits['DC-102'].jiraIssueId = '99102';
+  snap.permits['DC-103'].issueKey = 'P-2';
+  snap.permits['DC-103'].jiraIssueId = '99103';
+  // Share PL-DC-102 (held by 'Al') onto restricted permit DC-103 as well
+  snap.claims['C-SHARED-TEST'] = {
+    id: 'C-SHARED-TEST',
+    permitId: 'DC-103',
+    equipmentLockId: 'EL-TB-1',
+    personalLockId: 'PL-DC-102',
+    workerAccountId: 'acc-al',
+  };
+
+  const liveJiraIssues = {
+    [snap.permits['DC-101'].jiraIssueId]: { issueId: snap.permits['DC-101'].jiraIssueId, issueKey: 'DC-101', summary: 'Bus A', statusName: 'To Do', statusCategoryKey: 'new', accessible: true },
+    '99102': { issueId: '99102', issueKey: 'OPS-102', summary: 'Pump P-201', statusName: 'To Do', statusCategoryKey: 'new', accessible: true },
+    '99103': { issueId: '99103', issueKey: 'P-2', summary: 'Secret Permit', statusName: 'Restricted', statusCategoryKey: 'undefined', accessible: false, errorCode: 'FORBIDDEN' as const },
+    [snap.permits['DC-104'].jiraIssueId]: { issueId: snap.permits['DC-104'].jiraIssueId, issueKey: 'DC-104', summary: 'Hot work', statusName: 'To Do', statusCategoryKey: 'new', accessible: true },
+  };
+
+  const rawView = {
+    snapshot: snap,
+    observedReachability: { mode: 'OBSERVED' as const, status: 'COMPLETE' as const, energizedPorts: [], energizedNodeIds: [], energizedEdgeIds: [], witnesses: [], unresolvedResidualIds: [], unknownDeviceIds: [], witnessEnumerationComplete: true },
+    proofReachability: { mode: 'PROOF' as const, status: 'COMPLETE' as const, energizedPorts: [], energizedNodeIds: [], energizedEdgeIds: [], witnesses: [], unresolvedResidualIds: [], unknownDeviceIds: [], witnessEnumerationComplete: true },
+    permitEvaluations: {
+      'DC-103': {
+        permitId: 'DC-103', jiraIssueId: '99103', issueKey: 'P-2', effectiveState: 'WORK_ACTIVE' as const,
+        zeroEnergyVerified: true, lockCount: 3, backfeedCount: 0, hasActiveHazard: false,
+        missingIsolators: [], unresolvedResidualIds: [], missingMeterIds: [], backfeedWitnesses: [],
+        blockingReasons: ['Secret reason mentioning P-2 on P-201'],
+        canTransitionTo: {} as never,
+        gate: { workActiveAllowed: true, reason: 'ALLOW: P-2 on PDA', validUntilMs: null, proofDigest: null },
+      },
+    },
+    deviceLocks: {
+      'TB-1': {
+        deviceId: 'TB-1', equipmentLockIds: ['EL-TB-1'], lockCount: 3,
+        activePermitIds: ['DC-101', 'DC-102', 'DC-103'],
+        activeIssueKeys: ['DC-101', 'OPS-102', 'P-2'],
+        activePersonalLocks: [
+          { lockId: 'PL-DC-102', serial: 'SN-DC-102', holderAccountId: 'acc-al', holderDisplayName: 'Al', permitIds: ['DC-102', 'DC-103'], issueKeys: ['OPS-102', 'P-2'] },
+        ],
+        canReleaseEquipmentLock: false,
+        releaseBlockReasons: ['Locked by Al on OPS-102 and P-2 (ALLOW=false)'],
+      },
+    },
+    simopsPlan: {
+      status: 'OPTIMAL' as const,
+      before: [],
+      after: [],
+      initialConflicts: [],
+      repairedConflicts: [],
+      initialMakespanMinutes: 0,
+      optimalMakespanMinutes: 0,
+      totalDisplacementMinutes: 0,
+      examinedBranches: 0,
+    },
+    liveJiraIssues,
+    stagedDrafts: [],
+    headEventHash: 'h1',
+    eventCount: 1,
+  };
+
+  const redacted = redactSiteViewForUser(rawView);
+  // Shared PersonalLock stays visible as 'Al' (NOT over-redacted!), while P-2 is masked
+  assert.equal(redacted.snapshot.personalLocks['PL-DC-102'].holderDisplayName, 'Al');
+  assert.equal(redacted.snapshot.personalLocks['PL-DC-102'].holderAccountId, 'acc-al');
+  assert.equal(redacted.deviceLocks['TB-1'].activePersonalLocks[0].holderDisplayName, 'Al');
+  assert.deepEqual(redacted.deviceLocks['TB-1'].activePersonalLocks[0].issueKeys, ['OPS-102', REDACTED_ISSUE_LABEL]);
+  // Restricted permit's jiraIssueId and scope metadata are scrubbed
+  assert.notEqual(redacted.snapshot.permits['DC-103'].jiraIssueId, '99103');
+  assert.equal(redacted.snapshot.permits['DC-103'].scope.targetNodeId, 'restricted');
+  assert.deepEqual(redacted.snapshot.permits['DC-103'].scope.zoneIds, []);
+  assert.equal(redacted.permitEvaluations['DC-103'].jiraIssueId, redacted.snapshot.permits['DC-103'].jiraIssueId);
+  assert.equal(redacted.permitEvaluations['DC-103'].gate?.reason, 'ALLOW (restricted permit)');
+  // P-201 equipment ID and ALLOW were NOT corrupted by masking P-2 or Al!
+  assert.ok(redacted.snapshot.topology.nodes.some((n) => n.id === 'P-201'));
+  const devSummary = redactDeviceLockSummaryForUser(rawView.deviceLocks['TB-1'], liveJiraIssues);
+  assert.match(devSummary.releaseBlockReasons[0], /ALLOW=false/);
+  assert.equal(devSummary.releaseBlockReasons[0].includes('P-2'), false);
+});
+
+test('CP2.5 All 3 restricted-ticket existence/metadata oracles (evaluatePermitGate, inspectGroupLockbox, inspectAuditForensics) are indistinguishable from unbound keys', async () => {
+  const base = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const restrictedIds = new Set<string>();
+  const origDriver = base.jira['driver'];
+  const jira = new JiraAdapter(async (req) => {
+    if (req.method === 'POST' && req.path === '/rest/api/3/issue/bulkfetch') {
+      const body = JSON.parse(req.body ?? '{}') as { issueIdsOrKeys?: string[] };
+      const origRes = await origDriver(req);
+      const data = (await origRes.json()) as { issues: Array<{ id: string; key: string }>; issueErrors: unknown[] };
+      const filtered = data.issues.filter((i) => !restrictedIds.has(i.id) && !restrictedIds.has(i.key));
+      const errors = (body.issueIdsOrKeys ?? [])
+        .filter((k) => restrictedIds.has(k))
+        .map((k) => ({ issueIdOrKey: k, status: 403 }));
+      return {
+        ...origRes,
+        json: async () => ({ issues: filtered, issueErrors: errors }),
+        text: async () => JSON.stringify({ issues: filtered, issueErrors: errors }),
+      };
+    }
+    return origDriver(req);
+  });
+
+  const store = new SafetyStore(new InMemoryKvsDriver());
+  const service = new SafetyCommandService({ jira, store });
+  const seeded = await service.seedPresetSite({ presetId: 'hall-4', projectKey: 'OPS' });
+  const dc103 = seeded.site.snapshot.permits['DC-103'];
+  restrictedIds.add(dc103.jiraIssueId);
+  restrictedIds.add(dc103.issueKey);
+
+  // Oracle 1: evaluatePermitGateByIssueKey
+  const gateRestricted = await service.evaluatePermitGateByIssueKey(dc103.issueKey);
+  const gateUnbound = await service.evaluatePermitGateByIssueKey('OPS-99999');
+  assert.deepEqual(gateRestricted, gateUnbound);
+  assert.equal(gateRestricted.gateDecision, 'UNKNOWN');
+  assert.equal(gateRestricted.lockCount, 0);
+  assert.equal(gateRestricted.backfeedCount, 0);
+
+  // Oracle 2: inspectGroupLockbox({ issueKey })
+  const lbRestricted = await service.inspectGroupLockbox({ issueKey: dc103.issueKey });
+  const lbUnbound = await service.inspectGroupLockbox({ issueKey: 'OPS-99999' });
+  assert.deepEqual(lbRestricted, lbUnbound);
+  assert.equal(lbRestricted.siteId, undefined);
+  assert.deepEqual(lbRestricted.devices, []);
+
+  // Oracle 3: inspectAuditForensics({ issueKey })
+  await assert.rejects(
+    () => service.inspectAuditForensics({ issueKey: dc103.issueKey }),
+    (err: unknown) => err instanceof SafetyCommandError && err.code === 'NOT_FOUND',
+  );
+  await assert.rejects(
+    () => service.inspectAuditForensics({ issueKey: 'OPS-99999' }),
+    (err: unknown) => err instanceof SafetyCommandError && err.code === 'NOT_FOUND',
+  );
+});
+
+test('CP2.6 Site coordinator RBAC blocks non-coordinators on updateTopology, faultInjection, and emergencyRemoveLock while allowing the seed creator', async () => {
+  let activeUser = { accountId: 'acc-coord-1', displayName: 'Site Coordinator' };
+  const base = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const origDriver = base.jira['driver'];
+  const jira = new JiraAdapter(async (req) => {
+    if (req.method === 'GET' && req.path === '/rest/api/3/myself') {
+      return {
+        ok: true, status: 200, statusText: '200', headers: { get: () => null },
+        json: async () => activeUser, text: async () => JSON.stringify(activeUser),
+      };
+    }
+    return origDriver(req);
+  });
+
+  const store = new SafetyStore(new InMemoryKvsDriver());
+  const service = new SafetyCommandService({ jira, store });
+  const seeded = await service.seedPresetSite({ presetId: 'hall-4', projectKey: 'OPS' });
+  const siteId = seeded.site.snapshot.siteId;
+  const cmd = async (id: string) => ({ siteId, commandId: id, expectedStamp: (await store.getSiteHead(siteId))!.stamp });
+
+  // Switch to an unprivileged viewer (NOT coordinator)
+  activeUser = { accountId: 'acc-viewer-2', displayName: 'Random Viewer' };
+
+  await assert.rejects(
+    async () => service.updateTopology({ ...(await cmd('non-coord-fault')), faultInjection: { deviceId: 'VS', fault: 'FAILED_OPEN' } }),
+    (err: unknown) => err instanceof SafetyCommandError && err.code === 'FORBIDDEN',
+  );
+  await assert.rejects(
+    async () => service.updateTopology({ ...(await cmd('non-coord-verify')), markVerified: false }),
+    (err: unknown) => err instanceof SafetyCommandError && err.code === 'FORBIDDEN',
+  );
+  await assert.rejects(
+    async () => service.emergencyRemoveLock({
+      ...(await cmd('non-coord-e3')),
+      permitId: 'DC-102',
+      personalLockId: 'PL-DC-102',
+      verifiedOffSite: true,
+      contactAttemptLog: 'Called worker 3 times, confirmed off-site',
+      returnToWorkNotificationHold: true,
+      witnessName: 'Witness Name',
+    }),
+    (err: unknown) => err instanceof SafetyCommandError && err.code === 'FORBIDDEN',
+  );
+
+  // Switch back to coordinator -> faultInjection succeeds cleanly
+  activeUser = { accountId: 'acc-coord-1', displayName: 'Site Coordinator' };
+  const afterFault = await service.updateTopology({
+    ...(await cmd('coord-fault')),
+    faultInjection: { deviceId: 'VS', fault: 'FAILED_OPEN' },
+  });
+  assert.equal(afterFault.snapshot.observations.VS.position, 'FAILED_OPEN');
+});
+
+test('CP2.7 issueUpdatedTrigger inspects event.changelog + deduplicates DRIFT_DETECTED, and staged drafts survive layout/draft/drift revision bumps', async () => {
+  const mock = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const store = new SafetyStore(new InMemoryKvsDriver());
+  const service = new SafetyCommandService({ jira: mock.jira, store });
+  const trigger = createIssueUpdatedTriggerHandler(service);
+
+  const seeded = await service.seedPresetSite({ presetId: 'hall-4', projectKey: 'OPS' });
+  const siteId = seeded.site.snapshot.siteId;
+  const dc102 = seeded.site.snapshot.permits['DC-102'];
+
+  // Stage an executable SAFE_RESTORATION draft (Close QB)
+  const staged = await service.stageRemediationDraft({
+    siteId,
+    remediationType: 'SAFE_RESTORATION',
+    rationale: 'Restore Rack R4 via Reserve Bus B',
+    confirmStage: true,
+    switchProposal: { deviceId: 'QB', desiredPosition: 'CLOSED', restoreTargetNodeId: 'R4' },
+  });
+  assert.equal(staged.staged, true);
+
+  // 1. Non-status changelog edit (comment / duedate) must NOT fire DRIFT_DETECTED
+  const revBeforeNonStatus = (await store.getSiteHead(siteId))!.revision;
+  const nonStatusRes = await trigger({
+    issue: { id: dc102.jiraIssueId, key: dc102.issueKey, fields: { status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } } } },
+    changelog: { items: [{ field: 'duedate', fromString: null, toString: '2026-12-20' }] },
+  });
+  assert.equal(nonStatusRes.driftDetected, false);
+  assert.equal((await store.getSiteHead(siteId))!.revision, revBeforeNonStatus);
+
+  // 2. Actual status change changelog -> fires 1 DRIFT_DETECTED; duplicate repeat -> deduplicated!
+  const driftRes1 = await trigger({
+    issue: { id: dc102.jiraIssueId, key: dc102.issueKey, fields: { status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } } } },
+    changelog: { items: [{ field: 'status', fromString: 'To Do', toString: 'In Progress' }] },
+  });
+  assert.equal(driftRes1.driftDetected, true);
+  const revAfterDrift1 = (await store.getSiteHead(siteId))!.revision;
+  assert.equal(revAfterDrift1, revBeforeNonStatus + 1);
+
+  const driftRes2 = await trigger({
+    issue: { id: dc102.jiraIssueId, key: dc102.issueKey, fields: { status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } } } },
+    changelog: { items: [{ field: 'status', fromString: 'To Do', toString: 'In Progress' }] },
+  });
+  assert.equal(driftRes2.driftDetected, false, 'Identical duplicate DRIFT_DETECTED must be suppressed');
+  assert.equal((await store.getSiteHead(siteId))!.revision, revAfterDrift1);
+
+  // 3. saveNodeLayout + DRIFT_DETECTED bumped head.revision, yet earlier staged SAFE_RESTORATION draft STILL applies cleanly!
+  await service.saveNodeLayout({
+    siteId,
+    nodeLayouts: { R4: { x: 1110, y: 320 } },
+    expectedStamp: (await store.getSiteHead(siteId))!.stamp,
+    commandId: 'layout-bump',
+  });
+  const latestHead = (await store.getSiteHead(siteId))!;
+  assert.ok(latestHead.revision > (staged.draft!.payload.stagedRevision as number));
+
+  const applied = await service.dismissOrApplyDraft({
+    siteId,
+    draftId: staged.draft!.id,
+    action: 'APPLY',
+    expectedStamp: latestHead.stamp,
+    commandId: 'apply-after-layout-and-drift',
+  });
+  assert.equal(applied.snapshot.observations.QB.position, 'CLOSED');
+});
+
+test('CP2.8 Custom topology import caps (<= 60 nodes, <= 24 switches) and bounded solver queues fail closed with SEARCH_INCOMPLETE', () => {
+  const base = buildProcess200Fixture({
+    siteId: 'cap-test',
+    projectKey: 'OPS',
+    currentUser: { accountId: 'acc-1', displayName: 'Ops' },
+    nowIso: '2026-12-19T12:00:00.000Z',
+  });
+
+  // 1. 61-node topology rejected on import
+  const tooManyNodes: Topology = structuredClone(base.topology);
+  const zoneId = tooManyNodes.zones[0].id;
+  while (tooManyNodes.nodes.length <= MAX_IMPORT_NODES) {
+    const idx = tooManyNodes.nodes.length + 1;
+    tooManyNodes.nodes.push({
+      id: `N${idx}`,
+      label: `Extra Node ${idx}`,
+      kind: 'BUS',
+      zoneIds: [zoneId],
+      ports: [{ id: 'e', carrier: 'ELECTRICAL_480V' }],
+      transfers: [],
+      sourcePorts: [],
+      criticality: 0,
+      layout: { x: 100, y: 100 },
+    });
+  }
+  const nodeCapRes = parseTopologyJson(JSON.stringify(tooManyNodes));
+  assert.equal(nodeCapRes.ok, false);
+  if (!nodeCapRes.ok) assert.match(nodeCapRes.errors.join(' '), /60 nodes/);
+
+  // 2. 25-switch topology rejected on import
+  const tooManySwitches: Topology = structuredClone(base.topology);
+  let swIdx = 0;
+  while (
+    tooManySwitches.nodes.filter((n) => Boolean(n.device) && n.transfers.some((t) => t.kind === 'SWITCH')).length <=
+    MAX_IMPORT_SWITCHES
+  ) {
+    swIdx += 1;
+    tooManySwitches.nodes.push({
+      id: `SWX${swIdx}`,
+      label: `Extra Switch ${swIdx}`,
+      kind: 'BREAKER',
+      zoneIds: [zoneId],
+      ports: [
+        { id: 'i', carrier: 'ELECTRICAL_480V' },
+        { id: 'o', carrier: 'ELECTRICAL_480V' },
+      ],
+      transfers: [{ id: `TSWX${swIdx}`, from: 'i', to: 'o', direction: 'BOTH', kind: 'SWITCH' }],
+      sourcePorts: [],
+      criticality: 0,
+      layout: { x: 100, y: 100 },
+      device: {
+        lockable: true,
+        approvedIsolationDevice: true,
+        isolationPosition: 'OPEN',
+        procedureId: `ISO-SWX${swIdx}`,
+      },
+    });
+  }
+  const swCapRes = parseTopologyJson(JSON.stringify(tooManySwitches));
+  assert.equal(swCapRes.ok, false);
+  if (!swCapRes.ok) assert.match(swCapRes.errors.join(' '), /24 switch/);
+
+  // 3. Bounded isolation B&B & switching BFS fail closed with SEARCH_INCOMPLETE
+  const incompleteIso = computeMinimumIsolation(base, 'P1', { maxCandidates: 2 });
+  assert.equal(incompleteIso.status, 'SEARCH_INCOMPLETE');
+  assert.equal(incompleteIso.optimalityProven, false);
+
+  const hall = buildHall4Fixture({
+    siteId: 'h4-bfs',
+    projectKey: 'OPS',
+    currentUser: { accountId: 'acc-1', displayName: 'Ops' },
+    nowIso: '2026-12-19T12:00:00.000Z',
+  });
+  const incompleteSim = simulateSwitchAction(hall, [{ deviceId: 'TB-1', desiredPosition: 'CLOSED' }], {
+    serviceGoal: { targetNodeId: 'R4' },
+    maxStates: 1,
+    nowIso: '2026-12-19T12:00:00.000Z',
+  });
+  assert.equal(incompleteSim.safeAlternative?.status, 'SEARCH_INCOMPLETE');
+});
+
+test('CP2.9 KVS deleteSiteData garbage-collects top/chunk/manifest blobs, commands ring-buffer stays <= 500, and InMemoryKvsDriver is excluded from app/src/', async () => {
+  // 1. InMemoryKvsDriver must not exist in production app/src/storage/safetyStore.ts
+  const storeSource = readFileSync('src/storage/safetyStore.ts', 'utf8');
+  assert.equal(storeSource.includes('InMemoryKvsDriver'), false, 'InMemoryKvsDriver must not be bundled in app/src/');
+
+  // 2. deleteSiteData garbage-collects ALL top:*, chunk:*, manifest:*, blobs, commands keys!
+  const kvs = new InMemoryKvsDriver();
+  const store = new SafetyStore(kvs);
+  const mock = makeWorkflowAwareFakeJira({ mode: 'NON_ADMIN_403' });
+  const service = new SafetyCommandService({ jira: mock.jira, store });
+  const seeded = await service.seedPresetSite({ presetId: 'hall-4', projectKey: 'OPS' });
+  const siteId = seeded.site.snapshot.siteId;
+
+  await service.toggleBleedValve({
+    siteId,
+    deviceId: 'BV4',
+    desiredPosition: 'OPEN',
+    expectedStamp: (await store.getSiteHead(siteId))!.stamp,
+    commandId: 'gc-bleed',
+  });
+  const beforeDeleteKeys = kvs.listRawKeys(`ze:site:${siteId}:`);
+  assert.ok(beforeDeleteKeys.some((k) => k.includes(':top:')));
+  assert.ok(beforeDeleteKeys.some((k) => k.includes(':chunk:')));
+  assert.ok(beforeDeleteKeys.some((k) => k.includes(':manifest:')));
+
+  await store.deleteSiteData(siteId);
+  const afterDeleteKeys = kvs.listRawKeys(`ze:site:${siteId}:`);
+  assert.deepEqual(afterDeleteKeys, [], 'deleteSiteData must leave ZERO orphaned top/chunk/manifest/aux keys');
+
+  // 3. Command tracking ring-buffer caps ze:site:{id}:commands at MAX_TRACKED_COMMANDS (500)
+  const ringKvs = new InMemoryKvsDriver();
+  const ringStore = new SafetyStore(ringKvs);
+  const ringSiteId = 'ring-site';
+  const snap = buildHall4Fixture({
+    siteId: ringSiteId,
+    projectKey: 'OPS',
+    currentUser: { accountId: 'acc-1', displayName: 'Ops' },
+    nowIso: '2026-12-19T12:00:00.000Z',
+  });
+  let prevStamp: string | undefined;
+  const totalCommits = MAX_TRACKED_COMMANDS + 10;
+  for (let i = 0; i < totalCommits; i += 1) {
+    const res = await ringStore.commitSiteCommand({
+      siteId: ringSiteId,
+      commandId: `ring-cmd-${i}`,
+      requestHash: `hash-${i}`,
+      createInitial: i === 0,
+      ...(i > 0 ? { expectedStamp: prevStamp } : {}),
+      nextSnapshot: snap,
+      eventDraft: {
+        siteId: ringSiteId,
+        actor: 'acc-1',
+        commandId: `ring-cmd-${i}`,
+        eventType: 'LAYOUT_UPDATED',
+        topologyHash: snap.topologyHash,
+        evidenceHashes: [],
+        summary: `Step ${i}`,
+        timestamp: '2026-12-19T12:00:00.000Z',
+      },
+      deferJqlIndex: true,
+    });
+    prevStamp = res.head.stamp;
+  }
+  const tracked = ringKvs.inspectRawKey(`ze:site:${ringSiteId}:commands`) as string[];
+  assert.equal(tracked.length, MAX_TRACKED_COMMANDS);
+  assert.equal(tracked[0], 'ring-cmd-10');
+  assert.equal(tracked.at(-1), `ring-cmd-${totalCommits - 1}`);
+  // Evicted command receipt is cleaned up
+  assert.equal(ringKvs.inspectEntityKey('ze-command', `${ringSiteId}:ring-cmd-0`), undefined);
 });

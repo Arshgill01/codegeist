@@ -14,7 +14,8 @@ import {
   SafetyCommandError,
   SafetyCommandService,
 } from '../src/services/safetyCommandService';
-import { InMemoryKvsDriver, SafetyStore } from '../src/storage/safetyStore';
+import { SafetyStore } from '../src/storage/safetyStore';
+import { InMemoryKvsDriver } from './helpers/inMemoryKvsDriver';
 
 interface FakeIssue {
   id: string;

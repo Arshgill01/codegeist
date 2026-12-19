@@ -26,10 +26,19 @@ function blueprint(id: Id, summary: string, targetNodeId: Id, zoneId: Id): Prese
 
 /**
  * Preset 3 permit blueprints — Substation 500 Utility Microgrid BESS + Solar PV
- * (480V -> 13.8kV Step-Up Backfeed, 800V DC-Link Capacitor Discharge, and PLC-ESTOP Guard).
+ * (OSHA 29 CFR 1910.269 overhead utility feeder clearance, 480V -> 13.8kV Step-Up Backfeed,
+ * 800V DC-Link Capacitor Discharge, and PLC-ESTOP Guard).
  */
 export const MICROGRID_500_PERMIT_BLUEPRINTS: PresetPermitBlueprint[] = [
-  blueprint('MG-301', '13.8kV Overhead Feeder Line Work (MV-LINE)', 'MV-LINE', 'Z-GRID'),
+  {
+    permitId: 'MG-301',
+    defaultIssueKey: 'MG-301',
+    summary: '13.8kV Overhead Feeder Line Work (MV-LINE — OSHA 29 CFR 1910.269)',
+    targetNodeId: 'MV-LINE',
+    zoneId: 'Z-GRID',
+    description:
+      'ZeroEnergy example permit for MV-LINE in Z-GRID governed by OSHA 29 CFR 1910.269 (Electric Power Generation, Transmission, and Distribution). Visible air-gap disconnect DS-13K LOCKED_OPEN + main breaker CB-13K + BESS tie CB-BESS locked open; verify temporary protective grounds and phasing meter M-13K 0.0 V before work.',
+  },
   blueprint('MG-302', 'Solar PV Inverter (PV-INV) 800V DC-Link Capacitor PM', 'PV-INV', 'Z-BESS'),
   blueprint('MG-303', 'Step-Up Transformer Switchyard Hot Work (XFMR-1)', 'XFMR-1', 'Z-XFMR'),
 ];
@@ -58,7 +67,7 @@ export function buildMicrogrid500Fixture(options: FixtureBuildOptions): SiteSnap
   const topology: Topology = {
     schemaVersion: 1,
     id: 'microgrid-500',
-    name: 'Substation 500 — Utility Microgrid BESS & Solar PV',
+    name: 'Substation 500 — Utility Microgrid BESS & Solar PV (OSHA 29 CFR 1910.269)',
     revision: 1,
     verified: true,
     nodes: [],
@@ -93,6 +102,7 @@ export function buildMicrogrid500Fixture(options: FixtureBuildOptions): SiteSnap
     personalLocks: {},
     claims: {},
     turnaroundAnchorIso: new Date(now).toISOString().slice(0, 10) + 'T00:00:00.000Z',
+    coordinatorId,
   };
 
   function zone(id: Id, label: string, x: number, width: number) {
@@ -205,8 +215,9 @@ export function buildMicrogrid500Fixture(options: FixtureBuildOptions): SiteSnap
   const zBess = zone('Z-BESS', '800V DC BESS & Solar PV Yard', 770, 410);
 
   // --- Zone 1: Z-GRID (5 nodes) ---
+  // OSHA 29 CFR 1910.269(m)(3)(ii): visible open air-gap disconnect DS-13K MUST be LOCKED_OPEN alongside CB-13K.
   node('GRID-13K', '13.8kV Utility Grid Feed', '13.8kV GRID', 'UTILITY_FEED', zGrid, 75, 130, { e: AC }, ['e']);
-  switchDevice('DS-13K', '13.8kV Line Air Disconnect', '13.8kV DISC', 'DISCONNECT', zGrid, 195, 130, AC, 'CLOSED');
+  switchDevice('DS-13K', '13.8kV Line Air Disconnect', '13.8kV DISC', 'DISCONNECT', zGrid, 195, 130, AC, 'LOCKED_OPEN');
   switchDevice('CB-13K', '13.8kV Main Grid Breaker', '13.8kV CB', 'BREAKER', zGrid, 315, 130, AC, 'LOCKED_OPEN');
   node('MV-LINE', '13.8kV Overhead Feeder Line', '13.8kV LINE', 'BUS', zGrid, 315, 290, { e: AC });
   meter('M-13K', '13.8kV Phasing Voltmeter', '13.8kV MTR', zGrid, 135, 290, AC, 'MV-LINE.e', 'XFMR-1.mv');
@@ -463,8 +474,9 @@ export function buildMicrogrid500Fixture(options: FixtureBuildOptions): SiteSnap
     }
   }
 
-  // MG-301: 13.8kV Line Work (WORK_ACTIVE) — closing CB-BESS backfeeds 4 hops BESS-DC -> INV-1 -> CB-BESS -> XFMR-1 -> MV-LINE
-  addPermit(0, 'WORK_ACTIVE', 480, 120, ['LIVE_ELECTRICAL'], ['CB-13K', 'CB-BESS'], {
+  // MG-301: 13.8kV Overhead Feeder Line Work (WORK_ACTIVE, OSHA 29 CFR 1910.269):
+  // Visible air-gap disconnect DS-13K + CB-13K + CB-BESS locked open; closing CB-BESS backfeeds 4 hops BESS-DC -> INV-1 -> CB-BESS -> XFMR-1 -> MV-LINE.
+  addPermit(0, 'WORK_ACTIVE', 480, 120, ['LIVE_ELECTRICAL'], ['DS-13K', 'CB-13K', 'CB-BESS'], {
     accountId: 'alice',
     displayName: 'Alice Chen',
   });

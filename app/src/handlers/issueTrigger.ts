@@ -3,6 +3,13 @@ import {
   type SafetyCommandService,
 } from '../services/safetyCommandService';
 
+export interface IssueUpdatedTriggerChangelogItem {
+  field?: string;
+  fieldId?: string;
+  fromString?: string | null;
+  toString?: string | null;
+}
+
 export interface IssueUpdatedTriggerEvent {
   issue?: {
     id?: string;
@@ -15,6 +22,9 @@ export interface IssueUpdatedTriggerEvent {
         };
       };
     };
+  };
+  changelog?: {
+    items?: IssueUpdatedTriggerChangelogItem[];
   };
 }
 

@@ -375,6 +375,7 @@ export interface SiteSnapshot {
   personalLocks: Record<Id, PersonalLock>;
   claims: Record<Id, ProtectionClaim>;
   turnaroundAnchorIso: string;
+  coordinatorId?: Id;
   workflowGateStatus?: WorkflowGateStatus;
 }
 

@@ -31,10 +31,10 @@ import {
   SafetyCommandService,
 } from '../src/services/safetyCommandService';
 import {
-  InMemoryKvsDriver,
   SafetyStore,
   SafetyStoreError,
 } from '../src/storage/safetyStore';
+import { InMemoryKvsDriver } from './helpers/inMemoryKvsDriver';
 
 interface FakeIssue {
   id: string;
@@ -429,7 +429,7 @@ test('Entry point exports all 14 manifest handlers & resolver wires all 9 MOONSH
     );
   }
   // 19 core + 9 moonshot + 4 lifecycle (releaseEquipmentLock, acknowledgeEmergencyRemoval, reconcilePendingOutbox, inspectAuditForensics)
-  assert.equal(Object.keys(ALL_RESOLVER_METHODS).length, 32);
+  assert.equal(Object.keys(ALL_RESOLVER_METHODS).length, 33);
   assert.equal(Object.keys(MOONSHOT_RESOLVER_METHODS).length, 9);
 
   const called: string[] = [];
@@ -563,7 +563,7 @@ test('Moonshot #1: getSiteHeadStatus (0 Jira calls), Time-Travel Replay scrubber
   const headStatus = await service.getSiteHeadStatus({ siteId });
   assert.equal(fakeJira.getRequestCount(), reqsBeforeHead);
   assert.equal(headStatus.siteId, siteId);
-  assert.equal(headStatus.revision, 1);
+  assert.equal(headStatus.revision, 4);
   assert.equal(headStatus.headEventHash.length, 64);
   assert.equal(headStatus.topologyHash.length, 64);
 
@@ -608,16 +608,16 @@ test('Moonshot #1: getSiteHeadStatus (0 Jira calls), Time-Travel Replay scrubber
   assert.equal(meEvidence.liveDeadLiveCheck?.knownLiveSourceLabel, 'Bus B 480V Test Point');
   assert.equal(meEvidence.liveDeadLiveCheck?.preTestLiveReading, '480.0');
 
-  // Scrub frame #1 -> #5 and verify historical reconstruction + deltas
-  const f1 = await service.getReplayFrame({ siteId, sequence: 1 });
-  assert.equal(f1.sequence, 1);
-  assert.equal(f1.totalEvents, 5);
+  // Scrub Hall 4 seeded frame #4 -> post-seed #8 and verify historical reconstruction + deltas
+  const f1 = await service.getReplayFrame({ siteId, sequence: 4 });
+  assert.equal(f1.sequence, 4);
+  assert.equal(f1.totalEvents, 8);
   assert.equal(f1.manifestVerified, true);
   assert.equal(f1.snapshot.observations['BV4'].position, 'CLOSED');
   assert.equal(f1.snapshot.residuals['A4'].energizedLatch, true);
   assert.equal(f1.permitEvaluations['DC-102'].effectiveState, 'ISOLATION_LOCKED');
 
-  const f2 = await service.getReplayFrame({ siteId, sequence: 2 });
+  const f2 = await service.getReplayFrame({ siteId, sequence: 5 });
   assert.equal(f2.snapshot.observations['BV4'].position, 'OPEN');
   assert.ok(
     f2.delta.deviceChanges.some(
@@ -625,7 +625,7 @@ test('Moonshot #1: getSiteHeadStatus (0 Jira calls), Time-Travel Replay scrubber
     ),
   );
 
-  const f4 = await service.getReplayFrame({ siteId, sequence: 4 });
+  const f4 = await service.getReplayFrame({ siteId, sequence: 7 });
   assert.equal(f4.snapshot.residuals['A4'].energizedLatch, false);
   assert.equal(f4.permitEvaluations['DC-102'].effectiveState, 'ZERO_ENERGY_VERIFIED');
   assert.ok(
@@ -642,7 +642,7 @@ test('Moonshot #1: getSiteHeadStatus (0 Jira calls), Time-Travel Replay scrubber
     ),
   );
 
-  const f5 = await service.getReplayFrame({ siteId, sequence: 5 });
+  const f5 = await service.getReplayFrame({ siteId, sequence: 8 });
   assert.equal(f5.snapshot.observations['QB'].position, 'CLOSED');
   assert.ok(
     f5.delta.deviceChanges.some(
@@ -656,16 +656,18 @@ test('Moonshot #1: getSiteHeadStatus (0 Jira calls), Time-Travel Replay scrubber
 
   const redactedFrame1 = await service.getReplayFrame({ siteId, sequence: 1 });
   assert.equal(redactedFrame1.snapshot.permits['DC-103'].issueKey, REDACTED_ISSUE_LABEL);
-  assert.equal(redactedFrame1.snapshot.personalLocks['PL-DC-103'].holderDisplayName, REDACTED_WORKER_LABEL);
   assert.equal(redactedFrame1.event.redacted, true);
-  const frame1Serialized = JSON.stringify(redactedFrame1);
-  assert.equal(frame1Serialized.includes(dc103IssueKey), false, 'Restricted issue key must not leak in replay');
-  assert.equal(frame1Serialized.includes('Maya Patel'), false, 'Restricted worker must not leak in replay');
+  const redactedFrame4 = await service.getReplayFrame({ siteId, sequence: 4 });
+  assert.equal(redactedFrame4.snapshot.permits['DC-103'].issueKey, REDACTED_ISSUE_LABEL);
+  assert.equal(redactedFrame4.snapshot.personalLocks['PL-DC-103'].holderDisplayName, REDACTED_WORKER_LABEL);
+  const frame4Serialized = JSON.stringify(redactedFrame4);
+  assert.equal(frame4Serialized.includes(dc103IssueKey), false, 'Restricted issue key must not leak in replay');
+  assert.equal(frame4Serialized.includes('Maya Patel'), false, 'Restricted worker must not leak in replay');
 
   const ledger = await service.getAuditLedger({ siteId });
   assert.equal(ledger.verification.valid, true);
   assert.equal(ledger.events[0].redacted, true, 'Event #1 referencing createdIssueKeys with restricted ticket must flag redacted: true');
-  assert.equal(ledger.events[1].redacted, undefined, 'Unredacted event #2 (BV4 bleed) must NOT set redacted flag');
+  assert.equal(ledger.events[4].redacted, undefined, 'Unredacted event #5 (BV4 bleed) must NOT set redacted flag');
 
   // 4. Fail-closed digest tamper check on historical manifest / chunk partition -> CORRUPT_STORE!
   const ev2 = (await store.getEvent(siteId, 2))!;
@@ -707,7 +709,7 @@ test('Moonshots #2 & #3 Actions: analyze-n1-resilience and generate-switching-ru
   assert.equal(resOut.worstWitnessPath, 'UPS-B -> TB-1 -> BA -> P-201');
   assert.ok(resOut.tier2nStatus.includes('0N_BLACKOUT'));
   assert.equal(resOut.evaluatedFaultCount, 18);
-  assert.equal(resOut.snapshotRevision, 1);
+  assert.equal(resOut.snapshotRevision, 4);
 
   const runOut = await actions.generateSwitchingRunbookAction({
     siteId,
@@ -721,7 +723,7 @@ test('Moonshots #2 & #3 Actions: analyze-n1-resilience and generate-switching-ru
   assert.equal(runOut.bleedDeviceIds, 'BV4');
   assert.equal(runOut.requiredMeterIds, 'ME, MG');
   assert.equal(typeof runOut.blockingReason, 'string');
-  assert.equal(runOut.snapshotRevision, 1);
+  assert.equal(runOut.snapshotRevision, 4);
 
   // 2. 403 Redaction preserves breachedPermitCount & witness paths while masking restricted issue & worker
   const dc103IssueKey = seeded.site.snapshot.permits['DC-103'].issueKey;
@@ -1170,14 +1172,14 @@ test('OSHA Guards: Bleed-Under-Pressure refusal, Atomic Zero-Gap Shift Handover 
 test('Async Trigger skips asUser(), surfaces redacted activeDriftAlerts, seedPresetSite projects event #1 hash + microgrid-500, and canonical 5-tier lozenge parity', async (t) => {
   const { store, fakeJira, service, siteId, seeded, cmd, advance } = await setupHall4();
 
-  // 1. seedPresetSite projected event #1's actual SHA-256 eventHash (NOT GENESIS_HASH!)
-  const ev1 = (await store.getEvent(siteId, 1))!;
+  // 1. seedPresetSite projected the seeded head event's (#4 for Hall 4) actual SHA-256 eventHash (NOT GENESIS_HASH!)
+  const headEvent = (await store.getEvent(siteId, (await store.getSiteHead(siteId))!.revision))!;
   const dc101Id = seeded.site.snapshot.permits['DC-101'].jiraIssueId;
   const seededProp = fakeJira.issuesById.get(dc101Id)!.properties['com.zeroenergy.permit'] as {
     auditHash: string;
   };
   assert.notEqual(seededProp.auditHash, GENESIS_HASH);
-  assert.equal(seededProp.auditHash, ev1.eventHash);
+  assert.equal(seededProp.auditHash, headEvent.eventHash);
 
   // 2. Canonical 5-tier resolveIssueContextStatus on live Hall 4 permits:
   const dc102Id = seeded.site.snapshot.permits['DC-102'].jiraIssueId;

@@ -264,6 +264,7 @@ export function createResolverDefinitions(service: SafetyCommandService = defaul
         projectKey: optionalNonEmptyString(raw.projectKey) ?? optionalNonEmptyString(ext?.project?.key),
         issueKey: optionalNonEmptyString(raw.issueKey) ?? optionalNonEmptyString(ext?.issue?.key),
         siteId: optionalNonEmptyString(raw.siteId),
+        ...(typeof raw.includeProjects === 'boolean' ? { includeProjects: raw.includeProjects } : {}),
       });
     }),
   );
@@ -770,6 +771,10 @@ export function createResolverDefinitions(service: SafetyCommandService = defaul
       };
       return service.inspectAuditForensics(req);
     }),
+  );
+
+  resolver.define(LIFECYCLE_RESOLVER_METHODS.listCompatibleProjects, async () =>
+    executeResolver(async () => service.listCompatibleProjects()),
   );
 
   return resolver.getDefinitions();

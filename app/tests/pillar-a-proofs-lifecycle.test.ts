@@ -46,7 +46,8 @@ import type { JiraHttpRequest, JiraHttpResponse } from '../src/jira/jiraAdapter'
 import { projectAllPermitsToJira } from '../src/jira/jiraProjectionService';
 import { REDACTED_ISSUE_LABEL } from '../src/services/redactionService';
 import { SafetyCommandError, SafetyCommandService } from '../src/services/safetyCommandService';
-import { InMemoryKvsDriver, SafetyStore } from '../src/storage/safetyStore';
+import { SafetyStore } from '../src/storage/safetyStore';
+import { InMemoryKvsDriver } from './helpers/inMemoryKvsDriver';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Shared fixtures & helpers
