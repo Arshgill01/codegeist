@@ -153,25 +153,27 @@ export function ReplayScrubberBar({
   >('idle');
 
   const safeTotal = Math.max(1, totalEvents, frame?.totalEvents ?? 1);
-  const clampedSeq = Math.max(1, Math.min(safeTotal, currentSequence));
+  const requestedSeq = Math.max(1, Math.min(safeTotal, currentSequence));
+  const displayedSeq = frame ? Math.max(1, Math.min(safeTotal, frame.sequence)) : null;
+  const activeSeq = displayedSeq ?? requestedSeq;
 
   // Auto-step playback timer (1.2s cadence with clean unmount cleanup)
   useEffect(() => {
     if (!playing) return undefined;
-    if (clampedSeq >= safeTotal) {
+    if (activeSeq >= safeTotal) {
       setPlaying(false);
       return undefined;
     }
     if (loading) return undefined;
 
     const timer = window.setTimeout(() => {
-      onSelectSequence(Math.min(safeTotal, clampedSeq + 1));
+      onSelectSequence(Math.min(safeTotal, activeSeq + 1));
     }, PLAYBACK_INTERVAL_MS);
 
     return () => {
       window.clearTimeout(timer);
     };
-  }, [playing, loading, clampedSeq, safeTotal, onSelectSequence]);
+  }, [playing, loading, activeSeq, safeTotal, onSelectSequence]);
 
   // Independent browser Web Crypto SHA-256 verification on non-redacted event blocks
   useEffect(() => {
@@ -214,7 +216,7 @@ export function ReplayScrubberBar({
   const selectManual = (seq: number) => {
     setPlaying(false);
     const bounded = Math.max(1, Math.min(safeTotal, seq));
-    if (bounded !== clampedSeq) {
+    if (bounded !== activeSeq || Boolean(error)) {
       onSelectSequence(bounded);
     }
   };
@@ -224,7 +226,7 @@ export function ReplayScrubberBar({
       setPlaying(false);
       return;
     }
-    if (clampedSeq >= safeTotal && safeTotal > 1) {
+    if (activeSeq >= safeTotal && safeTotal > 1) {
       onSelectSequence(1);
     }
     setPlaying(true);
@@ -248,11 +250,11 @@ export function ReplayScrubberBar({
             ⏱ TIME-TRAVEL REPLAY · READ-ONLY
           </span>
           <span className="ze-mono ze-replay-seq-counter" data-testid="replay-seq-counter">
-            Block #{clampedSeq} / {safeTotal}
+            {displayedSeq !== null ? `Block #${displayedSeq} / ${safeTotal}` : `Block #— / ${safeTotal}`}
           </span>
           {loading && (
-            <span className="ze-pill" data-tone="fluid">
-              Loading snapshot…
+            <span className="ze-pill" data-tone="fluid" data-testid="replay-loading-indicator">
+              Loading #{requestedSeq}…
             </span>
           )}
         </div>
@@ -263,7 +265,7 @@ export function ReplayScrubberBar({
             className="ze-btn ze-btn-sm"
             aria-label="Jump to first event"
             title="First event (#1)"
-            disabled={loading || clampedSeq <= 1}
+            disabled={loading || activeSeq <= 1}
             onClick={() => selectManual(1)}
           >
             ⏮
@@ -272,8 +274,8 @@ export function ReplayScrubberBar({
             type="button"
             className="ze-btn ze-btn-sm"
             aria-label="Step backward"
-            disabled={loading || clampedSeq <= 1}
-            onClick={() => selectManual(clampedSeq - 1)}
+            disabled={loading || activeSeq <= 1}
+            onClick={() => selectManual(activeSeq - 1)}
           >
             ◀ Step
           </button>
@@ -291,8 +293,8 @@ export function ReplayScrubberBar({
             type="button"
             className="ze-btn ze-btn-sm"
             aria-label="Step forward"
-            disabled={loading || clampedSeq >= safeTotal}
-            onClick={() => selectManual(clampedSeq + 1)}
+            disabled={loading || activeSeq >= safeTotal}
+            onClick={() => selectManual(activeSeq + 1)}
           >
             Step ▶
           </button>
@@ -301,7 +303,7 @@ export function ReplayScrubberBar({
             className="ze-btn ze-btn-sm"
             aria-label="Jump to latest event"
             title={`Latest event (#${safeTotal})`}
-            disabled={loading || clampedSeq >= safeTotal}
+            disabled={loading || activeSeq >= safeTotal}
             onClick={() => selectManual(safeTotal)}
           >
             ⏭
@@ -316,8 +318,9 @@ export function ReplayScrubberBar({
             min={1}
             max={safeTotal}
             step={1}
-            value={clampedSeq}
-            aria-label={`Replay audit event sequence (${clampedSeq} of ${safeTotal})`}
+            value={activeSeq}
+            disabled={loading}
+            aria-label={`Replay audit event sequence (${displayedSeq ?? requestedSeq} of ${safeTotal})`}
             onChange={(e) => selectManual(Number(e.target.value))}
           />
         </div>

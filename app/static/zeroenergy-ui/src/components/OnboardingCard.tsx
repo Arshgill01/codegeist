@@ -23,6 +23,36 @@ type BlueprintChoice = PresetId | 'custom-blank';
 
 let lastCustomSiteMs = 0;
 
+export function formatSkippedProjectNote(note: string): string {
+  const trimmed = note.trim();
+  const prefixMatch = trimmed.match(/^([^:]+):\s*skipped\s*[—-]\s*(.*)$/i);
+  if (prefixMatch) {
+    const projectLabel = prefixMatch[1].trim();
+    const rawReason = prefixMatch[2].trim();
+    if (/metadata check failed|\/rest\/api\/|createmeta/i.test(rawReason)) {
+      if (/\b404\b|not found/i.test(rawReason)) {
+        return `${projectLabel}: skipped — issue creation schema unavailable for this project.`;
+      }
+      if (/\b403\b|forbidden/i.test(rawReason)) {
+        return `${projectLabel}: skipped — insufficient Jira permission to inspect issue creation schema.`;
+      }
+      if (/\b401\b|unauthorized/i.test(rawReason)) {
+        return `${projectLabel}: skipped — authorization required to inspect project schema.`;
+      }
+      return `${projectLabel}: skipped — project issue creation metadata unavailable.`;
+    }
+  }
+
+  return trimmed
+    .replace(/Jira API\s+(?:GET|POST|PUT|DELETE)\s+\/rest\/[^\s)]+(?:\s+failed)?(?:\s*\([^)]*\))?/gi, 'project metadata unavailable')
+    .replace(/(?:GET|POST|PUT|DELETE)\s+\/rest\/[^\s)]+(?:\s*\([^)]*\))?/gi, 'project metadata unavailable')
+    .replace(/\/rest\/api\/[^\s)]+/gi, 'project metadata endpoint');
+}
+
+function isSkippedProjectNote(note: string): boolean {
+  return /\bskipped\b/i.test(note) || /\/rest\/api\//i.test(note) || /metadata check failed/i.test(note);
+}
+
 export function makeCustomFacilitySiteId(projectKey: string, nowMs = Date.now()): string {
   const effectiveMs = nowMs > lastCustomSiteMs ? nowMs : lastCustomSiteMs + 1;
   lastCustomSiteMs = effectiveMs;
@@ -65,6 +95,8 @@ export function OnboardingCard({
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
   const selectedProject = compatibleProjects.find((p) => p.key === selectedProjectKey);
+  const skippedProjectNotes = filteredProjectNotes.filter(isSkippedProjectNote);
+  const activeProjectNotes = filteredProjectNotes.filter((note) => !isSkippedProjectNote(note));
 
   const handleLaunch = async () => {
     const cleanProjectKey = selectedProjectKey.trim().toUpperCase();
@@ -261,11 +293,35 @@ export function OnboardingCard({
               </div>
             </div>
           )}
-          {filteredProjectNotes.map((note) => (
-            <p key={note} className="ze-help-text">
-              {note}
-            </p>
-          ))}
+          {compatibleProjects.length > 0 ? (
+            <>
+              {activeProjectNotes.map((note) => (
+                <p key={note} className="ze-help-text">
+                  {formatSkippedProjectNote(note)}
+                </p>
+              ))}
+              {skippedProjectNotes.length > 0 && (
+                <details className="ze-skipped-projects" data-testid="skipped-projects-details">
+                  <summary className="ze-help-text ze-skipped-projects-summary">
+                    {skippedProjectNotes.length} unavailable project(s) skipped
+                  </summary>
+                  <ul className="ze-skipped-projects-list">
+                    {skippedProjectNotes.map((note) => (
+                      <li key={note} className="ze-help-text">
+                        {formatSkippedProjectNote(note)}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </>
+          ) : (
+            filteredProjectNotes.map((note) => (
+              <p key={note} className="ze-help-text" data-testid="empty-projects-filter-note">
+                {note}
+              </p>
+            ))
+          )}
         </div>
 
         {/* Step 2: 4 Facility Blueprint Cards */}

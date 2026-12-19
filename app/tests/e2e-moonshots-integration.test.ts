@@ -733,6 +733,24 @@ test('E2E Moonshots (Process Unit 200): N-1 FAILED_OPEN BY single barrier, dual 
     `Expected V0 in Process 200 critical SPOFs (BY is FAILED_OPEN), got: ${n1.criticalSpofDeviceIds.join(', ')}`,
   );
 
+  // 1b. Multi-step Bypass Backfeed Drill ([{VI: CLOSED}, {V0: OPEN}]) proves backfeed routes strictly through FAILED_OPEN BY (H -> V0 -> BY -> P1)
+  const bypassSim = await h.service.simulateSwitch({
+    siteId,
+    actions: [
+      { deviceId: 'VI', desiredPosition: 'CLOSED' },
+      { deviceId: 'V0', desiredPosition: 'OPEN' },
+    ],
+  });
+  assert.equal(bypassSim.decision, 'BLOCKED');
+  const bypassWitness = bypassSim.allBlockingPermits[0]?.witnesses[0];
+  assert.ok(bypassWitness, 'Expected Process 200 multi-step bypass simulation primary witness');
+  assert.deepEqual(
+    bypassWitness.nodeIds,
+    ['H', 'V0', 'BY', 'P1'],
+    `Expected primary bypass backfeed witness H -> V0 -> BY -> P1 when VI is closed and V0 opened, got: ${bypassWitness.nodeIds.join(' -> ')}`,
+  );
+  assert.equal(bypassWitness.physicalHops, 3);
+
   // 2. Bleed BOTH BS (steam AS) and BH (hydrocarbon AH) and record 0.0 on ME, MS, MH
   let cur = await h.service.toggleBleedValve({
     siteId,

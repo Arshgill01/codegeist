@@ -259,8 +259,12 @@ export function CommandStudio({
     if (nextKey === prevBootKeyRef.current) {
       return;
     }
+    const prevBootSiteId = prevBootKeyRef.current.split('::')[0] || undefined;
     prevBootKeyRef.current = nextKey;
     setSite(bootstrap.activeSite);
+    if (!prevBootSiteId && bootSiteId) {
+      setCleanupNotice(null);
+    }
     if (bootstrap.activeSite) {
       const nodes = bootstrap.activeSite.snapshot.topology.nodes;
       setSelectedNodeId((prevSelected) => {
@@ -531,6 +535,7 @@ export function CommandStudio({
 
   const handleSelectFacility = async (nextSiteId: Id) => {
     exitReplay();
+    setCleanupNotice(null);
     setIsolationPlan(null);
     setSimulation(null);
     setWhatIfBannerOpen(false);
@@ -715,17 +720,28 @@ export function CommandStudio({
         setHighlightedWitness(null);
         setMode(1);
         setWhatIfBannerOpen(true);
-        const deviceId = descriptor.targetDeviceId ?? pickQuickSimTarget(site)?.deviceId;
-        if (!deviceId) return;
-        const desiredPosition =
-          descriptor.desiredPosition ??
-          oppositeSwitchPosition(
-            site.snapshot.observations[deviceId]?.position,
-            site.snapshot.topology.nodes.find((n) => n.id === deviceId)?.device?.isolationPosition,
-          );
-        const actions: SwitchAction[] = [{ deviceId, desiredPosition }];
+
+        let actions: SwitchAction[] =
+          descriptor.simulationActions && descriptor.simulationActions.length > 0
+            ? descriptor.simulationActions.map((a) => ({ ...a }))
+            : [];
+        let selectedDeviceId = descriptor.targetDeviceId;
+
+        if (actions.length === 0) {
+          const deviceId = selectedDeviceId ?? pickQuickSimTarget(site)?.deviceId;
+          if (!deviceId) return;
+          const desiredPosition =
+            descriptor.desiredPosition ??
+            oppositeSwitchPosition(
+              site.snapshot.observations[deviceId]?.position,
+              site.snapshot.topology.nodes.find((n) => n.id === deviceId)?.device?.isolationPosition,
+            );
+          actions = [{ deviceId, desiredPosition }];
+          selectedDeviceId = deviceId;
+        }
+
         setQueuedSwitchActions(actions);
-        setSelectedNodeId(deviceId);
+        setSelectedNodeId(selectedDeviceId ?? actions[actions.length - 1].deviceId);
         const res = await callResolver('simulateSwitch', {
           siteId: site.snapshot.siteId,
           actions,
@@ -836,7 +852,7 @@ export function CommandStudio({
   ]);
 
   const handleCleanupSite = async () => {
-    if (!site || !site.snapshot.isExample) return;
+    if (!site || !site.snapshot.isExample || replayMode) return;
     setCleaningUp(true);
     setCleanupNotice(null);
     try {
@@ -845,6 +861,7 @@ export function CommandStudio({
       });
       if (res.ok) {
         exitReplay();
+        replayCacheRef.current.clear();
         setCleanupNotice(
           `Cleaned up in ${(res.data.durationMs / 1000).toFixed(2)}s: deleted ${res.data.deletedIssueKeys.length} example ticket(s); unbound ${res.data.unboundIssueKeys.length} user ticket(s) safely.`,
         );
@@ -997,7 +1014,12 @@ export function CommandStudio({
                 className="ze-btn"
                 data-variant={resilienceReport ? 'danger' : 'default'}
                 data-testid="n1-stress-test-btn"
-                disabled={resilienceLoading}
+                disabled={resilienceLoading || replayMode}
+                title={
+                  replayMode
+                    ? 'Exit Replay Timeline before modifying or cleaning up the site'
+                    : undefined
+                }
                 onClick={() => void runN1ResilienceSweep(false)}
               >
                 {resilienceLoading ? '🛡 Sweeping N-1…' : '🛡 N-1 Stress Test'}
@@ -1058,6 +1080,13 @@ export function CommandStudio({
           <button
             type="button"
             className="ze-btn ze-btn-sm"
+            data-testid="seed-blueprints-btn"
+            disabled={replayMode}
+            title={
+              replayMode
+                ? 'Exit Replay Timeline before modifying or cleaning up the site'
+                : undefined
+            }
             onClick={() => setShowSeedModal((v) => !v)}
           >
             + Seed / Blueprints
@@ -1071,7 +1100,12 @@ export function CommandStudio({
                 className="ze-btn ze-btn-sm"
                 data-variant="danger"
                 data-testid="cleanup-example-site-btn"
-                disabled={cleaningUp}
+                disabled={cleaningUp || replayMode}
+                title={
+                  replayMode
+                    ? 'Exit Replay Timeline before modifying or cleaning up the site'
+                    : undefined
+                }
                 onClick={() => void handleCleanupSite()}
               >
                 {cleaningUp ? 'Cleaning…' : 'Clean Up Example Site'}
@@ -1152,7 +1186,7 @@ export function CommandStudio({
       )}
 
       {cleanupNotice && (
-        <div className="ze-banner" data-tone="success">
+        <div className="ze-banner" data-tone="success" data-testid="cleanup-success-banner">
           <span className="ze-mono">{cleanupNotice}</span>
           <button
             type="button"
@@ -1243,6 +1277,8 @@ export function CommandStudio({
           onCancel={site && !scopedSiteMissing ? () => setShowSeedModal(false) : undefined}
           onSiteReady={(seededSite, openMode = 1) => {
             exitReplay();
+            replayCacheRef.current.clear();
+            setCleanupNotice(null);
             applyLocalSiteUpdate(seededSite);
             setSelectedNodeId(pickPreferredNodeId(seededSite));
             setShowSeedModal(false);
@@ -1305,17 +1341,29 @@ export function CommandStudio({
               <span className="ze-kpi-meta">Spatial-Temporal Schedule</span>
             </div>
 
-            <div className="ze-kpi-card" data-status={replayMode ? 'rovo' : 'verified'}>
+            <div
+              className="ze-kpi-card"
+              data-status={replayMode ? 'rovo' : 'verified'}
+              data-testid="kpi-sha256-card"
+            >
               <span className="ze-kpi-label">
                 {replayMode ? 'Replay SHA-256 Frame' : 'SHA-256 Chain Status'}
               </span>
-              <span className="ze-kpi-value">
+              <span className="ze-kpi-value" data-testid="kpi-sha256-value">
                 {replayMode
-                  ? `#${replaySequence} / #${site.eventCount}`
+                  ? activeReplayFrame
+                    ? `#${activeReplayFrame.sequence} / #${site.eventCount}`
+                    : `Loading #${replaySequence}…`
                   : `#${displayedSite.eventCount} INTACT`}
               </span>
-              <span className="ze-kpi-meta ze-mono">
-                {displayedSite.headEventHash.slice(0, 12)}… (rev {displayedSite.snapshot.revision})
+              <span className="ze-kpi-meta ze-mono" data-testid="kpi-sha256-meta">
+                {replayMode && !activeReplayFrame
+                  ? replayError
+                    ? 'Frame unavailable'
+                    : 'Fetching frame snapshot…'
+                  : replayMode && replayLoading && activeReplayFrame
+                    ? `Loading #${replaySequence}… · ${displayedSite.headEventHash.slice(0, 12)}… (rev ${displayedSite.snapshot.revision})`
+                    : `${displayedSite.headEventHash.slice(0, 12)}… (rev ${displayedSite.snapshot.revision})`}
               </span>
             </div>
           </section>
@@ -1463,9 +1511,16 @@ export function CommandStudio({
                   >
                     <section className="ze-card" data-tone="rovo">
                       <div className="ze-card-title">
-                        <span>⏱ Historical Frame #{replaySequence}</span>
+                        <span>
+                          ⏱{' '}
+                          {activeReplayFrame
+                            ? `Historical Frame #${activeReplayFrame.sequence}`
+                            : `Loading Frame #${replaySequence}…`}
+                        </span>
                         <span className="ze-pill" data-tone="rovo">
-                          READ-ONLY
+                          {replayLoading && activeReplayFrame
+                            ? `Loading #${replaySequence}…`
+                            : 'READ-ONLY'}
                         </span>
                       </div>
                       <p className="ze-help-text">
@@ -1492,12 +1547,16 @@ export function CommandStudio({
                         <div className="ze-kv-list">
                           <span className="ze-kv-key">Equipment</span>
                           <span className="ze-kv-val">{replaySelectedNode.label}</span>
-                          <span className="ze-kv-key">Position @ #{replaySequence}</span>
+                          <span className="ze-kv-key">
+                            Position @ #{activeReplayFrame ? activeReplayFrame.sequence : '…'}
+                          </span>
                           <span className="ze-kv-val">
                             {displayedSite.snapshot.observations[replaySelectedNode.id]?.position ??
                               'N/A'}
                           </span>
-                          <span className="ze-kv-key">Group Locks @ #{replaySequence}</span>
+                          <span className="ze-kv-key">
+                            Group Locks @ #{activeReplayFrame ? activeReplayFrame.sequence : '…'}
+                          </span>
                           <span className="ze-kv-val">
                             🔒 {displayedSite.deviceLocks[replaySelectedNode.id]?.lockCount ?? 0}
                           </span>
@@ -1509,7 +1568,9 @@ export function CommandStudio({
 
                     <section className="ze-card">
                       <div className="ze-card-title">
-                        <span>Permits at Block #{replaySequence}</span>
+                        <span>
+                          Permits at Block #{activeReplayFrame ? activeReplayFrame.sequence : '…'}
+                        </span>
                       </div>
                       <div className="ze-col">
                         {Object.values(displayedSite.snapshot.permits).map((p) => {

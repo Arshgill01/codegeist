@@ -136,7 +136,15 @@ export function simulateSwitchAction(
       const targets = p.scope.protectedPorts.map(portKey);
       if (p.topologyHash !== site.topologyHash || !targets.length || targets.some(k => !current.graph.refs.has(k))) unknown = true;
       const reasons: string[] = [];
-      const witnesses = paths(site, current.proof, current.proof.primary, targets).witnesses;
+      const observedWitnesses = paths(site, current.graph, current.graph.primary, targets).witnesses;
+      const proofWitnesses = paths(site, current.proof, current.proof.primary, targets).witnesses;
+      const witnessKey = (w: typeof observedWitnesses[number]) =>
+        `${w.source.nodeId}.${w.source.portId}->${w.nodeIds.join('>')}.${w.target.portId}`;
+      const seenWitnessKeys = new Set(observedWitnesses.map(witnessKey));
+      const witnesses = [
+        ...observedWitnesses,
+        ...proofWitnesses.filter((w) => !seenWitnessKeys.has(witnessKey(w))),
+      ];
       const newlyLive = targets.some(k => (current.proofEnergy.primary.has(k) && !prior.proofEnergy.primary.has(k)) ||
         (current.energy.primary.has(k) && !prior.energy.primary.has(k)));
       if (witnesses.length) reasons.push('Primary path to protected work');
