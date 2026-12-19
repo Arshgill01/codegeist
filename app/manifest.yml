@@ -65,6 +65,7 @@ permissions:
     - read:jira-user
     - read:jira-work
     - write:jira-work
+    - manage:jira-configuration
     - storage:app
     - read:app-data:jira
     - write:app-data:jira
@@ -248,7 +249,7 @@ modules:
         let gate = permit?.gate;
         permit == null ? true : (gate == null ? 'ZeroEnergy BLOCK: permit gate not yet projected - open ZeroEnergy Studio to re-sync this permit.' :
         (gate.workActiveAllowed != true ? 'ZeroEnergy BLOCK: ' + gate.reason :
-        ((gate.validUntilMs != null && gate.validUntilMs <= new Date().getTime()) ? 'ZeroEnergy BLOCK: zero-energy evidence expired at ' + new Date(gate.validUntilMs).toISOString() + ' - re-verify meters before WORK_ACTIVE.' : true)))
+        ((gate.validUntilMs != null && new Date(gate.validUntilMs) <= new Date()) ? 'ZeroEnergy BLOCK: zero-energy evidence expired at ' + new Date(gate.validUntilMs).toISOString() + ' - re-verify meters before WORK_ACTIVE.' : true)))
       errorMessage: ZeroEnergy blocked this transition - the bound LOTO permit has not
         proven zero energy. Open ZeroEnergy Studio for the live permit gate reason.
 
@@ -279,17 +280,19 @@ modules:
         SAFE_RESTORATION drafts are re-verified server-side and only execute
         after explicit human sign-off in ZeroEnergy Studio.
       conversationStarters:
+        - "List all ZeroEnergy facility sites and active/blocked permit counts."
+        - "Audit the 6-step Vendor MOP on DC-102 and find a safe path for R4."
         - "Simulate closing TB-1 and find a safe way to restore power to Rack
           R4."
         - "Compute the minimum safe isolation cut-set and bleed checklist for
           pump P-201."
         - "Inspect Group Lockbox contention on TB-1 across all active permits."
-        - "Detect SIMOPS collisions in Hall 4 and compute a conflict-free
-          schedule."
         - "Verify the SHA-256 audit chain and list active drift alarms."
       actions:
+        - list-sites
         - compute-safe-isolation
         - simulate-switch-action
+        - audit-proposed-mop-sequence
         - evaluate-permit-gate
         - inspect-group-lockbox
         - optimize-simops-schedule
@@ -306,8 +309,10 @@ modules:
         dir: skills/zeroenergy-loto-skill
       dependencies:
         tools:
+          - list-sites
           - compute-safe-isolation
           - simulate-switch-action
+          - audit-proposed-mop-sequence
           - evaluate-permit-gate
           - inspect-group-lockbox
           - optimize-simops-schedule
@@ -320,8 +325,10 @@ modules:
     - key: zeroenergy-mcp
       name: ZeroEnergy MCP
       tools:
+        - list-sites
         - compute-safe-isolation
         - simulate-switch-action
+        - audit-proposed-mop-sequence
         - evaluate-permit-gate
         - inspect-group-lockbox
         - optimize-simops-schedule
@@ -333,9 +340,11 @@ modules:
   automation:actionProvider:
     - key: zeroenergy-automation-provider
       actions:
+        - list-sites
         - evaluate-permit-gate
         - compute-safe-isolation
         - simulate-switch-action
+        - audit-proposed-mop-sequence
         - optimize-simops-schedule
         - analyze-n1-resilience
         - generate-switching-runbook
@@ -949,6 +958,137 @@ modules:
       resolver:
         function: zeroenergy-resolver
 
+    - key: list-sites
+      name: List Accessible ZeroEnergy Facility Sites
+      function: ze-act-list-sites
+      actionVerb: GET
+      description: Lists all accessible ZeroEnergy facility sites with exact siteId,
+        facility name, presetId (hall-4, process-200, microgrid-500), Jira
+        projectKey, authoritative revision, and active/blocked permit counts for
+        multi-site Rovo and MCP discovery.
+      inputs:
+        projectKey:
+          title: Jira Project Key
+          type: string
+          required: false
+          description: Optional Jira project key filter (e.g. OPS, MG).
+      outputs:
+        siteCount:
+          type: number
+          nullable: false
+          description: Total number of accessible ZeroEnergy facility sites.
+        defaultSiteId:
+          type: string
+          nullable: false
+          description: First accessible siteId used when siteId is omitted.
+        siteIds:
+          type: string
+          nullable: false
+          description: Comma-separated accessible siteIds.
+        sitesJson:
+          type: string
+          nullable: false
+          description: JSON array of site objects containing siteId, name, presetId,
+            projectKey, revision, activePermitCount, and blockedPermitCount.
+        summary:
+          type: string
+          nullable: false
+          description: Concise multi-site inventory summary.
+      outputContext:
+        entityName: SiteList
+        outputType: OBJECT
+        outputDomain: zeroenergy
+      config:
+        resource: zeroenergy-ui
+      resolver:
+        function: zeroenergy-resolver
+
+    - key: audit-proposed-mop-sequence
+      name: Audit Proposed Vendor MOP Sequence
+      function: ze-act-audit-mop
+      actionVerb: GET
+      description: Red-teams a multi-step Vendor MOP switching and bleed sequence
+        against backfeed, open-bleed blowout, Group Lockbox, and decay physics,
+        returning per-step verdicts, witness paths, and safe alternatives.
+      inputs:
+        siteId:
+          title: Site ID
+          type: string
+          required: false
+          description: Facility site ID, preset prefix (hall-4, microgrid-500,
+            process-200), or project key (defaults to active site).
+        stepsJson:
+          title: Proposed MOP Steps
+          type: string
+          required: true
+          description: Ordered switching/bleed steps as JSON array
+            ([{"deviceId":"TB-1","desiredPosition":"CLOSED"},{"deviceId":"BV4","desiredPosition":"OPEN"}])
+            or newline/semicolon-separated steps (e.g. "OPEN BV4; CLOSE TB-1;
+            OPEN VR").
+        restoreTargetNodeId:
+          title: Restore Target Node ID
+          type: string
+          required: false
+          description: Optional critical load or equipment node ID (e.g. R4) to
+            compute a verified safe restoration alternative when the proposed
+            MOP is BLOCKED.
+      outputs:
+        verdict:
+          type: string
+          nullable: false
+          description: Overall MOP audit verdict (PASS, BLOCKED, or UNKNOWN).
+        failedStepIndex:
+          type: number
+          nullable: false
+          description: 1-based index of the first failing step (0 when PASS).
+        stepVerdicts:
+          type: string
+          nullable: false
+          description: JSON array of per-step deterministic physics verdicts,
+            witness paths, blowout warnings, and decay notes.
+        witnessPath:
+          type: string
+          nullable: false
+          description: Primary physical energy witness path for the first
+            blocking hazard.
+        blockingPermitCount:
+          type: number
+          nullable: false
+          description: Distinct count of active LOTO permits exposed across
+            failing steps.
+        blockingIssueKeys:
+          type: string
+          nullable: false
+          description: Comma-separated exposed Jira issue keys (403-restricted
+            tickets redacted to [Restricted Permit]).
+        safeAlternativeDeviceId:
+          type: string
+          nullable: false
+          description: Verified safe alternative switch/breaker ID (e.g. QB)
+            when a safe restoration route exists.
+        safeAlternativePath:
+          type: string
+          nullable: false
+          description: Energized safe restoration path for the verified
+            alternative (e.g. UPS-B -> QB -> BB -> PDB -> R4).
+        summary:
+          type: string
+          nullable: false
+          description: Concise red-team verdict summarizing all failing steps
+            and safe alternatives.
+        snapshotRevision:
+          type: number
+          nullable: false
+          description: Authoritative site snapshot revision audited.
+      outputContext:
+        entityName: MopAudit
+        outputType: OBJECT
+        outputDomain: zeroenergy
+      config:
+        resource: zeroenergy-ui
+      resolver:
+        function: zeroenergy-resolver
+
   function:
     - key: zeroenergy-resolver
       handler: index.resolverHandler
@@ -980,3 +1120,7 @@ modules:
       handler: index.generateSwitchingRunbookAction
     - key: ze-act-forensics
       handler: index.inspectAuditForensicsAction
+    - key: ze-act-list-sites
+      handler: index.listSitesAction
+    - key: ze-act-audit-mop
+      handler: index.auditProposedMopSequenceAction

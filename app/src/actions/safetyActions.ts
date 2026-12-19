@@ -14,6 +14,8 @@ import { isAuthChallengeError } from '../handlers/resolver';
 import { REDACTED_ISSUE_LABEL } from '../services/redactionService';
 import {
   defaultSafetyCommandService,
+  type ListedSiteInfo,
+  type MopAuditStepInput,
   type SafetyCommandService,
 } from '../services/safetyCommandService';
 
@@ -154,6 +156,144 @@ export interface GenerateSwitchingRunbookActionOutput {
   blockingReason: string;
   snapshotRevision: number;
   details: Record<string, unknown>;
+}
+
+export interface ListSitesActionOutput {
+  siteCount: number;
+  defaultSiteId: string;
+  siteIds: string;
+  sitesJson: string;
+  summary: string;
+  sites: ListedSiteInfo[];
+  details: Record<string, unknown>;
+}
+
+export interface AuditProposedMopSequenceActionOutput {
+  verdict: string;
+  failedStepIndex: number;
+  stepVerdicts: string;
+  witnessPath: string;
+  blockingPermitCount: number;
+  blockingIssueKeys: string;
+  safeAlternativeDeviceId: string;
+  safeAlternativePath: string;
+  summary: string;
+  snapshotRevision: number;
+  details: Record<string, unknown>;
+}
+
+function normalizeSwitchPosition(raw: unknown): 'OPEN' | 'CLOSED' | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const upper = raw.trim().toUpperCase();
+  if (upper === 'CLOSED' || upper === 'CLOSE' || upper === 'SHUT') return 'CLOSED';
+  if (upper === 'OPEN' || upper === 'OPENED' || upper === 'CRACK' || upper === 'VENT' || upper === 'BLEED') {
+    return 'OPEN';
+  }
+  return undefined;
+}
+
+/**
+ * Parses `stepsJson` for `audit-proposed-mop-sequence`. Accepts either a JSON array of
+ * `{ deviceId, desiredPosition, stepLabel? }` objects OR a newline/semicolon-separated sequence
+ * such as `"CLOSE TB-1; OPEN BV4"` or `"TB-1:CLOSED\nBV4:OPEN"`. Fails closed on invalid syntax.
+ */
+export function parseProposedMopSteps(
+  raw: unknown,
+): { ok: true; steps: MopAuditStepInput[] } | { ok: false; error: string } {
+  if (Array.isArray(raw)) {
+    return parseJsonStepArray(raw);
+  }
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    return { ok: false, error: 'stepsJson is required (JSON array or newline/semicolon-separated step sequence).' };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) return parseJsonStepArray(parsed);
+      if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { steps?: unknown }).steps)) {
+        return parseJsonStepArray((parsed as { steps: unknown[] }).steps);
+      }
+      return { ok: false, error: 'stepsJson JSON payload must be an array of { deviceId, desiredPosition } objects.' };
+    } catch {
+      return { ok: false, error: 'Malformed JSON in stepsJson.' };
+    }
+  }
+
+  const lines = trimmed
+    .split(/[\r\n;]+/)
+    .map((line) => line.replace(/^\s*(?:step\s*)?\d+[.):\-\s]+/i, '').trim())
+    .filter(Boolean);
+  if (lines.length === 0) {
+    return { ok: false, error: 'No switching steps found in stepsJson.' };
+  }
+
+  const steps: MopAuditStepInput[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    // Pattern 1: "TB-1:CLOSED" or "TB-1 = CLOSED"
+    const colonMatch = line.match(/^([A-Za-z][A-Za-z0-9_-]{0,63})\s*[:=]\s*([A-Za-z]+)$/);
+    // Pattern 2: "CLOSE TB-1" or "OPEN BV4" or "CRACK VR"
+    const verbFirstMatch = line.match(
+      /^(OPEN|OPENED|CLOSE|CLOSED|SHUT|CRACK|VENT|BLEED)\s+([A-Za-z][A-Za-z0-9_-]{0,63})(?:\s+.*)?$/i,
+    );
+    // Pattern 3: "TB-1 CLOSED" or "BV4 OPEN"
+    const devFirstMatch = line.match(
+      /^([A-Za-z][A-Za-z0-9_-]{0,63})\s+(OPEN|OPENED|CLOSE|CLOSED|SHUT|CRACK|VENT|BLEED)(?:\s+.*)?$/i,
+    );
+
+    let deviceId: string | undefined;
+    let rawPos: string | undefined;
+    if (colonMatch) {
+      deviceId = colonMatch[1];
+      rawPos = colonMatch[2];
+    } else if (verbFirstMatch) {
+      rawPos = verbFirstMatch[1];
+      deviceId = verbFirstMatch[2];
+    } else if (devFirstMatch) {
+      deviceId = devFirstMatch[1];
+      rawPos = devFirstMatch[2];
+    }
+    const desiredPosition = normalizeSwitchPosition(rawPos);
+    if (!deviceId || !isValidId(deviceId) || !desiredPosition) {
+      return {
+        ok: false,
+        error: `Could not parse step #${i + 1} ("${line}"). Expected JSON [{deviceId,desiredPosition}] or "CLOSE TB-1; OPEN BV4".`,
+      };
+    }
+    steps.push({ deviceId, desiredPosition, stepLabel: line });
+  }
+  return { ok: true, steps };
+}
+
+function parseJsonStepArray(
+  items: unknown[],
+): { ok: true; steps: MopAuditStepInput[] } | { ok: false; error: string } {
+  if (items.length === 0) {
+    return { ok: false, error: 'stepsJson array must contain at least one step.' };
+  }
+  if (items.length > 25) {
+    return { ok: false, error: 'stepsJson cannot exceed 25 steps per invocation.' };
+  }
+  const steps: MopAuditStepInput[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { ok: false, error: `Step #${i + 1} must be an object with deviceId and desiredPosition.` };
+    }
+    const rec = item as Record<string, unknown>;
+    const deviceId = readOptionalString(rec.deviceId ?? rec.device);
+    const desiredPosition = normalizeSwitchPosition(rec.desiredPosition ?? rec.position ?? rec.action);
+    const stepLabel = readOptionalString(rec.stepLabel ?? rec.label);
+    if (!deviceId || !isValidId(deviceId)) {
+      return { ok: false, error: `Step #${i + 1} has missing or invalid deviceId.` };
+    }
+    if (!desiredPosition) {
+      return { ok: false, error: `Step #${i + 1} (${deviceId}) must specify desiredPosition OPEN or CLOSED.` };
+    }
+    steps.push({ deviceId, desiredPosition, ...(stepLabel ? { stepLabel } : {}) });
+  }
+  return { ok: true, steps };
 }
 
 function readOptionalString(value: unknown): string | undefined {
@@ -958,6 +1098,140 @@ export function createSafetyActionHandlers(
     }
   }
 
+  async function listSitesAction(
+    payload?: ActionPayloadBase & { projectKey?: unknown },
+  ): Promise<ListSitesActionOutput> {
+    const projectKey = readOptionalString(payload?.projectKey);
+    const empty = (summary: string): ListSitesActionOutput => ({
+      siteCount: 0,
+      defaultSiteId: '',
+      siteIds: '',
+      sitesJson: '[]',
+      summary,
+      sites: [],
+      details: { sites: [], reason: summary },
+    });
+
+    if (projectKey && !/^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(projectKey)) {
+      return empty('Invalid projectKey.');
+    }
+
+    try {
+      const sites = await service.listSites({ projectKey });
+      if (sites.length === 0) {
+        return empty(
+          projectKey
+            ? `No accessible ZeroEnergy facility sites found for project ${projectKey}.`
+            : 'No accessible ZeroEnergy facility sites found. Seed a preset in ZeroEnergy Studio first.',
+        );
+      }
+      const summary = sites
+        .map(
+          (s) =>
+            `${s.siteId} [${s.presetId}, ${s.projectKey}, rev ${s.revision}]: ${s.name} (${s.activePermitCount} active permit(s), ${s.blockedPermitCount} blocked/unverified)`,
+        )
+        .join(' | ');
+      return {
+        siteCount: sites.length,
+        defaultSiteId: sites[0].siteId,
+        siteIds: sites.map((s) => s.siteId).join(', '),
+        sitesJson: JSON.stringify(sites),
+        summary,
+        sites,
+        details: { sites },
+      };
+    } catch (err) {
+      if (isAuthChallengeError(err)) {
+        throw err;
+      }
+      return empty('Unable to list ZeroEnergy facility sites.');
+    }
+  }
+
+  async function auditProposedMopSequenceAction(
+    payload?: ActionPayloadBase & {
+      siteId?: unknown;
+      stepsJson?: unknown;
+      restoreTargetNodeId?: unknown;
+    },
+  ): Promise<AuditProposedMopSequenceActionOutput> {
+    const requestedSiteId = readOptionalString(payload?.siteId);
+    const restoreTargetNodeId = readOptionalString(payload?.restoreTargetNodeId);
+
+    const failClosed = (summary: string): AuditProposedMopSequenceActionOutput => ({
+      verdict: 'UNKNOWN',
+      failedStepIndex: 1,
+      stepVerdicts: '[]',
+      witnessPath: '',
+      blockingPermitCount: 0,
+      blockingIssueKeys: '',
+      safeAlternativeDeviceId: '',
+      safeAlternativePath: '',
+      summary,
+      snapshotRevision: 0,
+      details: {
+        siteId: requestedSiteId ?? '',
+        restoreTargetNodeId: restoreTargetNodeId ?? '',
+        reason: summary,
+      },
+    });
+
+    if (restoreTargetNodeId && !isValidId(restoreTargetNodeId)) {
+      return failClosed('Invalid restoreTargetNodeId.');
+    }
+
+    const parsed = parseProposedMopSteps(payload?.stepsJson);
+    if (!parsed.ok) {
+      return failClosed(parsed.error);
+    }
+
+    try {
+      const result = await service.auditProposedMopSequence({
+        siteId: requestedSiteId,
+        steps: parsed.steps,
+        restoreTargetNodeId,
+      });
+
+      const compactStepVerdicts = result.stepVerdicts.map((s) => ({
+        stepIndex: s.stepIndex,
+        deviceId: s.deviceId,
+        desiredPosition: s.desiredPosition,
+        verdict: s.verdict,
+        blockingPermitCount: s.blockingPermitCount,
+        blockingIssueKeys: s.blockingIssueKeys,
+        witnessPath: s.witnessPath,
+        ...(s.bleedBlowoutHazards.length ? { bleedBlowoutHazards: s.bleedBlowoutHazards } : {}),
+        ...(s.decayNote ? { decayNote: s.decayNote } : {}),
+        summary: s.summary,
+      }));
+
+      return {
+        verdict: ensureString(result.verdict, 'UNKNOWN'),
+        failedStepIndex: ensureNumber(result.failedStepIndex, 0),
+        stepVerdicts: JSON.stringify(compactStepVerdicts),
+        witnessPath: ensureString(result.witnessPath, ''),
+        blockingPermitCount: ensureNumber(result.blockingPermitCount, 0),
+        blockingIssueKeys: result.blockingIssueKeys.join(', '),
+        safeAlternativeDeviceId: ensureString(result.safeAlternativeDeviceId, ''),
+        safeAlternativePath: ensureString(result.safeAlternativePath, ''),
+        summary: ensureString(result.summary, ''),
+        snapshotRevision: ensureNumber(result.snapshotRevision, 0),
+        details: {
+          siteId: result.siteId,
+          totalSteps: result.stepVerdicts.length,
+          failedStepsCount: result.stepVerdicts.filter((s) => s.verdict !== 'PASS').length,
+          steps: result.stepVerdicts,
+          bleedBlowoutHazards: result.stepVerdicts.flatMap((s) => s.bleedBlowoutHazards),
+        },
+      };
+    } catch (err) {
+      if (isAuthChallengeError(err)) {
+        throw err;
+      }
+      return failClosed('Unable to audit proposed MOP sequence.');
+    }
+  }
+
   return {
     computeSafeIsolationAction,
     simulateSwitchActionHandler,
@@ -968,6 +1242,8 @@ export function createSafetyActionHandlers(
     analyzeN1ResilienceAction,
     generateSwitchingRunbookAction,
     inspectAuditForensicsAction,
+    listSitesAction,
+    auditProposedMopSequenceAction,
   };
 }
 
@@ -982,3 +1258,5 @@ export const stageIsolationRemediationAction = defaultActions.stageIsolationReme
 export const analyzeN1ResilienceAction = defaultActions.analyzeN1ResilienceAction;
 export const generateSwitchingRunbookAction = defaultActions.generateSwitchingRunbookAction;
 export const inspectAuditForensicsAction = defaultActions.inspectAuditForensicsAction;
+export const listSitesAction = defaultActions.listSitesAction;
+export const auditProposedMopSequenceAction = defaultActions.auditProposedMopSequenceAction;

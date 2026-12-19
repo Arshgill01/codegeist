@@ -24,9 +24,10 @@ import type {
   SwitchAction,
   SwitchingRunbook,
   Topology,
+  WorkflowGateStatus,
 } from '../domain/zeroenergy/types';
 
-export type { PresetId };
+export type { PresetId, WorkflowGateStatus };
 
 export interface CurrentUserInfo {
   accountId: string;
@@ -112,6 +113,35 @@ export interface BootstrapResponse {
   };
 }
 
+export interface CompatibleProjectsResponse {
+  compatibleProjects: CompatibleProjectInfo[];
+  filteredProjectNotes: string[];
+}
+
+export type ReadOnlyMcpToolKey =
+  | 'list-sites'
+  | 'compute-safe-isolation'
+  | 'simulate-switch-action'
+  | 'evaluate-permit-gate'
+  | 'inspect-group-lockbox'
+  | 'optimize-simops-schedule'
+  | 'analyze-n1-resilience'
+  | 'generate-switching-runbook'
+  | 'inspect-audit-forensics'
+  | 'audit-proposed-mop-sequence';
+
+export interface TestMcpToolRequest {
+  toolKey: ReadOnlyMcpToolKey;
+  inputs?: Record<string, unknown>;
+}
+
+export interface TestMcpToolResponse {
+  toolKey: ReadOnlyMcpToolKey;
+  actionVerb: 'GET';
+  durationMs: number;
+  output: Record<string, unknown>;
+}
+
 export interface JiraSearchCandidate {
   issueId: string;
   issueKey: string;
@@ -124,12 +154,15 @@ export interface SeedPresetRequest {
   presetId: PresetId;
   projectKey: string;
   issueTypeId?: string;
+  /** Attempt to auto-attach `ze-proof-gate` onto the project's In Progress transitions (defaults to true). */
+  autoWireWorkflowGate?: boolean;
 }
 
 export interface SeedPresetResponse {
   site: SiteViewPayload;
   createdIssueKeys: string[];
   durationMs: number;
+  workflowGateStatus?: WorkflowGateStatus;
 }
 
 export interface CleanupSiteRequest {
@@ -457,6 +490,8 @@ export const LIFECYCLE_RESOLVER_METHODS = {
   acknowledgeEmergencyRemoval: 'acknowledgeEmergencyRemoval',
   reconcilePendingOutbox: 'reconcilePendingOutbox',
   inspectAuditForensics: 'inspectAuditForensics',
+  listCompatibleProjects: 'listCompatibleProjects',
+  testMcpTool: 'testMcpTool',
 } as const;
 
 export const ALL_RESOLVER_METHODS = {
@@ -473,7 +508,12 @@ export type LifecycleResolverMethodName =
 export type ResolverMethodName = keyof ResolverMethodMap;
 
 export interface ResolverMethodMap {
-  getBootstrap: { req: { projectKey?: string; issueKey?: string; siteId?: Id }; res: BootstrapResponse };
+  getBootstrap: {
+    req: { projectKey?: string; issueKey?: string; siteId?: Id; includeProjects?: boolean };
+    res: BootstrapResponse;
+  };
+  listCompatibleProjects: { req: Record<string, never>; res: CompatibleProjectsResponse };
+  testMcpTool: { req: TestMcpToolRequest; res: TestMcpToolResponse };
   getSiteState: { req: { siteId: Id; includeOutbox?: boolean }; res: SiteViewPayload };
   seedPresetSite: { req: SeedPresetRequest; res: SeedPresetResponse };
   cleanupExampleSite: { req: CleanupSiteRequest; res: CleanupSiteResponse };

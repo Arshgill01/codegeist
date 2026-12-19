@@ -120,7 +120,7 @@ export function computeMinimumIsolation(
   };
   const choicesOn = (path: Witness, cut: Set<Id>) => [...new Set(path.nodeIds.filter(id => devices.has(id) && !cut.has(id) &&
     devices.get(id)!.transfers.some(a => a.kind === 'SWITCH' && path.transferIds.includes(a.id))))].sort();
-  const maxCandidates = options.maxCandidates ?? 100000;
+  const maxCandidates = options.maxCandidates ?? 5000;
 
   // Exact branch-and-bound over cut-sets. For k = 1 every feasible extension must cut a switch on the
   // current witness; for k = 2 a witness crossing exactly one barrier d forces a second device on it.

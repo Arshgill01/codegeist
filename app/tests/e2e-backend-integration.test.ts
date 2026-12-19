@@ -11,7 +11,8 @@ import { createJqlSharingLockHandler } from '../src/handlers/jqlFunctions';
 import { JiraAdapter } from '../src/jira/jiraAdapter';
 import type { JiraHttpRequest, JiraHttpResponse } from '../src/jira/jiraAdapter';
 import { SafetyCommandService } from '../src/services/safetyCommandService';
-import { InMemoryKvsDriver, SafetyStore } from '../src/storage/safetyStore';
+import { SafetyStore } from '../src/storage/safetyStore';
+import { InMemoryKvsDriver } from './helpers/inMemoryKvsDriver';
 
 interface FakeIssue {
   id: string;
@@ -458,7 +459,7 @@ test('Required meters and isolators are fixture-specific, out-of-scope readings 
   assert.deepEqual(permits['DC-102'].scope.mandatoryDeviceIds, ['QA', 'TB-1', 'VS', 'VR']);
   for (const other of ['MA', 'MD']) await assert.rejects(meter(other, other), { code: 'VALIDATION_ERROR' });
   for (const reading of ['0', '0.00', '-0.0']) await assert.rejects(meter('wrong', 'ME', reading), { code: 'VALIDATION_ERROR' });
-  assert.equal((await store.getSiteHead(siteId))!.revision, 1);
+  assert.equal((await store.getSiteHead(siteId))!.revision, 4);
   assert.equal((await service.getSiteState({ siteId })).permitEvaluations['DC-101'].zeroEnergyVerified, true);
   const process = await setup('process-200');
   assert.deepEqual(process.site.snapshot.permits['PU-201'].scope.mandatoryDeviceIds, ['D1', 'VS', 'VSR', 'V0', 'VO']);
@@ -496,13 +497,13 @@ test('Jira visibility is checked before each write, and restricted identities st
   assert.equal(state.stagedDrafts[0].rationale, REDACTED_ISSUE_LABEL);
   const ledger = await service.getAuditLedger({ siteId });
   assert.equal(ledger.verification.valid, true);
-  assert.equal(ledger.events[1].body.actorDisplayName, REDACTED_WORKER_LABEL);
-  assert.equal(ledger.events[1].body.details, undefined);
+  assert.equal(ledger.events.at(-1)!.body.actorDisplayName, REDACTED_WORKER_LABEL);
+  assert.equal(ledger.events.at(-1)!.body.details, undefined);
   const lockbox = await actions.inspectGroupLockboxAction({ siteId, deviceId: 'TB-1' });
   assert.equal(lockbox.devices[0].lockCount, 3);
   const gate = await actions.evaluatePermitGateAction({ issueKey });
-  assert.equal(gate.gateDecision, 'BLOCK');
-  assert.equal(gate.lockCount, 3);
+  assert.equal(gate.gateDecision, 'UNKNOWN');
+  assert.equal(gate.lockCount, 0);
   const simulated = await actions.simulateSwitchActionHandler({ siteId, deviceId: 'TB-1', desiredPosition: 'CLOSED' });
   assert.equal(simulated.decision, 'BLOCKED');
   assert.equal(simulated.blockingPermitCount, 3);
@@ -611,7 +612,7 @@ test('Draft and audit commit atomically, fresh SIMOPS applies, failed and stale 
   driver.failNextTransaction();
   await assert.rejects(stage(), /Simulated crash/);
   assert.deepEqual(await store.listStagedDrafts(siteId), []);
-  assert.equal((await store.getEvents(siteId)).length, 1);
+  assert.equal((await store.getEvents(siteId)).length, 4);
   const { draft } = await stage();
   const apply = async (draftId: string) => service.dismissOrApplyDraft({
     ...await command('apply-' + draftId), draftId, action: 'APPLY',

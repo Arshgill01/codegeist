@@ -16,4 +16,6 @@ export {
   analyzeN1ResilienceAction,
   generateSwitchingRunbookAction,
   inspectAuditForensicsAction,
+  listSitesAction,
+  auditProposedMopSequenceAction,
 } from './actions/safetyActions';

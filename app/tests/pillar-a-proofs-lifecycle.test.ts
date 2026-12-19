@@ -46,7 +46,8 @@ import type { JiraHttpRequest, JiraHttpResponse } from '../src/jira/jiraAdapter'
 import { projectAllPermitsToJira } from '../src/jira/jiraProjectionService';
 import { REDACTED_ISSUE_LABEL } from '../src/services/redactionService';
 import { SafetyCommandError, SafetyCommandService } from '../src/services/safetyCommandService';
-import { InMemoryKvsDriver, SafetyStore } from '../src/storage/safetyStore';
+import { SafetyStore } from '../src/storage/safetyStore';
+import { InMemoryKvsDriver } from './helpers/inMemoryKvsDriver';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Shared fixtures & helpers
@@ -1078,9 +1079,9 @@ test('S6. inspect-audit-forensics: SHA-256 chain verification, DRIFT_DETECTED al
   assert.match(tampered.summary, /BROKEN/);
 });
 
-test('S7. Manifest & contracts: 6 OAuth scopes, 4 untouched entities, ze-proof-gate validator, Action #9 wired 1:1 across agent/skill/MCP/automation', () => {
+test('S7. Manifest & contracts: 7 Jira-only OAuth scopes, 4 untouched entities, ze-proof-gate validator, Action #9 wired 1:1 across agent/skill/MCP/automation', () => {
   const manifest = readFileSync('manifest.yml', 'utf8');
-  assert.deepEqual(items(block(manifest, '  scopes:')), ['read:jira-user', 'read:jira-work', 'write:jira-work', 'storage:app', 'read:app-data:jira', 'write:app-data:jira']);
+  assert.deepEqual(items(block(manifest, '  scopes:')), ['read:jira-user', 'read:jira-work', 'write:jira-work', 'manage:jira-configuration', 'storage:app', 'read:app-data:jira', 'write:app-data:jira']);
   const storage = block(manifest, '    entities:');
   assert.deepEqual([...storage.matchAll(/- name: (\S+)/g)].map((m) => m[1]), ['ze-head', 'ze-event', 'ze-command', 'ze-outbox']);
   assert.deepEqual([...block(storage, '      - name: ze-outbox').matchAll(/^ {10}(\w+):$/gm)].map((m) => m[1]), ['stamp', 'status', 'payload']);
@@ -1097,7 +1098,7 @@ test('S7. Manifest & contracts: 6 OAuth scopes, 4 untouched entities, ze-proof-g
   const mcpTools = items(block(block(manifest, '  rovo:mcp:'), '      tools:'));
   const automation = items(block(block(manifest, '  automation:actionProvider:'), '      actions:'));
   for (const list of [agentActions, skillTools, mcpTools, automation]) assert.ok(list.includes(tool));
-  assert.equal(agentActions.length, 9);
+  assert.equal(agentActions.length, 11);
   const allowedTools = readFileSync('skills/zeroenergy-loto-skill/SKILL.md', 'utf8').match(/^allowed-tools: (.+)$/m)![1].split(/\s+/);
   assert.deepEqual([...allowedTools].sort(), [...skillTools].sort(), 'allowed-tools must match dependencies.tools 1:1');
   assert.equal(allowedTools.length, skillTools.length);
@@ -1206,7 +1207,8 @@ test('R1. Manifest truth: every automation:actionProvider action, incl. inspect-
   const manifest = readFileSync('manifest.yml', 'utf8');
   const automation = items(block(block(manifest, '  automation:actionProvider:'), '      actions:'));
   assert.deepEqual(automation, [
-    'evaluate-permit-gate', 'compute-safe-isolation', 'simulate-switch-action', 'optimize-simops-schedule',
+    'list-sites', 'evaluate-permit-gate', 'compute-safe-isolation', 'simulate-switch-action',
+    'audit-proposed-mop-sequence', 'optimize-simops-schedule',
     'analyze-n1-resilience', 'generate-switching-runbook', 'inspect-audit-forensics',
   ]);
   for (const key of automation) {
@@ -1214,7 +1216,7 @@ test('R1. Manifest truth: every automation:actionProvider action, incl. inspect-
     assert.match(action, /^ {6}config:\n {8}resource: zeroenergy-ui$/m, `${key} config`);
     assert.match(action, /^ {6}resolver:\n {8}function: zeroenergy-resolver$/m, `${key} resolver`);
   }
-  assert.equal(items(block(manifest, '  scopes:')).length, 6);
+  assert.equal(items(block(manifest, '  scopes:')).length, 7);
   assert.deepEqual([...block(manifest, '    entities:').matchAll(/- name: (\S+)/g)].map((m) => m[1]), ['ze-head', 'ze-event', 'ze-command', 'ze-outbox']);
 });
 

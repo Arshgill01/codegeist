@@ -7,7 +7,7 @@ description: Connect external AI coding and operations agents (Claude Code, Code
 
 Use this skill when operating from an external MCP-compatible AI client (**Claude Code**, **OpenAI Codex**, or **Cursor**) connected to ZeroEnergy's Forge `rovo:mcp` server in Atlassian Jira.
 
-ZeroEnergy runs **100% on Atlassian Forge** (zero external servers, zero external egress) and exposes **9** deterministic physics, N-1 fault resilience, OSHA switching runbook, Group Lockbox, SIMOPS, and audit-forensics tools over Atlassian OAuth 2.1 — supporting all 3 industry presets (**Hall 4 AI Data Center**, **Process Unit 200**, and **Substation 500 `microgrid-500`** with `480V → 13.8kV` BESS/PV step-up backfeed).
+ZeroEnergy runs **100% on Atlassian Forge** (zero external servers, zero external egress) and exposes **11** deterministic physics, multi-site discovery, Vendor MOP sequence red-teaming, N-1 fault resilience, OSHA switching runbook, Group Lockbox, SIMOPS, and audit-forensics tools over Atlassian OAuth 2.1 — supporting all 3 industry presets (**Hall 4 AI Data Center**, **Process Unit 200**, and **Substation 500 `microgrid-500`** governed by OSHA 29 CFR 1910.269 with `480V → 13.8kV` BESS/PV step-up backfeed).
 
 ## 1. Remote MCP Endpoint & Prerequisites
 
@@ -48,14 +48,16 @@ claude mcp add --transport http zeroenergy https://mcp.atlassian.com/forge/3cb16
 url = "https://mcp.atlassian.com/forge/3cb16b03-18e1-4c7d-b278-2c47a0098622"
 ```
 
-When connecting for the first time, complete the browser OAuth 2.1 flow, choose the Jira site where ZeroEnergy is installed and enabled, and approve the minimal 6 Jira/storage scopes.
+When connecting for the first time, complete the browser OAuth 2.1 flow, choose the Jira site where ZeroEnergy is installed and enabled, and approve the minimal 7 Jira/storage scopes (`manage:jira-configuration` enables 1-click auto-wiring of the `ze-proof-gate` workflow validator).
 
-## 2. Available ZeroEnergy MCP Tools (All 9 Shared Deterministic Actions)
+## 2. Available ZeroEnergy MCP Tools (All 11 Shared Deterministic Actions)
 
 Every tool executes the exact same deterministic solver used inside ZeroEnergy Command Studio, native Rovo Safety Officer, and Jira Automation.
 
 | Tool Key | Verb | Inputs | Purpose & Key Outputs |
 |---|---|---|---|
+| `list-sites` | `GET` | `projectKey` (optional) | Discovers all accessible ZeroEnergy facility sites (`hall-4`, `process-200`, `microgrid-500`, custom sites). Returns `siteCount`, `defaultSiteId`, `siteIds`, `sitesJson` (`siteId`, `name`, `presetId`, `projectKey`, `revision`, `activePermitCount`, `blockedPermitCount`), and `summary`. |
+| `audit-proposed-mop-sequence` | `GET` | `stepsJson` (required: JSON array or newline/semicolon sequence), `restoreTargetNodeId` (optional), `siteId` (optional; accepts exact ID, `hall-4`, `microgrid-500`, `process-200`, or project key) | Multi-step Vendor Method of Procedure (MOP) red-teamer. Evaluates each proposed switching/bleed step cumulatively against multi-hop backfeed, open-bleed pressurized blowout, Group Lockbox contention, and stored-energy decay placards. Returns `verdict` (`PASS` \| `BLOCKED` \| `UNKNOWN`), `failedStepIndex`, `stepVerdicts` (JSON), `witnessPath`, `blockingPermitCount`, `blockingIssueKeys` (403-redacted), `safeAlternativeDeviceId` (e.g., `QB`), `safeAlternativePath`, `summary`, and `snapshotRevision`. |
 | `compute-safe-isolation` | `GET` | `equipmentId` (required), `siteId` (optional), `minBarriers` (optional `1` \| `2` — `2` = exact double-block-and-bleed) | Exact branch-and-bound minimum isolating cut-set in `Gproof` (rejecting non-isolating control circuits like `PLC-ESTOP` per OSHA `1910.147(b)`) with a proof-carrying Menger certificate. Returns `status`, `isolatorIds`, `bleedDeviceIds`, `requiredMeterIds`, `affectedLoadIds`, `optimalityProven`, `snapshotRevision`, `proofDigest` (SHA-256 of the verifiable certificate), `doubleBlockProven`, `observedVsProofDivergence` (e.g., check valve `CV` reverse leakage), and `details` (including `certificate`, `unavoidableSingleBarriers`, `lostRedundancyIds` & `blockingWitnessPaths`). |
 | `simulate-switch-action` | `GET` | `deviceId` (required), `desiredPosition` (`OPEN` \| `CLOSED`, required), `restoreTargetNodeId` (optional), `siteId` (optional) | Read-only counterfactual switching simulator & safe restoration planner. Returns `decision` (`BLOCKED` \| `NO_MODELED_CONFLICT` \| `UNKNOWN`), `blockingPermitCount`, `blockingIssueKeys`, shortest `witnessPath` (e.g., `UPS-B -> TB-1 -> BA -> P-201` or `BESS-DC -> INV-1 -> CB-BESS -> XFMR-1 -> MV-LINE`), `alternativeDeviceId` (e.g., `QB`), `alternativePath`, and `snapshotRevision`. |
 | `evaluate-permit-gate` | `GET` | `issueKey` (required), `requestedTransition` (optional: `DRAFT` \| `ISOLATION_LOCKED` \| `ZERO_ENERGY_VERIFIED` \| `WORK_ACTIVE` \| `CLEARANCE_REQUESTED` \| `RESTORED`) | Evaluates OSHA 29 CFR 1910.147 isolation, residual bleed, calibrated `"0.0"` meter freshness (with NFPA 70E Live-Dead-Live support), Group Lockbox, and backfeed guards for a Jira issue. Returns `gateDecision` (`ALLOW` \| `BLOCK` \| `UNKNOWN`), `permitState`, `lockCount`, `backfeedCount`, `blockingReason`, `witnessPath`, `auditHash`, and `snapshotRevision`. |
@@ -68,7 +70,9 @@ Every tool executes the exact same deterministic solver used inside ZeroEnergy C
 
 ## 3. Recommended External Agent Workflow
 
-1. **Discover & Prove Before Advising:**
+1. **Discover Sites & Red-Team Vendor MOPs First:**
+   - Call `list-sites` first when operating across multiple seeded facilities (`hall-4`, `process-200`, `microgrid-500`), or pass preset prefixes (`"hall-4"`, `"microgrid-500"`, `"process-200"`) directly as `siteId`.
+   - When reviewing a Jira maintenance RFC containing an unstructured Vendor MOP (e.g., Hall 4 `DC-102`'s 6-step Vendor MOP), extract the ordered switching/bleed steps and call `audit-proposed-mop-sequence` (with `restoreTargetNodeId: "R4"` when service restoration is proposed) to catch lethal shortcuts (`Close TB-1`) and multi-step pressurized blowouts (`Open BV4` then `Open VR`) deterministically before CAB approval.
    - For isolation requests, call `compute-safe-isolation` first (or `generate-switching-runbook` for full step-by-step isolation & restoration sequencing with intermediate proofs).
    - For restoration or breaker/valve proposals, call `simulate-switch-action` with `restoreTargetNodeId` when the operator needs a safe alternative path (e.g., `deviceId: "TB-1"`, `desiredPosition: "CLOSED"`, `restoreTargetNodeId: "R4"`).
    - For contingency/defense-in-depth audits or Tier III/IV 2N SLA checks, call `analyze-n1-resilience`.

@@ -18,6 +18,14 @@ const kinds = [
 ];
 const carriers = ['ELECTRICAL_480V', 'ELECTRICAL_DC', 'PRESSURIZED_GLYCOL', 'PRESSURIZED_STEAM', 'HYDROCARBON'];
 const limit = 192 * 1024;
+export const MAX_IMPORT_NODES = 60;
+export const MAX_IMPORT_SWITCHES = 24;
+
+export function countTopologySwitches(topology: Topology): number {
+  return topology.nodes.filter(
+    (n) => Boolean(n.device) && n.transfers.some((a) => a.kind === 'SWITCH'),
+  ).length;
+}
 
 export function portKey(ref: PortRef): string {
   return ref.nodeId + '.' + ref.portId;
@@ -189,7 +197,19 @@ export function validateTopology(input: unknown): TopologyValidationResult {
 
 function imported(input: unknown): TopologyValidationResult {
   const result = validateTopology(input);
-  if (result.ok) result.topology.verified = false;
+  if (!result.ok) return result;
+  if (result.topology.nodes.length > MAX_IMPORT_NODES) {
+    return invalid(
+      `Topology exceeds maximum ${MAX_IMPORT_NODES} nodes (${result.topology.nodes.length} supplied)`,
+    );
+  }
+  const switchCount = countTopologySwitches(result.topology);
+  if (switchCount > MAX_IMPORT_SWITCHES) {
+    return invalid(
+      `Topology exceeds maximum ${MAX_IMPORT_SWITCHES} switch/valve devices (${switchCount} supplied)`,
+    );
+  }
+  result.topology.verified = false;
   return result;
 }
 

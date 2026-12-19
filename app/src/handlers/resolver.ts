@@ -1,4 +1,5 @@
 import Resolver from '@forge/resolver';
+import { createSafetyActionHandlers } from '../actions/safetyActions';
 import type { LiveDeadLiveCheck, NormalPhase, RunbookMode } from '../domain/zeroenergy/types';
 import { isForgeAuthChallenge, JiraRateLimitError } from '../jira/jiraAdapter';
 import { defaultSafetyCommandService, SafetyCommandService } from '../services/safetyCommandService';
@@ -22,6 +23,7 @@ import {
   type OptimizeSimopsRequest,
   type PerformShiftHandoverRequest,
   type PersonalLockMutationRequest,
+  type ReadOnlyMcpToolKey,
   type RecordMeterEvidenceRequest,
   type ReleaseEquipmentLockRequest,
   type ResolveDraftRequest,
@@ -31,6 +33,7 @@ import {
   type SaveNodeLayoutRequest,
   type SeedPresetRequest,
   type SimulateSwitchRequest,
+  type TestMcpToolResponse,
   type ToggleBleedValveRequest,
   type TransitionPermitRequest,
   type UnbindJiraIssueRequest,
@@ -264,6 +267,7 @@ export function createResolverDefinitions(service: SafetyCommandService = defaul
         projectKey: optionalNonEmptyString(raw.projectKey) ?? optionalNonEmptyString(ext?.project?.key),
         issueKey: optionalNonEmptyString(raw.issueKey) ?? optionalNonEmptyString(ext?.issue?.key),
         siteId: optionalNonEmptyString(raw.siteId),
+        ...(typeof raw.includeProjects === 'boolean' ? { includeProjects: raw.includeProjects } : {}),
       });
     }),
   );
@@ -289,6 +293,9 @@ export function createResolverDefinitions(service: SafetyCommandService = defaul
         presetId,
         projectKey: requireNonEmptyString(obj, 'projectKey'),
         issueTypeId: optionalNonEmptyString(obj.issueTypeId),
+        ...(typeof obj.autoWireWorkflowGate === 'boolean'
+          ? { autoWireWorkflowGate: obj.autoWireWorkflowGate }
+          : {}),
       };
       return service.seedPresetSite(req);
     }),
@@ -766,6 +773,45 @@ export function createResolverDefinitions(service: SafetyCommandService = defaul
         ...(typeof obj.maxEvents === 'number' ? { maxEvents: obj.maxEvents } : {}),
       };
       return service.inspectAuditForensics(req);
+    }),
+  );
+
+  resolver.define(LIFECYCLE_RESOLVER_METHODS.listCompatibleProjects, async () =>
+    executeResolver(async () => service.listCompatibleProjects()),
+  );
+
+  resolver.define(LIFECYCLE_RESOLVER_METHODS.testMcpTool, async ({ payload }) =>
+    executeResolver(async (): Promise<TestMcpToolResponse> => {
+      const obj = requirePayloadObject(payload);
+      const toolKey = requireNonEmptyString(obj, 'toolKey');
+      const inputs = obj.inputs === undefined ? {} : requirePayloadObject(obj.inputs);
+      const actions = createSafetyActionHandlers(service);
+      const readOnlyDispatch: Record<ReadOnlyMcpToolKey, (input: Record<string, unknown>) => Promise<unknown>> = {
+        'list-sites': (p) => actions.listSitesAction(p),
+        'compute-safe-isolation': (p) => actions.computeSafeIsolationAction(p),
+        'simulate-switch-action': (p) => actions.simulateSwitchActionHandler(p),
+        'evaluate-permit-gate': (p) => actions.evaluatePermitGateAction(p),
+        'inspect-group-lockbox': (p) => actions.inspectGroupLockboxAction(p),
+        'optimize-simops-schedule': (p) => actions.optimizeSimopsScheduleAction(p),
+        'analyze-n1-resilience': (p) => actions.analyzeN1ResilienceAction(p),
+        'generate-switching-runbook': (p) => actions.generateSwitchingRunbookAction(p),
+        'inspect-audit-forensics': (p) => actions.inspectAuditForensicsAction(p),
+        'audit-proposed-mop-sequence': (p) => actions.auditProposedMopSequenceAction(p),
+      };
+      if (!Object.prototype.hasOwnProperty.call(readOnlyDispatch, toolKey)) {
+        throw new ResolverValidationError(
+          `Unsupported or non-read-only MCP toolKey "${toolKey}". Only the 10 read-only GET MCP tools may be tested via testMcpTool.`,
+        );
+      }
+      const typedKey = toolKey as ReadOnlyMcpToolKey;
+      const startMs = Date.now();
+      const output = (await readOnlyDispatch[typedKey](inputs)) as Record<string, unknown>;
+      return {
+        toolKey: typedKey,
+        actionVerb: 'GET',
+        durationMs: Date.now() - startMs,
+        output,
+      };
     }),
   );
 

@@ -41,11 +41,11 @@ import {
   verifyAuditChain,
 } from '../src/storage/auditLedger';
 import {
-  InMemoryKvsDriver,
   MAX_PARTITION_BYTES,
   SafetyStore,
   SafetyStoreError,
 } from '../src/storage/safetyStore';
+import { InMemoryKvsDriver } from './helpers/inMemoryKvsDriver';
 
 const FIXED_NOW = new Date('2026-12-18T10:00:00.000Z');
 
@@ -2046,7 +2046,8 @@ test('SafetyCommandService: <10ms fast-exit unbound issue trigger, bound drift d
   assert.deepEqual(restricted.holderDisplayNames, [REDACTED_WORKER_LABEL]);
 
   const restrictedGate = await service.evaluatePermitGateByIssueKey('DC-101');
-  assert.equal(restrictedGate.gateDecision, 'BLOCK');
+  assert.equal(restrictedGate.gateDecision, 'UNKNOWN');
+  assert.equal(restrictedGate.lockCount, 0);
 
   // 4. All 5 canonical issueContext lozenge states (aligned 1:1 with IssueContextView.tsx):
   // (a) UNVERIFIED — DC-102 is ISOLATION_LOCKED with trapped residual / unverified meters (never masked by SHARED LOCK!)

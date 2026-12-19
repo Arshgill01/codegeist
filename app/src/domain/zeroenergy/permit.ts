@@ -47,6 +47,8 @@ export function validateLiveDeadLiveCheck(
 
 export interface PermitEvalOptions {
   nowIso?: string;
+  /** When false, skips Menger max-flow certificate & divergence computation for lightweight site summaries. */
+  includeCertificate?: boolean;
 }
 
 const phases: NormalPhase[] = [
@@ -208,7 +210,8 @@ export function evaluatePermit(
     canTransitionTo[phase] = { allowed: reasons.length === 0, reasons };
   }
   const scopeResolvable = t.verified && targets.length > 0 && targets.every(k => g.refs.has(k));
-  const certificate = active && scopeResolvable
+  const includeCert = options.includeCertificate !== false;
+  const certificate = includeCert && active && scopeResolvable
     ? certifyIsolation(snapshot, p.scope.protectedPorts, creditedCut, 'permit:' + p.id) : undefined;
   const evaluation: Omit<PermitEvaluation, 'gate'> = {
     permitId, jiraIssueId: p.jiraIssueId, issueKey: p.issueKey, effectiveState, zeroEnergyVerified,
@@ -216,7 +219,7 @@ export function evaluatePermit(
     missingIsolators, unresolvedResidualIds, missingMeterIds, backfeedWitnesses: witnesses, blockingReasons, canTransitionTo,
     evidenceSustained,
     ...(certificate ? { certificate } : {}),
-    ...(scopeResolvable ? { observedVsProofDivergence: currentStateDivergence(snapshot, p.scope.protectedPorts) } : {}),
+    ...(includeCert && scopeResolvable ? { observedVsProofDivergence: currentStateDivergence(snapshot, p.scope.protectedPorts) } : {}),
     residualDecay: residualDecayStatuses(snapshot, now, residualIds),
   };
   const validUntilMs = evidenceSustained ? null : evidenceExpiryMs(snapshot, p, [...meterIds]);
@@ -229,7 +232,10 @@ export function evaluateAllPermits(
   options: PermitEvalOptions = {},
 ): Record<Id, PermitEvaluation> {
   const nowIso = options.nowIso ?? new Date().toISOString();
-  return Object.fromEntries(Object.keys(snapshot.permits).sort().map(id => [id, evaluatePermit(snapshot, id, { nowIso })]));
+  const includeCertificate = options.includeCertificate;
+  return Object.fromEntries(
+    Object.keys(snapshot.permits).sort().map(id => [id, evaluatePermit(snapshot, id, { nowIso, includeCertificate })]),
+  );
 }
 
 export function buildPermitEntityProperty(

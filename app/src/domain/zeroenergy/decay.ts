@@ -89,7 +89,7 @@ export function evaluateResidualDecay(
     remainingSeconds,
     modeledResidualValue: attainable ? 0 : nominalValue,
     explanation: attainable
-      ? `${residual.id} placard discharge wait of ${model.waitSeconds} s via [${bleeds}] elapsed at ${earliestZeroAt}; an exact zero reading is physically plausible.`
-      : `${residual.id} placard requires ${model.waitSeconds} s of venting via [${bleeds}] before verification; ${residual.nominalReading} ${unit} is assumed trapped until ${earliestZeroAt} (${remainingSeconds} s remaining).`,
+      ? `${residual.id} placard discharge wait of ${model.waitSeconds} s (configurable demo placard) via [${bleeds}] elapsed at ${earliestZeroAt}; an exact zero reading is physically plausible.`
+      : `${residual.id} placard requires ${model.waitSeconds} s of venting via [${bleeds}] before verification (configurable demo placard); ${residual.nominalReading} ${unit} is assumed trapped until ${earliestZeroAt} (${remainingSeconds} s remaining).`,
   };
 }

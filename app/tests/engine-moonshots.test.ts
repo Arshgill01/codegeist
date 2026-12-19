@@ -414,7 +414,10 @@ test('M5. Substation 500 proves 4-hop cross-carrier step-up backfeed, PLC-ESTOP 
   const freshMg = buildMicrogrid500Fixture(opts);
   const resilience = analyzeN1Resilience(freshMg, { nowIso });
   assert.equal(resilience.status, 'COMPLETE');
-  assert.deepEqual(resilience.criticalSpofDeviceIds, ['CB-13K', 'CB-BESS', 'CB-PV', 'DC-PV']);
+  // OSHA 29 CFR 1910.269: DS-13K visible air disconnect + CB-13K are both LOCKED_OPEN (defense-in-depth on MV-LINE).
+  assert.deepEqual(resilience.criticalSpofDeviceIds, ['CB-BESS', 'CB-PV', 'DC-PV']);
+  assert.ok(resilience.defenseInDepthDeviceIds.includes('CB-13K'));
+  assert.ok(resilience.defenseInDepthDeviceIds.includes('DS-13K'));
   // Extended N-1: the BESS-DC single-source outage and INV-1 conversion outage also black out CRIT-LOAD
   // (its only live feed while CB-AUX is open), alongside the CB-LOAD STUCK_OPEN breaker fault.
   assert.deepEqual(resilience.spofBlackoutDeviceIds, ['BESS-DC', 'CB-LOAD', 'INV-1']);
@@ -423,9 +426,9 @@ test('M5. Substation 500 proves 4-hop cross-carrier step-up backfeed, PLC-ESTOP 
     ['SOURCE_OUTAGE', 'CONVERSION_OUTAGE'],
   );
   assert.equal(resilience.worstWitnessPath, 'BESS-DC → INV-1 → CB-BESS → XFMR-1 → MV-LINE');
-  assert.match(
-    resilience.deviceImpacts.find((d) => d.deviceId === 'CB-13K')!.mitigationRecommendation,
-    /DS-13K.*Double-Block/i,
+  assert.equal(
+    resilience.deviceImpacts.find((d) => d.deviceId === 'CB-13K')!.classification,
+    'DEFENSE_IN_DEPTH_OK',
   );
   const critLoad = resilience.loadSlaStatuses.find((l) => l.loadNodeId === 'CRIT-LOAD')!;
   assert.equal(critLoad.tier, 'N_DEGRADED');

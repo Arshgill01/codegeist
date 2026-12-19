@@ -25,7 +25,11 @@ const EQUIPMENT_LABELS: Record<'hall-4' | 'process-200', Record<Id, string>> = {
   },
 };
 
-/** Physics-checked stored-energy discharge placards / time constants per preset residual. */
+/**
+ * Physics-checked stored-energy discharge placards / time constants per preset residual.
+ * Accelerated demo placards (8 s on Hall 4 A4, 6 s on Process 200 AS/AH) are configurable per-site
+ * `waitSeconds` values (0–86,400 s) scaled for live interactive demonstration without multi-minute waits.
+ */
 const DISCHARGE_MODELS: Record<'hall-4' | 'process-200', Record<Id, ResidualDischargeModel>> = {
   'hall-4': { A4: { kind: 'PLACARD', waitSeconds: 8 } },
   'process-200': { AS: { kind: 'PLACARD', waitSeconds: 6 }, AH: { kind: 'PLACARD', waitSeconds: 6 } },
@@ -53,10 +57,29 @@ function blueprint(id: Id, summary: string, targetNodeId: Id, zoneId: Id): Prese
     description: 'ZeroEnergy example permit for ' + targetNodeId + ' in ' + zoneId + '. ' + summary };
 }
 
+export const HALL4_DC102_VENDOR_MOP_PROSE = [
+  'VENDOR METHOD OF PROCEDURE (MOP-H4-201-REV2 — SUBMITTED FOR CAB SAFETY AUDIT):',
+  'Step 1: Verify Bus A main breaker QA and tie breaker TB-1 are locked open, and cooling valves VS & VR are locked closed on CDU primary glycol pump P-201.',
+  'Step 2: Open accumulator bleed valve BV4 (OPEN) to vent trapped 185.0 PSI glycol from accumulator A4 to DRAIN4 (wait placard decay before zero check).',
+  'Step 3 [VENDOR SHORTCUT]: Close Bus A-B tie breaker TB-1 (CLOSED) to restore 480V power to AI GPU Rack R4 from UPS-B while Bus A and P-201 maintenance permits remain locked.',
+  'Step 4 [VENDOR FLUSH]: Crack return header valve VR (OPEN) while bleed valve BV4 is open (or crack BV4 prior to verifying upstream supply isolation) to flush residual glycol from P-201.',
+  'Step 5: Verify 0.0 V on terminal meter ME and 0.0 PSI on loop gauge MG.',
+  'Step 6: Break pump flange and complete mechanical seal replacement on P-201.',
+].join('\n');
+
 export const PRESET_PERMIT_BLUEPRINTS: Record<PresetId, PresetPermitBlueprint[]> = {
   'hall-4': [
     blueprint('DC-101', 'Bus-A Cabinet Maintenance', 'BA', 'Z-SWGR'),
-    blueprint('DC-102', 'P-201 CDU Pump Seal Swap & Coolant Opening', 'P-201', 'Z-COOL'),
+    {
+      permitId: 'DC-102',
+      defaultIssueKey: 'DC-102',
+      summary: 'P-201 CDU Pump Seal Swap & Coolant Opening',
+      targetNodeId: 'P-201',
+      zoneId: 'Z-COOL',
+      description:
+        'ZeroEnergy example permit for P-201 in Z-COOL. P-201 CDU Pump Seal Swap & Coolant Opening.\n\n' +
+        HALL4_DC102_VENDOR_MOP_PROSE,
+    },
     blueprint('DC-103', 'PDU-A Input Feeder Maintenance', 'PDA', 'Z-SWGR'),
     blueprint('DC-104', 'Support Bracket Hot Work Adjacent to P-201', 'R4', 'Z-POD'),
   ],
@@ -92,6 +115,7 @@ function fixture(options: FixtureBuildOptions, preset: 'hall-4' | 'process-200',
     topology, topologyHash: '', observations: {}, residuals: {}, meters: {}, permits: {},
     lockboxes: { [box.id]: box }, equipmentLocks: {}, personalLocks: {}, claims: {},
     turnaroundAnchorIso: new Date(now).toISOString().slice(0, 10) + 'T00:00:00.000Z',
+    coordinatorId,
   };
   function zone(id: Id, label: string, x: number, width: number) {
     const prior = topology.zones.at(-1);
@@ -161,6 +185,7 @@ function fixture(options: FixtureBuildOptions, preset: 'hall-4' | 'process-200',
         ...(phase === 'DRAFT' ? {} : { fixedStart: start }), prerequisites },
       coordinatorId, authorizedWorkerIds: [worker.accountId], isolationRequirements,
       topologyHash: site.topologyHash, isolationEpoch: 1, revision: 1,
+      ...(preset === 'hall-4' && id === 'DC-102' ? { vendorMopProse: HALL4_DC102_VENDOR_MOP_PROSE } : {}),
     };
     if (phase === 'DRAFT' || !devices.length) return;
     const personalLockId = 'PL-' + id;
@@ -240,6 +265,130 @@ export function buildHall4Fixture(options: FixtureBuildOptions): SiteSnapshot {
   permit(2, 'WORK_ACTIVE', 480, 120, [], ['QA', 'TB-1'], { accountId: 'maya', displayName: 'Maya Patel' });
   permit(3, 'DRAFT', 570, 60, ['HOT_WORK'], [], options.currentUser, ['DC-103']);
   return site;
+}
+
+export interface SeedTimelineFrame {
+  commandSuffix: string;
+  eventType: 'SITE_SEEDED' | 'PADLOCK_AFFIXED' | 'METER_VERIFIED';
+  timestamp: string;
+  summary: string;
+  details: Record<string, unknown>;
+  snapshot: SiteSnapshot;
+}
+
+/**
+ * Produces 4 realistic progressive SHA-256 hash-chained seed frames for Hall 4 so Time-Travel
+ * Replay animates real historical isolation, padlocking, and zero-energy verification immediately
+ * on first load, ending at the exact operational state of `buildHall4Fixture(options)`.
+ */
+export function buildHall4SeedTimeline(options: FixtureBuildOptions): SeedTimelineFrame[] {
+  const nowMs = Date.parse(options.nowIso ?? new Date().toISOString());
+  const t1 = new Date(nowMs - 18 * 60 * 1000).toISOString();
+  const t2 = new Date(nowMs - 12 * 60 * 1000).toISOString();
+  const t3 = new Date(nowMs - 6 * 60 * 1000).toISOString();
+  const t4 = new Date(nowMs).toISOString();
+
+  const frame4 = buildHall4Fixture({ ...options, nowIso: t4 });
+  const issueKeys = Object.values(frame4.permits).map((p) => p.issueKey);
+
+  // Frame #1: Facility baseline seeded (all 4 RFC permits DRAFT, Bus A & Cooling live, 0 locks)
+  const frame1 = structuredClone(frame4);
+  const baselinePositions: Record<Id, SwitchState> = {
+    QA: 'CLOSED',
+    QB: 'OPEN',
+    'TB-1': 'OPEN',
+    VS: 'OPEN',
+    VR: 'OPEN',
+    BV4: 'CLOSED',
+  };
+  for (const [devId, pos] of Object.entries(baselinePositions)) {
+    if (frame1.observations[devId]) {
+      frame1.observations[devId] = { ...frame1.observations[devId], position: pos, observedAt: t1 };
+    }
+  }
+  frame1.equipmentLocks = {};
+  frame1.personalLocks = {};
+  frame1.claims = {};
+  if (frame1.lockboxes['BOX-1']) {
+    frame1.lockboxes['BOX-1'].equipmentLockIds = [];
+    frame1.lockboxes['BOX-1'].personalLockIds = [];
+  }
+  for (const meterId of Object.keys(frame1.meters)) {
+    frame1.meters[meterId] = [];
+  }
+  for (const permit of Object.values(frame1.permits)) {
+    permit.phase = 'DRAFT';
+    delete permit.schedule.fixedStart;
+  }
+
+  // Frame #2: Bus A & Cooling isolations locked (QA, TB-1, VS, VR) in Group Lockbox BOX-1
+  const frame2 = structuredClone(frame1);
+  for (const devId of ['QA', 'TB-1', 'VS', 'VR'] as const) {
+    if (frame4.observations[devId]) {
+      frame2.observations[devId] = { ...frame4.observations[devId], observedAt: t2 };
+    }
+  }
+  for (const [eqId, eqLock] of Object.entries(frame4.equipmentLocks)) {
+    frame2.equipmentLocks[eqId] = { ...eqLock, appliedAt: t2 };
+  }
+  if (frame2.lockboxes['BOX-1'] && frame4.lockboxes['BOX-1']) {
+    frame2.lockboxes['BOX-1'].equipmentLockIds = [...frame4.lockboxes['BOX-1'].equipmentLockIds];
+  }
+
+  // Frame #3: Crew A/B/C personal padlocks affixed to Group Lockbox BOX-1 (DC-101/102/103 ISOLATION_LOCKED)
+  const frame3 = structuredClone(frame4);
+  for (const eqLock of Object.values(frame3.equipmentLocks)) {
+    eqLock.appliedAt = t2;
+  }
+  for (const pLock of Object.values(frame3.personalLocks)) {
+    pLock.appliedAt = t3;
+  }
+  for (const meterId of Object.keys(frame3.meters)) {
+    frame3.meters[meterId] = [];
+  }
+  for (const pid of ['DC-101', 'DC-102', 'DC-103'] as const) {
+    if (frame3.permits[pid]) frame3.permits[pid].phase = 'ISOLATION_LOCKED';
+  }
+
+  return [
+    {
+      commandSuffix: 'f1-baseline',
+      eventType: 'SITE_SEEDED',
+      timestamp: t1,
+      summary: `Facility baseline seeded: Hall 4 (480V Bus A & Liquid Cooling) with ${issueKeys.length} Jira permit(s) in ${options.projectKey}`,
+      details: {
+        presetId: 'hall-4',
+        projectKey: options.projectKey,
+        createdIssueKeys: issueKeys,
+        replayFrame: 1,
+      },
+      snapshot: frame1,
+    },
+    {
+      commandSuffix: 'f2-isolations',
+      eventType: 'PADLOCK_AFFIXED',
+      timestamp: t2,
+      summary: 'Bus A & Cooling isolations locked (QA, TB-1, VS, VR) and secured in Group Lockbox BOX-1',
+      details: { deviceIds: ['QA', 'TB-1', 'VS', 'VR'], lockboxId: 'BOX-1', replayFrame: 2 },
+      snapshot: frame2,
+    },
+    {
+      commandSuffix: 'f3-padlocks',
+      eventType: 'PADLOCK_AFFIXED',
+      timestamp: t3,
+      summary: 'Crew A/B/C personal padlocks affixed to Group Lockbox BOX-1 — DC-101, DC-102, DC-103 ISOLATION_LOCKED',
+      details: { permitIds: ['DC-101', 'DC-102', 'DC-103'], lockboxId: 'BOX-1', replayFrame: 3 },
+      snapshot: frame3,
+    },
+    {
+      commandSuffix: 'f4-verified',
+      eventType: 'METER_VERIFIED',
+      timestamp: t4,
+      summary: 'Bus A meter MA & PDU A meter MD verified 0.0 V — DC-101/DC-103 WORK_ACTIVE; A4 185.0 PSI trapped on DC-102',
+      details: { verifiedMeters: ['MA', 'MD'], activePermits: ['DC-101', 'DC-103'], trappedResidual: 'A4', replayFrame: 4 },
+      snapshot: frame4,
+    },
+  ];
 }
 
 export function buildProcess200Fixture(options: FixtureBuildOptions): SiteSnapshot {

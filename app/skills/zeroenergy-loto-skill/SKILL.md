@@ -1,18 +1,38 @@
 ---
 name: zeroenergy-loto-skill
-description: Deterministic OSHA 29 CFR 1910.147 energy-isolation cut-set planning with Menger proof certificates, multi-hop backfeed simulation, Group Lockbox contention analysis, SIMOPS turnaround scheduling, and SHA-256 audit forensics inside Jira using ZeroEnergy tools.
-allowed-tools: compute-safe-isolation simulate-switch-action evaluate-permit-gate inspect-group-lockbox optimize-simops-schedule stage-isolation-remediation analyze-n1-resilience generate-switching-runbook inspect-audit-forensics
+description: Deterministic OSHA 29 CFR 1910.147 / 1910.269 energy-isolation cut-set planning with Menger proof certificates, multi-site discovery, unstructured Vendor MOP sequence red-teaming, multi-hop backfeed simulation, Group Lockbox contention analysis, SIMOPS turnaround scheduling, and SHA-256 audit forensics inside Jira using ZeroEnergy tools.
+allowed-tools: list-sites compute-safe-isolation simulate-switch-action audit-proposed-mop-sequence evaluate-permit-gate inspect-group-lockbox optimize-simops-schedule stage-isolation-remediation analyze-n1-resilience generate-switching-runbook inspect-audit-forensics
 ---
 
 # ZeroEnergy LOTO Safety Officer Skill
 
-Use this skill whenever an operator, engineer, or turnaround coordinator asks about equipment isolation, Lockout/Tagout (LOTO), switching actions, multi-hop backfeed hazards, Group Lockbox contention, Jira maintenance permit readiness, or SIMOPS scheduling.
+Use this skill whenever an operator, engineer, CAB reviewer, or turnaround coordinator asks about equipment isolation, Lockout/Tagout (LOTO), Vendor Method of Procedure (MOP) safety red-teaming, switching actions, multi-hop backfeed hazards, Group Lockbox contention, Jira maintenance permit readiness, or SIMOPS scheduling.
 
-**Golden Rule:** NEVER estimate or guess graph topology, electrical/fluid conduction, padlock counts, bleed status, or SIMOPS overlap from ticket descriptions or memory. ALWAYS invoke the deterministic ZeroEnergy actions below and cite their exact returned values (`status` / `decision`, witness paths, blocking permit counts/keys, and `snapshotRevision`).
+**Golden Rule:** NEVER estimate or guess graph topology, electrical/fluid conduction, padlock counts, bleed status, or SIMOPS overlap from ticket descriptions or memory. ALWAYS invoke the deterministic ZeroEnergy actions below and cite their exact returned values (`status` / `decision` / `verdict`, witness paths, blocking permit counts/keys, and `snapshotRevision`).
+
+## Multi-Site Discovery & Vendor MOP Red-Teamer Workflow
+
+1. **Multi-Site First:** Whenever the user mentions a facility name (e.g., *Hall 4*, *Substation 500*, *Process Unit 200*) or works across multiple seeded sites, call **`list-sites`** first (or pass preset prefixes `hall-4`, `microgrid-500`, `process-200` as `siteId`) so every subsequent call targets the exact authoritative `siteId`.
+2. **Vendor MOP Red-Teamer (Unstructured Prose → Deterministic Physics):** When asked to audit a vendor Method of Procedure on a Jira permit (such as `DC-102`'s 6-step Vendor MOP):
+   - Read the Jira ticket description and extract every proposed switching, breaker, valve, or bleed operation in exact execution order into `stepsJson` (e.g., `[{"deviceId":"BV4","desiredPosition":"OPEN"},{"deviceId":"TB-1","desiredPosition":"CLOSED"},{"deviceId":"VR","desiredPosition":"OPEN"}]`).
+   - Invoke **`audit-proposed-mop-sequence`** with `stepsJson`, the resolved `siteId`, and any requested restoration load (`restoreTargetNodeId`, e.g., `"R4"`).
+   - Report the exact `verdict`, `failedStepIndex`, per-step hazards (backfeed paths, Group Lockbox conflicts, pressurized open-bleed blowouts, stored-energy decay waits), redacted `blockingIssueKeys`, and the proven `safeAlternativeDeviceId` / `safeAlternativePath` (e.g., `Close QB` via `UPS-B -> QB -> BB -> PDB -> R4`).
 
 ## Deterministic Tool Playbook
 
-All 9 actions run against the same port-level multi-energy physics engine (`Gobs` vs `Gproof`) and respect calling-user Jira permissions (`asUser()`):
+All 11 actions run against the same port-level multi-energy physics engine (`Gobs` vs `Gproof`) and respect calling-user Jira permissions (`asUser()`):
+
+### 0. `list-sites` — Multi-Site Discovery
+- **When to call:** At the start of any multi-site investigation, or whenever the user references a specific facility or project key without pasting an internal `siteId`.
+- **Inputs:** `projectKey` (optional Jira project key filter).
+- **How to interpret:** Report `siteCount`, `defaultSiteId`, and per-site `siteId`, `name`, `presetId`, `projectKey`, `revision`, `activePermitCount`, and `blockedPermitCount` from `sitesJson`.
+
+### 10. `audit-proposed-mop-sequence` — Multi-Step Vendor MOP Red-Teamer
+- **When to call:** User pastes or points to a Jira ticket containing a prose Vendor Method of Procedure (MOP) or multi-step switching/bleed sequence and asks to verify or red-team it before CAB approval.
+- **Inputs:** `stepsJson` (required: JSON array `[{"deviceId":"TB-1","desiredPosition":"CLOSED"},{"deviceId":"BV4","desiredPosition":"OPEN"}]` or newline/semicolon-separated steps like `"OPEN BV4; CLOSE TB-1; OPEN VR"`), `restoreTargetNodeId` (optional), `siteId` (optional; accepts exact ID, `hall-4`, `microgrid-500`, `process-200`, or project key).
+- **How to interpret:**
+  - Read-only cumulative simulation; each `PASS` step advances the counterfactual plant state so downstream steps catch cumulative hazards such as re-pressurizing an open bleed valve (`BV4` blowout).
+  - Report `verdict` (`PASS`, `BLOCKED`, or `UNKNOWN`), `failedStepIndex` (1-based; `0` on `PASS`), per-step verdicts from `stepVerdicts`, `witnessPath`, `blockingPermitCount`, `blockingIssueKeys` (keeping `[Restricted Permit]` intact), `safeAlternativeDeviceId` / `safeAlternativePath`, and `snapshotRevision`.
 
 ### 1. `compute-safe-isolation` — Minimum Safe Isolation Cut-Set with Menger Proof
 - **When to call:** User asks how to isolate an equipment node (e.g., `P-201`, `P1`, `BA`), wants the bleed/meter checklist and collateral load impact, or asks for a double-block-and-bleed (DBB) isolation.

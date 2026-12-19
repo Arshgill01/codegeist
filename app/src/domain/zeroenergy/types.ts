@@ -279,6 +279,8 @@ export interface Permit {
   revision: number;
   handoverHistory?: ShiftHandoverRecord[];
   emergencyRemovals?: EmergencyLockRemovalRecord[];
+  /** Optional unstructured vendor Method of Procedure (MOP) text attached for Rovo/MCP red-team auditing. */
+  vendorMopProse?: string;
 }
 
 export interface EquipmentLock {
@@ -350,6 +352,14 @@ export interface StagedActionVerification {
   restoresTarget?: boolean;
 }
 
+export interface WorkflowGateStatus {
+  attached: boolean;
+  mode: 'AUTO_WIRED' | 'EXISTING' | 'FALLBACK_DRIFT_ONLY';
+  detail: string;
+  workflowName?: string;
+  transitionNames?: string[];
+}
+
 export interface SiteSnapshot {
   siteId: Id;
   projectKey: string;
@@ -367,6 +377,8 @@ export interface SiteSnapshot {
   personalLocks: Record<Id, PersonalLock>;
   claims: Record<Id, ProtectionClaim>;
   turnaroundAnchorIso: string;
+  coordinatorId?: Id;
+  workflowGateStatus?: WorkflowGateStatus;
 }
 
 // --- Algorithm A: Reachability & Witnesses ---
