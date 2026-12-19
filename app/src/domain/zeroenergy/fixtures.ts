@@ -1,4 +1,4 @@
-import type { Carrier, Hazard, Id, NodeKind, NormalPhase, PortRef, SiteSnapshot, SwitchState, Topology } from './types';
+import type { Carrier, Hazard, Id, NodeKind, NormalPhase, PortRef, PresetId, SiteSnapshot, SwitchState, Topology } from './types';
 import { computeTopologyHash } from './topology';
 
 export interface PresetPermitBlueprint {
@@ -23,7 +23,7 @@ function blueprint(id: Id, summary: string, targetNodeId: Id, zoneId: Id): Prese
     description: 'ZeroEnergy example permit for ' + targetNodeId + ' in ' + zoneId + '. ' + summary };
 }
 
-export const PRESET_PERMIT_BLUEPRINTS: Record<'hall-4' | 'process-200', PresetPermitBlueprint[]> = {
+export const PRESET_PERMIT_BLUEPRINTS: Record<PresetId, PresetPermitBlueprint[]> = {
   'hall-4': [
     blueprint('DC-101', 'Bus-A Cabinet Maintenance', 'BA', 'Z-SWGR'),
     blueprint('DC-102', 'P-201 CDU Pump Seal Swap & Coolant Opening', 'P-201', 'Z-COOL'),
@@ -35,6 +35,7 @@ export const PRESET_PERMIT_BLUEPRINTS: Record<'hall-4' | 'process-200', PresetPe
     blueprint('PU-202', 'MCC Feeder Inspection', 'D1', 'Z-MCC'),
     blueprint('PU-203', 'Fabrication Bay Hot Work', 'H', 'Z-FAB'),
   ],
+  'microgrid-500': [],
 };
 
 const E = 'ELECTRICAL_480V';

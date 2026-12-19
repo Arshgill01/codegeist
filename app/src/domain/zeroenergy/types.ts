@@ -1,5 +1,7 @@
 export type Id = string;
 
+export type PresetId = 'hall-4' | 'process-200' | 'microgrid-500';
+
 export type NodeKind =
   | 'UTILITY_FEED'
   | 'GENERATOR'
@@ -160,8 +162,18 @@ export interface DeviceObservation {
   revision: number;
 }
 
+export interface LiveDeadLiveCheck {
+  knownLiveSourceLabel: string;
+  preTestLiveReading: string;
+  targetDeadReading: string;
+  postTestLiveReading: string;
+  unit: 'V' | 'PSI';
+  verifiedAt?: string;
+}
+
 export interface MeterEvidence {
   id: Id;
+  permitId?: Id;
   meterId: Id;
   reading: string;
   unit: 'V' | 'PSI';
@@ -173,6 +185,7 @@ export interface MeterEvidence {
   isolationEpoch: number;
   topologyHash: string;
   validUntil: string;
+  liveDeadLiveCheck?: LiveDeadLiveCheck;
 }
 
 export interface ResidualState {
@@ -236,6 +249,8 @@ export interface Permit {
   topologyHash: string;
   isolationEpoch: number;
   revision: number;
+  handoverHistory?: ShiftHandoverRecord[];
+  emergencyRemovals?: EmergencyLockRemovalRecord[];
 }
 
 export interface EquipmentLock {
@@ -256,6 +271,7 @@ export interface PersonalLock {
   boxId: Id;
   appliedAt: string;
   removedAt?: string;
+  removedReason?: 'NORMAL_RELEASE' | 'SHIFT_HANDOVER' | 'EMERGENCY_E3';
 }
 
 export interface ProtectionClaim {
@@ -515,7 +531,12 @@ export type AuditEventType =
   | 'TOPOLOGY_UPDATED'
   | 'DRIFT_DETECTED'
   | 'REMEDIATION_STAGED'
-  | 'REMEDIATION_RESOLVED';
+  | 'REMEDIATION_RESOLVED'
+  | 'SWITCH_OPERATED'
+  | 'SHIFT_HANDOVER_COMPLETED'
+  | 'EMERGENCY_LOCK_REMOVAL_E3'
+  | 'TOPOLOGY_REBASELINED'
+  | 'LAYOUT_UPDATED';
 
 export interface AuditEventBody {
   siteId: Id;
@@ -542,6 +563,7 @@ export interface AuditEventRecord {
   previousHash: string;
   eventHash: string;
   body: AuditEventBody;
+  redacted?: boolean;
 }
 
 export interface LedgerVerificationResult {
@@ -566,4 +588,196 @@ export interface JiraPermitEntityProperty {
   snapshotRevision: number;
   auditHash: string;
   updatedAt: string;
+}
+
+// --- Moonshot #1: Cryptographic Time-Travel SCADA Replay ---
+
+export interface ReplayFrameDelta {
+  deviceChanges: Array<{
+    deviceId: Id;
+    beforePosition: SwitchState | 'MISSING';
+    afterPosition: SwitchState | 'MISSING';
+    beforeFault?: Fault;
+    afterFault?: Fault;
+  }>;
+  lockCountChanges: Array<{
+    deviceId: Id;
+    beforeCount: number;
+    afterCount: number;
+  }>;
+  permitStateChanges: Array<{
+    permitId: Id;
+    issueKey: string;
+    beforeState: PermitState | 'UNBOUND';
+    afterState: PermitState | 'UNBOUND';
+  }>;
+  residualChanges: Array<{
+    residualId: Id;
+    beforeEnergized: boolean;
+    afterEnergized: boolean;
+    beforeReading?: string;
+    afterReading?: string;
+  }>;
+  highlights: string[];
+}
+
+export interface ReplayFrame {
+  siteId: Id;
+  sequence: number;
+  totalEvents: number;
+  event: AuditEventRecord;
+  beforeManifestHash: string;
+  afterManifestHash: string;
+  manifestVerified: boolean;
+  snapshot: SiteSnapshot;
+  observedReachability: ReachabilityResult;
+  proofReachability: ReachabilityResult;
+  permitEvaluations: Record<Id, PermitEvaluation>;
+  deviceLocks: Record<Id, DeviceLockSummary>;
+  simopsPlan: SimopsPlan;
+  delta: ReplayFrameDelta;
+}
+
+// --- Moonshot #2: Automated N-1 Single-Point-of-Failure & 2N SLA Analyzer ---
+
+export type LoadRedundancyTier = '2N_FULL' | 'N_DEGRADED' | '0N_BLACKOUT';
+
+export type FaultResilienceClassification =
+  | 'SINGLE_POINT_SAFETY_BREACH'
+  | 'SPOF_LOAD_BLACKOUT'
+  | 'DEGRADED_REDUNDANCY'
+  | 'DEFENSE_IN_DEPTH_OK';
+
+export type SimulatedFaultKind = 'STUCK_CLOSED' | 'FAILED_OPEN' | 'REVERSE_LEAK' | 'STUCK_OPEN';
+
+export interface LoadSlaStatus {
+  loadNodeId: Id;
+  label: string;
+  criticality: number;
+  totalFeedPorts: number;
+  energizedFeedPorts: number;
+  energizedPortIds: Id[];
+  tier: LoadRedundancyTier;
+  singlePointOfFailureDeviceIds: Id[];
+  recommendedRestorationDeviceIds: Id[];
+  summary: string;
+}
+
+export interface DeviceFaultImpact {
+  deviceId: Id;
+  deviceLabel: string;
+  nodeKind: NodeKind;
+  faultMode: SimulatedFaultKind;
+  classification: FaultResilienceClassification;
+  breachedPermitIds: Id[];
+  breachedIssueKeys: string[];
+  breachedRedactedCount?: number;
+  blackoutLoadIds: Id[];
+  degradedLoadIds: Id[];
+  rechargedResidualIds: Id[];
+  witnesses: Witness[];
+  worstWitnessPath: string;
+  mitigationRecommendation: string;
+}
+
+export interface ResilienceReport {
+  siteId: Id;
+  status: 'COMPLETE' | 'INCOMPLETE';
+  topologyHash: string;
+  snapshotRevision: number;
+  evaluatedFaultCount: number;
+  durationMs: number;
+  criticalSpofDeviceIds: Id[];
+  spofBlackoutDeviceIds: Id[];
+  defenseInDepthDeviceIds: Id[];
+  breachedPermitCount: number;
+  blackoutLoadIds: Id[];
+  worstWitnessPath: string;
+  tier2nSummary: string;
+  loadSlaStatuses: LoadSlaStatus[];
+  deviceImpacts: DeviceFaultImpact[];
+  summary: string;
+}
+
+// --- Moonshot #3: Ordered Switching Runbook, Shift Handover & E3 Emergency Removal ---
+
+export type RunbookMode = 'ISOLATE' | 'RESTORE' | 'BOTH';
+
+export type RunbookStepCategory =
+  | 'ISOLATE_SWITCH'
+  | 'AFFIX_LOCK'
+  | 'VENT_RESIDUAL'
+  | 'VERIFY_ZERO_ENERGY'
+  | 'VERIFY_LOCKS_CLEARED'
+  | 'CLOSE_BLEED'
+  | 'RESTORE_SWITCH';
+
+export interface RunbookStep {
+  stepNumber: number;
+  phase: 'ISOLATE' | 'RESTORE';
+  category: RunbookStepCategory;
+  deviceId?: Id;
+  meterId?: Id;
+  residualId?: Id;
+  targetPosition?: 'OPEN' | 'CLOSED';
+  actionTitle: string;
+  instruction: string;
+  oshaReference: string;
+  intermediateProofStatus: 'VERIFIED_SAFE' | 'BLOCKED' | 'UNKNOWN';
+  proofNote: string;
+  witnessPaths: string[];
+  requiresLiveDeadLive?: boolean;
+}
+
+export interface SwitchingRunbook {
+  siteId: Id;
+  targetNodeId: Id;
+  targetLabel: string;
+  mode: RunbookMode;
+  status: 'PROVEN' | 'CANNOT_PROVE' | 'UNKNOWN_UNVERIFIED';
+  topologyHash: string;
+  snapshotRevision: number;
+  steps: RunbookStep[];
+  isolationSteps: RunbookStep[];
+  restorationSteps: RunbookStep[];
+  blockingReasons: string[];
+  requiredIsolatorIds: Id[];
+  requiredBleedIds: Id[];
+  requiredMeterIds: Id[];
+  summary: string;
+}
+
+export interface ShiftHandoverRecord {
+  id: Id;
+  siteId: Id;
+  permitId: Id;
+  issueKey: string;
+  outgoingAccountId: Id;
+  outgoingDisplayName: string;
+  incomingAccountId: Id;
+  incomingDisplayName: string;
+  incomingLockSerial: string;
+  deviceIds: Id[];
+  handoverNotes: string;
+  completedAt: string;
+  zeroGapProven: boolean;
+}
+
+export interface EmergencyLockRemovalRecord {
+  id: Id;
+  siteId: Id;
+  permitId: Id;
+  issueKey: string;
+  removedPersonalLockId: Id;
+  removedLockSerial: string;
+  absentHolderAccountId: Id;
+  absentHolderDisplayName: string;
+  supervisorAccountId: Id;
+  supervisorDisplayName: string;
+  witnessName: string;
+  verifiedOffSite: boolean;
+  contactAttemptLog: string;
+  returnToWorkNotificationHold: boolean;
+  deviceIds: Id[];
+  removedAt: string;
 }

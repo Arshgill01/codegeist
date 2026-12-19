@@ -8,7 +8,14 @@ export type TopologyValidationResult =
   | { ok: false; errors: string[] };
 
 export function computeTopologyHash(topology: Topology): string {
-  return hashCanonical(topology);
+  // Visual presentation coordinates (node.layout, zone.bounds) are excluded so
+  // drag-to-arrange schematic edits never invalidate active LOTO verification hashes.
+  const logicalTopology = {
+    ...topology,
+    nodes: topology.nodes.map(({ layout: _layout, ...logicalNode }) => logicalNode),
+    zones: topology.zones.map(({ bounds: _bounds, ...logicalZone }) => logicalZone),
+  };
+  return hashCanonical(logicalTopology);
 }
 
 const electrical = ['BREAKER', 'TIE_BREAKER', 'DISCONNECT'];
@@ -118,8 +125,9 @@ function validate(t: Topology) {
       check(['FORWARD', 'BOTH'].includes(a.direction) && ['PASS', 'SWITCH', 'CHECK', 'CONVERT'].includes(a.kind) &&
         (from === to || a.kind === 'CONVERT'), 'Invalid transfer ' + a.id);
       if (a.kind === 'SWITCH') {
-        check(n.device && (electrical.includes(n.kind) ? from.startsWith('ELECTRICAL') :
-          (process.includes(n.kind) || n.kind === 'BLEED_VALVE') && !from.startsWith('ELECTRICAL')), 'Invalid switch');
+        check(n.device && (n.kind === 'BLEED_VALVE' ||
+          (electrical.includes(n.kind) ? from.startsWith('ELECTRICAL') :
+            process.includes(n.kind) && !from.startsWith('ELECTRICAL'))), 'Invalid switch');
       }
     }
   }
