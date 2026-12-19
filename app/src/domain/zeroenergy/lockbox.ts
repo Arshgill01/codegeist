@@ -1,6 +1,17 @@
 import { expandGraph, portKey } from './topology';
 import { flood } from './reachability';
-import type { DeviceLockSummary, Id, Permit, SiteSnapshot } from './types';
+import type { DeviceLockSummary, EmergencyLockRemovalRecord, Id, Permit, SiteSnapshot } from './types';
+
+/**
+ * OSHA 29 CFR 1910.147(e)(3)(iii) return-to-work hold: emergency removals of `accountId`'s padlocks that the
+ * returning worker has not yet acknowledged. While any remain, that worker may not affix a new personal lock.
+ */
+export function pendingReturnToWorkHolds(snapshot: SiteSnapshot, accountId: Id): EmergencyLockRemovalRecord[] {
+  return Object.values(snapshot.permits)
+    .flatMap(p => p.emergencyRemovals ?? [])
+    .filter(r => r.absentHolderAccountId === accountId && r.returnToWorkNotificationHold && !r.acknowledgedAt)
+    .sort((a, b) => a.removedAt < b.removedAt ? -1 : a.removedAt > b.removedAt ? 1 : a.id < b.id ? -1 : 1);
+}
 
 export interface PersonalLockReleaseCheck {
   allowed: boolean;

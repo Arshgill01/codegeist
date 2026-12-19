@@ -1,6 +1,8 @@
+import { evaluateResidualDecay } from './decay';
 import { expandGraph, portKey, type Arc, type PortGraph } from './topology';
 import type {
-  EvaluationMode, Id, PortRef, ReachabilityResult, SiteSnapshot, Witness, WitnessMode,
+  EvaluationMode, Id, Meter, PortRef, ReachabilityResult, Residual, ResidualDecayEvaluation, ResidualDecayStatus,
+  SiteSnapshot, Witness, WitnessMode,
 } from './types';
 
 export interface ReachabilityOptions {
@@ -10,7 +12,72 @@ export interface ReachabilityOptions {
   maxWitnesses?: number;
 }
 
-export function freshZero(snapshot: SiteSnapshot, meterId: Id, epoch: number, now: number, since = -Infinity, permitId?: Id) {
+export interface FreshZeroOptions {
+  /**
+   * Skip the `maximumAgeSeconds` / `validUntil` freshness window. Used only for evidence that gated entry
+   * into WORK_ACTIVE and cannot be invalidated by re-accumulation (OSHA 1910.147(d)(5)(ii)).
+   */
+  ignoreExpiry?: boolean;
+}
+
+/**
+ * Instant the residual's full discharge route was observed open (every bleed fault-free and OPEN /
+ * LOCKED_OPEN, combined with the recorded `lastBledAt`). Undefined while any bleed is closed or faulted.
+ */
+export function residualBleedOpenedAt(snapshot: SiteSnapshot, residual: Residual): number | undefined {
+  if (!residual.bleedDeviceIds.length) return undefined;
+  const times: number[] = [];
+  for (const id of residual.bleedDeviceIds) {
+    const o = snapshot.observations[id];
+    if (!o || o.fault !== 'NONE' || (o.position !== 'OPEN' && o.position !== 'LOCKED_OPEN')) return undefined;
+    times.push(Date.parse(o.observedAt));
+  }
+  const bled = snapshot.residuals[residual.id]?.lastBledAt;
+  if (bled) times.push(Date.parse(bled));
+  const opened = Math.max(...times);
+  return Number.isFinite(opened) ? opened : undefined;
+}
+
+/**
+ * Physics decay gate: the first modeled residual covered by `meter` for which an exact zero recorded at
+ * `readingTimeMs` is physically implausible (still before its earliest attainable zero instant).
+ */
+export function implausibleZeroResidual(
+  snapshot: SiteSnapshot,
+  meter: Meter,
+  readingTimeMs: number,
+): { residual: Residual; decay: ResidualDecayEvaluation; bleedOpenedAt: number } | undefined {
+  for (const residual of snapshot.topology.residuals) {
+    if (!residual.discharge || !residual.meterIds.includes(meter.id)) continue;
+    const bleedOpenedAt = residualBleedOpenedAt(snapshot, residual);
+    if (bleedOpenedAt === undefined) continue;
+    const decay = evaluateResidualDecay(residual, bleedOpenedAt, readingTimeMs, meter.precision);
+    if (!decay.attainable) return { residual, decay, bleedOpenedAt };
+  }
+  return undefined;
+}
+
+/** Live decay countdown for residuals (all, or the given ids) at `now`. */
+export function residualDecayStatuses(snapshot: SiteSnapshot, now: number, residualIds?: Iterable<Id>): ResidualDecayStatus[] {
+  const wanted = residualIds ? new Set(residualIds) : undefined;
+  return snapshot.topology.residuals
+    .filter(r => !wanted || wanted.has(r.id))
+    .map((r): ResidualDecayStatus => {
+      const precision = Math.max(0, ...snapshot.topology.meters.filter(m => r.meterIds.includes(m.id)).map(m => m.precision));
+      const opened = residualBleedOpenedAt(snapshot, r);
+      return {
+        residualId: r.id, unit: r.unit, nominalReading: r.nominalReading, dischargeKind: r.discharge?.kind ?? 'NONE',
+        bleedOpenedAt: opened === undefined ? null : new Date(opened).toISOString(),
+        ...evaluateResidualDecay(r, opened, now, precision),
+      };
+    })
+    .sort((a, b) => a.residualId < b.residualId ? -1 : 1);
+}
+
+export function freshZero(
+  snapshot: SiteSnapshot, meterId: Id, epoch: number, now: number, since = -Infinity, permitId?: Id,
+  options: FreshZeroOptions = {},
+) {
   const meter = snapshot.topology.meters.find(m => m.id === meterId);
   const readings = snapshot.meters[meterId] ?? [];
   if (!meter || !readings.length) return false;
@@ -18,16 +85,19 @@ export function freshZero(snapshot: SiteSnapshot, meterId: Id, epoch: number, no
     (!permitId || ('permitId' in e && e.permitId === permitId)));
   if (!scoped.length) return false;
   const time = Math.max(...scoped.map(e => Date.parse(e.measuredAt)));
-  if (!(time <= now && now - time <= meter.maximumAgeSeconds * 1000 && time >= since)) return false;
+  if (!(time <= now && time >= since)) return false;
+  if (!options.ignoreExpiry && !(now - time <= meter.maximumAgeSeconds * 1000)) return false;
   // A live reading from any permit supersedes a zero, including at the same instant.
   // Bound allocation by the recorded input even on imported high-precision meters.
   if (!scoped.some(e => e.reading.length === (meter.precision ? meter.precision + 2 : 1))) return false;
   const expectedZero = meter.precision === 0 ? '0' : '0.' + '0'.repeat(meter.precision);
   if (readings.some(e => Date.parse(e.measuredAt) >= time && e.reading !== expectedZero)) return false;
+  // A zero recorded before modeled stored energy could have decayed below display resolution is not evidence.
+  if (implausibleZeroResidual(snapshot, meter, time)) return false;
   return scoped.filter(e => Date.parse(e.measuredAt) === time).every(e =>
     e.meterId === meterId && e.unit === meter.unit && e.procedureId === meter.procedureId &&
     e.reading === expectedZero && e.topologyHash === snapshot.topologyHash &&
-    now < Date.parse(e.validUntil));
+    (options.ignoreExpiry || now < Date.parse(e.validUntil)));
 }
 
 export function flood(g: PortGraph, sources: string[], cut?: Set<Id>) {
@@ -59,7 +129,7 @@ export function energySources(snapshot: SiteSnapshot, g: PortGraph, now: number,
           snapshot.topology.nodes.some(n => n.id === id && n.kind === 'BLEED_VALVE' &&
             n.transfers.some(t => t.kind === 'SWITCH' && route.has(id + '.' + t.from)));
       }) && r.meterIds.length > 0 && r.meterIds.every(id =>
-        freshZero(snapshot, id, state.dischargeEpoch, now, since)) &&
+        freshZero(snapshot, id, state.dischargeEpoch, now, since, undefined, { ignoreExpiry: !r.reaccumulationPossible })) &&
       Object.values(snapshot.permits).every(p => p.phase === 'DRAFT' || p.phase === 'RESTORED' ||
         !p.scope.residualIds.includes(r.id) || p.isolationEpoch === state.dischargeEpoch);
     // Primary closure is a fixed point. Adding a reservoir already in it cannot extend it.

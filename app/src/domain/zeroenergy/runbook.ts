@@ -1,10 +1,12 @@
+import { dischargeDurationSeconds } from './decay';
 import { computeMinimumIsolation } from './isolation';
 import { activeClaims, protectedPermit } from './lockbox';
-import { energySources, evaluateReachability, flood, formatWitnessPath, paths } from './reachability';
+import { energySources, evaluateReachability, flood, formatWitnessPath, implausibleZeroResidual, paths } from './reachability';
 import { simulateSwitchAction } from './switching';
 import { expandGraph, portKey } from './topology';
 import type {
   Id,
+  Meter,
   NodeKind,
   Permit,
   RunbookMode,
@@ -32,6 +34,39 @@ export interface BleedUnderPressureCheck {
 const LOAD_BREAK_KINDS: ReadonlySet<NodeKind> = new Set(['BREAKER', 'TIE_BREAKER']);
 const DISCONNECT_KINDS: ReadonlySet<NodeKind> = new Set(['DISCONNECT']);
 const PROCESS_VALVE_KINDS: ReadonlySet<NodeKind> = new Set(['VALVE', 'BYPASS_VALVE']);
+const CONVERSION_KINDS: ReadonlySet<NodeKind> = new Set(['TRANSFORMER', 'UPS']);
+
+function parseRatedVolts(text: string | undefined): number | undefined {
+  if (!text) return undefined;
+  const kv = /(\d+(?:\.\d+)?)\s*kV/i.exec(text);
+  if (kv) return Number(kv[1]) * 1000;
+  const v = /(\d+(?:\.\d+)?)\s*V(?![a-z])/.exec(text);
+  return v ? Number(v[1]) : undefined;
+}
+
+/**
+ * NFPA 70E 120.5(7) proving-unit reading for Live-Dead-Live: the nominal voltage of the covered equipment
+ * (13.8 kV MV line, 800 V DC link, 480 V AC bus), derived from ratings and carriers rather than hardcoded.
+ */
+export function nominalLiveTestReading(snapshot: SiteSnapshot, meter: Meter): { reading: string; label: string } {
+  const nodes = new Map(snapshot.topology.nodes.map((n) => [n.id, n]));
+  const covered = meter.covers.map((ref) => ({ ref, node: nodes.get(ref.nodeId) }));
+  const carriers = covered.map(({ ref, node }) => node?.ports.find((p) => p.id === ref.portId)?.carrier);
+  const dc = carriers.includes('ELECTRICAL_DC');
+  const rated = covered
+    .filter(({ node }) => node && !CONVERSION_KINDS.has(node.kind))
+    .map(({ node }) => parseRatedVolts(node!.ratedLabel) ?? parseRatedVolts(node!.label))
+    .filter((v): v is number => v !== undefined && Number.isFinite(v) && v > 0);
+  if (meter.unit !== 'V') {
+    const psi = covered.map(({ node }) => /(\d+(?:\.\d+)?)\s*PSI/i.exec(node?.ratedLabel ?? '')?.[1])
+      .filter((v): v is string => !!v).map(Number);
+    const value = psi.length ? Math.max(...psi) : 100;
+    return { reading: value.toFixed(meter.precision), label: `${value} PSI calibrated test gauge source` };
+  }
+  const volts = rated.length ? Math.max(...rated) : dc ? 800 : 480;
+  const display = volts >= 1000 ? `${volts / 1000}kV` : `${volts}V`;
+  return { reading: volts.toFixed(meter.precision), label: `${display} ${dc ? 'DC' : 'AC'} calibrated proving source` };
+}
 
 /**
  * Checks whether opening a bleed/discharge valve would vent a reservoir that is still
@@ -340,8 +375,9 @@ export function verifyRunbookStepOrder(
   inputSteps: RunbookStep[],
   options: RunbookOptions = {},
 ): { steps: RunbookStep[]; blockingReasons: string[]; allProven: boolean } {
-  const nowIso = options.nowIso ?? new Date().toISOString();
-  const now = Date.parse(nowIso);
+  // Simulated runbook clock: advances only when a VERIFY step must wait for modeled stored-energy decay.
+  let simNowMs = Date.parse(options.nowIso ?? new Date().toISOString());
+  const simIso = () => new Date(simNowMs).toISOString();
   const target = snapshot.topology.nodes.find((n) => n.id === targetNodeId);
   if (!target || !snapshot.topology.verified) {
     return {
@@ -407,7 +443,7 @@ export function verifyRunbookStepOrder(
       targetNodeId,
       isolatorIdsInSteps,
       bleedIdsInSteps,
-      nowIso,
+      simIso(),
       targetPermit?.id,
     );
   }
@@ -438,39 +474,41 @@ export function verifyRunbookStepOrder(
         blockingReasons.push(step.proofNote);
       } else {
         const desired = step.targetPosition ?? node.device.isolationPosition;
-        // Check switching order: if opening a non-load-break DISCONNECT while a load-break BREAKER
-        // later in the isolation sequence is still CLOSED on the same energized path, warn/block!
-        const laterBreakersStillClosed = inputSteps
-          .slice(idx + 1)
-          .filter((s) => s.phase === 'ISOLATE' && s.category === 'ISOLATE_SWITCH' && s.deviceId)
-          .filter((s) => {
-            const laterNode = nodeById.get(s.deviceId!);
-            const laterObs = simSnap.observations[s.deviceId!];
-            return Boolean(
-              laterNode &&
-                LOAD_BREAK_KINDS.has(laterNode.kind) &&
-                laterObs &&
-                (laterObs.position === 'CLOSED' || laterObs.position === 'LOCKED_CLOSED'),
-            );
-          })
-          .map((s) => s.deviceId!);
-
-        if (DISCONNECT_KINDS.has(node.kind) && laterBreakersStillClosed.length > 0) {
-          // Verify whether the disconnect is currently energized in OBSERVED mode
-          const obsBefore = evaluateReachability(simSnap, 'OBSERVED', { targetPorts: [{ nodeId: devId, portId: 'i' }], nowIso });
-          if (obsBefore.witnesses.length > 0) {
+        // Arc-flash guard: a non-load-break DISCONNECT may only open after every CLOSED load-break breaker
+        // in series with it (upstream on its energized witness or downstream in its load path) has opened.
+        if (DISCONNECT_KINDS.has(node.kind)) {
+          const dPorts = node.ports.map((p) => ({ nodeId: devId, portId: p.id }));
+          const observed = expandGraph(simSnap, 'OBSERVED');
+          const energized = paths(simSnap, observed, observed.primary, dPorts.map(portKey), 'ALL_SHORTEST', 8).witnesses;
+          const series = new Set<Id>(energized.flatMap((w) => w.nodeIds));
+          if (energized.length) {
+            for (const key of flood(observed, dPorts.map(portKey))) series.add(observed.refs.get(key)!.nodeId);
+          }
+          series.delete(devId);
+          const laterSeriesBreakersClosed = inputSteps
+            .slice(idx + 1)
+            .filter((s) => s.phase === 'ISOLATE' && s.category === 'ISOLATE_SWITCH' && s.deviceId && series.has(s.deviceId))
+            .filter((s) => {
+              const laterNode = nodeById.get(s.deviceId!);
+              const laterObs = simSnap.observations[s.deviceId!];
+              return Boolean(laterNode && LOAD_BREAK_KINDS.has(laterNode.kind) &&
+                (laterObs?.position === 'CLOSED' || laterObs?.position === 'LOCKED_CLOSED'));
+            })
+            .map((s) => s.deviceId!);
+          if (energized.length && laterSeriesBreakersClosed.length) {
             step.intermediateProofStatus = 'BLOCKED';
-            step.witnessPaths = obsBefore.witnesses.map(formatWitnessPath);
+            step.witnessPaths = [...new Set(energized.map(formatWitnessPath))].sort();
             step.proofNote =
-              `Arc-flash sequence violation: non-load-break disconnect ${devId} must be opened AFTER load-break breaker(s) [${laterBreakersStillClosed.join(', ')}].`;
+              `Arc-flash sequence violation: non-load-break disconnect ${devId} carries load current and must be opened AFTER in-series load-break breaker(s) [${laterSeriesBreakersClosed.join(', ')}].`;
             blockingReasons.push(step.proofNote);
             verifiedSteps.push(step);
             continue;
           }
         }
 
-        simSnap.observations[devId] = { ...obs, position: desired, observedAt: nowIso };
-        const obsAfter = evaluateReachability(simSnap, 'OBSERVED', { targetPorts, nowIso });
+        const alreadyLocked = obs.position === 'LOCKED_' + desired;
+        if (!alreadyLocked) simSnap.observations[devId] = { ...obs, position: desired, observedAt: simIso() };
+        const obsAfter = evaluateReachability(simSnap, 'OBSERVED', { targetPorts, nowIso: simIso() });
         const primaryPathsAfter = obsAfter.witnesses
           .filter((w) => !w.residualId)
           .map(formatWitnessPath);
@@ -527,7 +565,7 @@ export function verifyRunbookStepOrder(
           holderAccountId: 'runbook-sim',
           holderDisplayName: 'Runbook Verifier',
           boxId: box.id,
-          appliedAt: nowIso,
+          appliedAt: simIso(),
         };
         if (!box.personalLockIds.includes(plId)) box.personalLockIds.push(plId);
       }
@@ -542,7 +580,7 @@ export function verifyRunbookStepOrder(
         simSnap.observations[devId] = {
           ...obs,
           position: isoPos === 'OPEN' ? 'LOCKED_OPEN' : 'LOCKED_CLOSED',
-          observedAt: nowIso,
+          observedAt: simIso(),
         };
         let eq = Object.values(simSnap.equipmentLocks).find((l) => !l.removedAt && l.deviceId === devId && l.boxId === box.id);
         if (!eq) {
@@ -552,7 +590,7 @@ export function verifyRunbookStepOrder(
             securedPosition: isoPos,
             boxId: box.id,
             appliedBy: 'runbook-sim',
-            appliedAt: nowIso,
+            appliedAt: simIso(),
           };
           simSnap.equipmentLocks[eq.id] = eq;
           if (!box.equipmentLockIds.includes(eq.id)) box.equipmentLockIds.push(eq.id);
@@ -592,14 +630,14 @@ export function verifyRunbookStepOrder(
         blockingReasons.push(step.proofNote);
       } else {
         // CRITICAL OSHA 1910.147(d)(5) BLEED-UNDER-PRESSURE INTERMEDIATE PROOF
-        const pressureCheck = checkBleedUnderPressure(simSnap, bleedId, nowIso);
+        const pressureCheck = checkBleedUnderPressure(simSnap, bleedId, simIso());
         if (pressureCheck.blocked) {
           step.intermediateProofStatus = 'BLOCKED';
           step.witnessPaths = pressureCheck.witnessPaths;
           step.proofNote = pressureCheck.reason!;
           blockingReasons.push(step.proofNote);
         } else {
-          simSnap.observations[bleedId] = { ...obs, position: 'OPEN', observedAt: nowIso };
+          simSnap.observations[bleedId] = { ...obs, position: 'OPEN', observedAt: simIso() };
           const served = simSnap.topology.residuals.filter((r) => r.bleedDeviceIds.includes(bleedId));
           const observedGraph = expandGraph(simSnap, 'OBSERVED');
           const routeOk = served.every((r) => {
@@ -617,7 +655,7 @@ export function verifyRunbookStepOrder(
                 residualId: r.id,
                 energizedLatch: true,
                 dischargeEpoch: targetPermit?.isolationEpoch ?? prevRes?.dischargeEpoch ?? 1,
-                lastBledAt: nowIso,
+                lastBledAt: simIso(),
                 lastBledBy: 'runbook-sim',
               };
             }
@@ -667,10 +705,21 @@ export function verifyRunbookStepOrder(
             step.proofNote = `Stored residual(s) [${unbled.map((r) => r.id).join(', ')}] not yet vented before ${meterId} zero-energy verification.`;
             blockingReasons.push(step.proofNote);
           } else {
+            // Physics decay gate: wait (advance the simulated clock) until every modeled residual covered by
+            // this meter has decayed below display resolution before stamping the simulated zero reading.
+            const waits: string[] = [];
+            for (let blocker = implausibleZeroResidual(simSnap, meter, simNowMs); blocker && waits.length < 8;
+              blocker = implausibleZeroResidual(simSnap, meter, simNowMs)) {
+              const until = Date.parse(blocker.decay.earliestZeroAt ?? '');
+              if (!Number.isFinite(until) || until <= simNowMs) break;
+              waits.push(`${blocker.residual.id} ${blocker.decay.remainingSeconds} s`);
+              simNowMs = until;
+            }
             // Stamp simulated fresh zero reading so downstream verification reflects discharged state
             const zeroReading = meter.precision === 0 ? '0' : '0.' + '0'.repeat(meter.precision);
             const epoch = targetPermit?.isolationEpoch ?? 1;
-            const validUntil = new Date(now + meter.maximumAgeSeconds * 1000).toISOString();
+            const validUntil = new Date(simNowMs + meter.maximumAgeSeconds * 1000).toISOString();
+            const proving = nominalLiveTestReading(simSnap, meter);
             simSnap.meters[meterId] = [
               {
                 id: `EV-RB-${meterId}`,
@@ -678,7 +727,7 @@ export function verifyRunbookStepOrder(
                 meterId,
                 reading: zeroReading,
                 unit: meter.unit,
-                measuredAt: nowIso,
+                measuredAt: simIso(),
                 verifiedBy: 'runbook-sim',
                 verifiedByName: 'Runbook Verifier',
                 instrumentId: 'CALIBRATED-METER',
@@ -689,12 +738,12 @@ export function verifyRunbookStepOrder(
                 ...(step.requiresLiveDeadLive
                   ? {
                       liveDeadLiveCheck: {
-                        knownLiveSourceLabel: 'Calibrated Known Live Source',
-                        preTestLiveReading: meter.unit === 'V' ? '480.0' : '100.0',
+                        knownLiveSourceLabel: proving.label,
+                        preTestLiveReading: proving.reading,
                         targetDeadReading: zeroReading,
-                        postTestLiveReading: meter.unit === 'V' ? '480.0' : '100.0',
+                        postTestLiveReading: proving.reading,
                         unit: meter.unit,
-                        verifiedAt: nowIso,
+                        verifiedAt: simIso(),
                       },
                     }
                   : {}),
@@ -710,16 +759,19 @@ export function verifyRunbookStepOrder(
               }
             }
             const proofAfter = expandGraph(simSnap, 'PROOF');
-            const energyAfter = energySources(simSnap, proofAfter, now, expandGraph(simSnap, 'OBSERVED'));
+            const energyAfter = energySources(simSnap, proofAfter, simNowMs, expandGraph(simSnap, 'OBSERVED'));
             const remainingForMeter = meterResiduals.filter((r) => energyAfter.residuals.has(portKey(r.reservoir)));
             if (remainingForMeter.length > 0) {
               step.intermediateProofStatus = 'BLOCKED';
               step.proofNote = `Residual(s) [${remainingForMeter.map((r) => r.id).join(', ')}] remain unresolved after ${meterId} check.`;
               blockingReasons.push(step.proofNote);
             } else {
-              const ldlText = step.requiresLiveDeadLive ? ' with NFPA 70E 120.5(7) Live-Dead-Live 3-point check' : '';
+              const ldlText = step.requiresLiveDeadLive
+                ? ` with NFPA 70E 120.5(7) Live-Dead-Live 3-point check on a ${proving.reading} ${meter.unit} proving source`
+                : '';
+              const waitText = waits.length ? ` after waiting for modeled stored-energy decay (${waits.join(', ')})` : '';
               step.intermediateProofStatus = 'VERIFIED_SAFE';
-              step.proofNote = `Gproof verified: ${meterId} confirms exact ${zeroReading} ${meter.unit}${ldlText} with 0 primary paths and 0 trapped energy.`;
+              step.proofNote = `Gproof verified: ${meterId} confirms exact ${zeroReading} ${meter.unit}${ldlText}${waitText} with 0 primary paths and 0 trapped energy.`;
             }
           }
         }
@@ -760,7 +812,7 @@ export function verifyRunbookStepOrder(
         step.proofNote = `Bleed/discharge device ${bleedId} has active fault ${obs.fault} — cannot close before re-energization.`;
         blockingReasons.push(step.proofNote);
       } else {
-        simSnap.observations[bleedId] = { ...obs, position: 'CLOSED', observedAt: nowIso };
+        simSnap.observations[bleedId] = { ...obs, position: 'CLOSED', observedAt: simIso() };
         step.intermediateProofStatus = 'VERIFIED_SAFE';
         step.proofNote = `Closed ${bleedId} prior to re-pressurization/re-energization — prevents open-bleed blowout or fault to ground per OSHA 1910.147(e)(1).`;
       }
@@ -791,7 +843,7 @@ export function verifyRunbookStepOrder(
         // 1. Check shared active permits on this device first (including normally-open TIE_BREAKER unlock contention)
         const otherPermits = getOtherActivePermitsUsingDevice(simSnap, devId);
         if (otherPermits.length > 0) {
-          const simCheck = simulateSwitchAction(simSnap, [{ deviceId: devId, desiredPosition: desired }], { nowIso });
+          const simCheck = simulateSwitchAction(simSnap, [{ deviceId: devId, desiredPosition: desired }], { nowIso: simIso() });
           const witnessList = simCheck.allBlockingPermits.flatMap((bp) => bp.witnesses.map(formatWitnessPath));
           step.intermediateProofStatus = 'BLOCKED';
           step.witnessPaths = [...new Set(witnessList)].sort();
@@ -825,7 +877,7 @@ export function verifyRunbookStepOrder(
 
         // 3. CRITICAL SAFETY GUARD: Never re-pressurize / re-energize ANY reservoir whose bleed/discharge device is STILL OPEN!
         const candidateSnap = structuredClone(simSnap);
-        candidateSnap.observations[devId] = { ...obs, position: desired, observedAt: nowIso };
+        candidateSnap.observations[devId] = { ...obs, position: desired, observedAt: simIso() };
         const candObs = expandGraph(candidateSnap, 'OBSERVED');
         const candObsPrimary = flood(candObs, candObs.primary);
 
@@ -856,7 +908,7 @@ export function verifyRunbookStepOrder(
         }
 
         // 4. Run full Algorithm C counterfactual switching proof against all remaining active permits
-        const simResult = simulateSwitchAction(simSnap, [{ deviceId: devId, desiredPosition: desired }], { nowIso });
+        const simResult = simulateSwitchAction(simSnap, [{ deviceId: devId, desiredPosition: desired }], { nowIso: simIso() });
         if (simResult.decision !== 'NO_MODELED_CONFLICT') {
           const witnessList = simResult.allBlockingPermits.flatMap((bp) => bp.witnesses.map(formatWitnessPath));
           step.intermediateProofStatus = simResult.decision === 'UNKNOWN' ? 'UNKNOWN' : 'BLOCKED';
@@ -980,6 +1032,12 @@ export function composeSwitchingRunbook(
   const draftSteps: RunbookStep[] = [];
   let seq = 1;
 
+  // Isolators already held by other active permits are verified and shared, never re-operated.
+  const associated = findAssociatedPermit(snapshot, targetNodeId, options.permitId);
+  const sharedHolders = new Map(requiredIsolatorIds.map((id) => [id,
+    getOtherActivePermitsUsingDevice(snapshot, id, associated?.id).map((p) => p.issueKey)]));
+  const sharedIds = requiredIsolatorIds.filter((id) => sharedHolders.get(id)!.length > 0);
+
   // --- Phase 1: OSHA 1910.147(d) Isolation Sequence ---
   if (mode === 'ISOLATE' || mode === 'BOTH') {
     for (const req of orderedIsolators) {
@@ -989,27 +1047,35 @@ export function composeSwitchingRunbook(
       const extraNote = DISCONNECT_KINDS.has(node.kind)
         ? ' Verify zero load current before opening non-load-break disconnect.'
         : '';
+      const holders = sharedHolders.get(node.id)!;
       draftSteps.push({
         stepNumber: seq++,
         phase: 'ISOLATE',
         category: 'ISOLATE_SWITCH',
         deviceId: node.id,
         targetPosition: req.requiredPosition,
-        actionTitle: `${verb} ${node.id}${rated}`,
-        instruction: `${verb} approved isolation device ${node.label} [${node.id}] to ${req.requiredPosition} per procedure ${node.device!.procedureId}.${extraNote}`,
-        oshaReference: 'OSHA 29 CFR 1910.147(d)(3)',
+        actionTitle: holders.length
+          ? `Verify Shared Lock (${node.id}${rated}) & Affix Personal Lock`
+          : `${verb} ${node.id}${rated}`,
+        instruction: holders.length
+          ? `${node.label} [${node.id}] is already held ${req.requiredPosition} under a shared Group Lockbox equipment lock for [${holders.join(', ')}]: verify the equipment lock and isolation position (do NOT operate it), then affix your personal padlock to the group lockbox per OSHA 1910.147(f)(3).`
+          : `${verb} approved isolation device ${node.label} [${node.id}] to ${req.requiredPosition} per procedure ${node.device!.procedureId}.${extraNote}`,
+        oshaReference: holders.length ? 'OSHA 29 CFR 1910.147(d)(3) & (f)(3)' : 'OSHA 29 CFR 1910.147(d)(3)',
         intermediateProofStatus: 'UNKNOWN',
         proofNote: '',
         witnessPaths: [],
       });
     }
 
+    const ownIds = requiredIsolatorIds.filter((id) => !sharedIds.includes(id));
     draftSteps.push({
       stepNumber: seq++,
       phase: 'ISOLATE',
       category: 'AFFIX_LOCK',
-      actionTitle: `Affix Group Lockbox Padlocks (${requiredIsolatorIds.join(', ')})`,
-      instruction: `Apply equipment locks and personal lockbox padlocks on [${requiredIsolatorIds.join(', ')}] in their verified isolation positions and record tag serials in Group Lockbox.`,
+      actionTitle: sharedIds.length
+        ? `Verify Shared Lock (${sharedIds.join(', ')}) & Affix Personal Lock${ownIds.length ? ` + Group Lockbox Padlocks (${ownIds.join(', ')})` : ''}`
+        : `Affix Group Lockbox Padlocks (${requiredIsolatorIds.join(', ')})`,
+      instruction: `Apply equipment locks and personal lockbox padlocks on [${requiredIsolatorIds.join(', ')}] in their verified isolation positions and record tag serials in Group Lockbox.${sharedIds.length ? ` Shared equipment locks on [${sharedIds.join(', ')}] stay in place; only add your personal padlock.` : ''}`,
       oshaReference: 'OSHA 29 CFR 1910.147(d)(4) & (f)(3)',
       intermediateProofStatus: 'UNKNOWN',
       proofNote: '',
@@ -1048,6 +1114,16 @@ export function composeSwitchingRunbook(
       const isElectrical = meter.unit === 'V';
       const requiresLiveDeadLive = isElectrical && includeLdl;
       const coversText = meter.covers.map(portKey).join(', ');
+      const proving = nominalLiveTestReading(snapshot, meter);
+      const decayWaits = snapshot.topology.residuals
+        .filter((r) => r.discharge && r.meterIds.includes(meterId))
+        .map((r) => {
+          const seconds = Math.ceil((dischargeDurationSeconds(r, meter.precision) ?? 0) * 10) / 10;
+          return r.discharge!.kind === 'EXPONENTIAL'
+            ? `wait ≥ ${seconds} s after ${r.bleedDeviceIds.join('/')} opens for ${r.id} to decay (τ = ${r.discharge!.tauMinSeconds} s) below display resolution`
+            : `wait ≥ ${seconds} s (placard) after ${r.bleedDeviceIds.join('/')} opens before testing ${r.id}`;
+        });
+      const waitNote = decayWaits.length ? ` Physics decay gate: ${decayWaits.join('; ')} — an earlier "${zeroStr}" is refused as EVIDENCE_IMPLAUSIBLE.` : '';
       draftSteps.push({
         stepNumber: seq++,
         phase: 'ISOLATE',
@@ -1057,8 +1133,8 @@ export function composeSwitchingRunbook(
           ? `Verify ${zeroStr} ${meter.unit} on ${meterId} (Live-Dead-Live)`
           : `Verify ${zeroStr} ${meter.unit} on ${meterId}`,
         instruction: requiresLiveDeadLive
-          ? `Perform NFPA 70E 120.5(7) Live-Dead-Live 3-point test with calibrated voltmeter on ${meter.label} [${meterId}] covering [${coversText}]: (1) verify live on known source, (2) verify exact ${zeroStr} ${meter.unit} at target, (3) re-verify meter on known live source.`
-          : `Verify calibrated gauge ${meter.label} [${meterId}] covering [${coversText}] reads exact ${zeroStr} ${meter.unit} with zero pressure re-accumulation per ${meter.procedureId}.`,
+          ? `Perform NFPA 70E 120.5(7) Live-Dead-Live 3-point test with calibrated voltmeter on ${meter.label} [${meterId}] covering [${coversText}]: (1) verify live on known ${proving.label} (${proving.reading} ${meter.unit}), (2) verify exact ${zeroStr} ${meter.unit} at target, (3) re-verify meter on the same known live source.${waitNote}`
+          : `Verify calibrated gauge ${meter.label} [${meterId}] covering [${coversText}] reads exact ${zeroStr} ${meter.unit} with zero pressure re-accumulation per ${meter.procedureId}.${waitNote}`,
         oshaReference: requiresLiveDeadLive ? 'OSHA 1910.147(d)(6) & NFPA 70E 120.5(7)' : 'OSHA 29 CFR 1910.147(d)(6)',
         intermediateProofStatus: 'UNKNOWN',
         proofNote: '',

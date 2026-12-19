@@ -191,9 +191,18 @@ export function redactSimopsPlan(
     ...c, issueKeyA: key(c.issueKeyA), issueKeyB: key(c.issueKeyB),
     reason: sanitizeText(c.reason, restricted, []),
   });
+  const envelope = (e: NonNullable<SimopsPlan['lockHoldoverEnvelopes']>[number]) => ({
+    ...e,
+    issueKeys: e.issueKeys.map(key),
+    restorationConflicts: e.restorationConflicts.map(c => ({
+      ...c, issueKey: key(c.issueKey), heldByIssueKeys: c.heldByIssueKeys.map(key),
+      reason: sanitizeText(c.reason, restricted, []),
+    })),
+  });
   return maskReferences({
     ...plan, before: plan.before.map(allocation), after: plan.after.map(allocation),
     initialConflicts: plan.initialConflicts.map(conflict), repairedConflicts: plan.repairedConflicts.map(conflict),
+    ...(plan.lockHoldoverEnvelopes ? { lockHoldoverEnvelopes: plan.lockHoldoverEnvelopes.map(envelope) } : {}),
   }, restricted);
 }
 

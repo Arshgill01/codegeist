@@ -395,8 +395,12 @@ async function setupHall4(injectMoonshotEngines = true) {
     commandId,
     expectedStamp: (await head()).stamp,
   });
+  // Physics decay gate: advance the deterministic clock past modeled stored-energy decay (A4 placard = 8 s).
+  const advance = (ms: number) => {
+    nowMs += ms;
+  };
 
-  return { driver, store, fakeJira, jira, service, seeded, siteId, head, cmd };
+  return { driver, store, fakeJira, jira, service, seeded, siteId, head, cmd, advance };
 }
 
 test('Entry point exports all 14 manifest handlers & resolver wires all 9 MOONSHOT_RESOLVER_METHODS + microgrid-500', async () => {
@@ -424,7 +428,8 @@ test('Entry point exports all 14 manifest handlers & resolver wires all 9 MOONSH
       `index.ts must export ${name}`,
     );
   }
-  assert.equal(Object.keys(ALL_RESOLVER_METHODS).length, 28);
+  // 19 core + 9 moonshot + 4 lifecycle (releaseEquipmentLock, acknowledgeEmergencyRemoval, reconcilePendingOutbox, inspectAuditForensics)
+  assert.equal(Object.keys(ALL_RESOLVER_METHODS).length, 32);
   assert.equal(Object.keys(MOONSHOT_RESOLVER_METHODS).length, 9);
 
   const called: string[] = [];
@@ -551,7 +556,7 @@ test('Entry point exports all 14 manifest handlers & resolver wires all 9 MOONSH
 });
 
 test('Moonshot #1: getSiteHeadStatus (0 Jira calls), Time-Travel Replay scrubber, digest tamper CORRUPT_STORE, and 403 redaction + redacted audit flag', async () => {
-  const { driver, store, fakeJira, service, siteId, cmd } = await setupHall4();
+  const { driver, store, fakeJira, service, siteId, cmd, advance } = await setupHall4();
 
   // 1. getSiteHeadStatus uses 1 entityGet and ZERO Jira calls
   const reqsBeforeHead = fakeJira.getRequestCount();
@@ -569,6 +574,7 @@ test('Moonshot #1: getSiteHeadStatus (0 Jira calls), Time-Travel Replay scrubber
 
   // 2. Build multi-step timeline: rev 1 (seed) -> rev 2 (bleed BV4) -> rev 3 (ME 0.0 + LDL) -> rev 4 (MG 0.0 -> VERIFIED) -> rev 5 (Close QB)
   await service.toggleBleedValve({ ...(await cmd('c-bleed')), deviceId: 'BV4', desiredPosition: 'OPEN' });
+  advance(10_000);
   await service.recordMeterEvidence({
     ...(await cmd('c-me')),
     permitId: 'DC-102',
@@ -976,7 +982,7 @@ test('Moonshot #5 + P0/P1 Fixes: operateUnlockedDevice, saveNodeLayout, Set Unve
 });
 
 test('OSHA Guards: Bleed-Under-Pressure refusal, Atomic Zero-Gap Shift Handover (1910.147(f)(4)), and Absent-Worker Emergency Lock Removal (1910.147(e)(3))', async () => {
-  const { service, siteId, cmd, fakeJira } = await setupHall4();
+  const { service, siteId, cmd, fakeJira, advance } = await setupHall4();
 
   // 1. Bleed-Under-Pressure Guard: fault VS as FAILED_OPEN so CH4 glycol reaches A4 -> opening BV4 MUST BE REFUSED!
   await service.updateTopology({
@@ -1011,6 +1017,7 @@ test('OSHA Guards: Bleed-Under-Pressure refusal, Atomic Zero-Gap Shift Handover 
     deviceId: 'BV4',
     desiredPosition: 'OPEN',
   });
+  advance(10_000);
   await service.recordMeterEvidence({
     ...(await cmd('me-zero')),
     permitId: 'DC-102',
@@ -1161,7 +1168,7 @@ test('OSHA Guards: Bleed-Under-Pressure refusal, Atomic Zero-Gap Shift Handover 
 });
 
 test('Async Trigger skips asUser(), surfaces redacted activeDriftAlerts, seedPresetSite projects event #1 hash + microgrid-500, and canonical 5-tier lozenge parity', async (t) => {
-  const { store, fakeJira, service, siteId, seeded, cmd } = await setupHall4();
+  const { store, fakeJira, service, siteId, seeded, cmd, advance } = await setupHall4();
 
   // 1. seedPresetSite projected event #1's actual SHA-256 eventHash (NOT GENESIS_HASH!)
   const ev1 = (await store.getEvent(siteId, 1))!;
@@ -1237,6 +1244,7 @@ test('Async Trigger skips asUser(), surfaces redacted activeDriftAlerts, seedPre
 
   // Verify zero energy on DC-102 -> drift alert automatically resolves!
   await service.toggleBleedValve({ ...(await cmd('d-bleed')), deviceId: 'BV4', desiredPosition: 'OPEN' });
+  advance(10_000);
   await service.recordMeterEvidence({
     ...(await cmd('d-me')),
     permitId: 'DC-102',

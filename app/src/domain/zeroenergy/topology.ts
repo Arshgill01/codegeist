@@ -151,8 +151,22 @@ function validate(t: Topology) {
       m.maximumAgeSeconds > 0, 'Invalid meter ' + m.id);
   }
   for (const r of t.residuals) {
-    fields(r, 'id label reservoir exposedPorts bleedDeviceIds meterIds nominalReading unit dischargeProcedureId reaccumulationPossible');
+    fields(r, 'id label reservoir exposedPorts bleedDeviceIds meterIds nominalReading unit dischargeProcedureId reaccumulationPossible', 'discharge');
     label(r.label);
+    if ('discharge' in r) {
+      const d = r.discharge;
+      check(d && typeof d === 'object', 'Invalid discharge model on ' + r.id);
+      check(d.kind === 'EXPONENTIAL' || d.kind === 'PLACARD', 'Unknown discharge model kind on ' + r.id);
+      if (d.kind === 'EXPONENTIAL') {
+        fields(d, 'kind tauMinSeconds initialValue');
+        check(Number.isFinite(d.tauMinSeconds) && d.tauMinSeconds > 0 && d.tauMinSeconds <= 86400 &&
+          Number.isFinite(d.initialValue) && d.initialValue > 0, 'Invalid exponential discharge on ' + r.id);
+      } else {
+        fields(d, 'kind waitSeconds');
+        check(d.kind === 'PLACARD' && Number.isFinite(d.waitSeconds) && d.waitSeconds >= 0 && d.waitSeconds <= 86400,
+          'Invalid placard discharge on ' + r.id);
+      }
+    }
     refs(r.exposedPorts, r.unit);
     const carrier = resolve(r.reservoir);
     ids(r.bleedDeviceIds, true);
@@ -321,11 +335,12 @@ export function secured(snapshot: SiteSnapshot, node: TopologyNode, permitId?: I
   });
 }
 
-function observedConducts(n: TopologyNode, snapshot: SiteSnapshot) {
+export function observedConducts(n: TopologyNode, snapshot: SiteSnapshot) {
   const o = snapshot.observations[n.id];
   if (!o || o.position === 'UNKNOWN' || o.fault === 'UNVERIFIED') return true;
   const breaker = electrical.includes(n.kind);
-  if (o.fault === 'STUCK_CLOSED') return true;
+  // Welded breaker contacts conduct; a valve or bleed seized shut blocks flow in observed telemetry.
+  if (o.fault === 'STUCK_CLOSED') return breaker;
   if (o.fault === 'STUCK_OPEN') return !breaker;
   if (o.fault !== 'NONE') return true;
   return breaker ? o.position === 'CLOSED' || o.position === 'LOCKED_CLOSED'

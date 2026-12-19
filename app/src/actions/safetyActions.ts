@@ -5,7 +5,9 @@ import type {
   NormalPhase,
   RunbookMode,
   SimopsAllocation,
+  StagedActionVerification,
   StagedRemediationDraft,
+  SwitchAction,
   Witness,
 } from '../domain/zeroenergy/types';
 import { isAuthChallengeError } from '../handlers/resolver';
@@ -53,6 +55,9 @@ export interface ComputeSafeIsolationActionOutput {
   affectedLoadIds: string;
   optimalityProven: boolean;
   snapshotRevision: number;
+  proofDigest: string;
+  doubleBlockProven: boolean;
+  observedVsProofDivergence: string;
   details: Record<string, unknown>;
 }
 
@@ -82,6 +87,10 @@ export interface InspectGroupLockboxActionOutput {
   siteId: string;
   devices: DeviceLockSummary[];
   summary: string;
+  deviceCount: number;
+  totalLockCount: number;
+  lockedDeviceIds: string;
+  releaseEligibleDeviceIds: string;
   snapshotRevision: number;
 }
 
@@ -100,7 +109,27 @@ export interface StageIsolationRemediationActionOutput {
   draftId: string;
   status: string;
   reason: string;
+  executable: boolean;
+  executableActionCount: number;
+  actionSummary: string;
+  verificationMode: string;
+  snapshotRevision: number;
   draft?: StagedRemediationDraft;
+  verification?: StagedActionVerification;
+}
+
+export interface InspectAuditForensicsActionOutput {
+  siteId: string;
+  chainValid: boolean;
+  checkedEventCount: number;
+  headEventHash: string;
+  activeDriftAlarmCount: number;
+  driftIssueKeys: string;
+  failureSummary: string;
+  recentEventSummary: string;
+  summary: string;
+  snapshotRevision: number;
+  details: Record<string, unknown>;
 }
 
 export interface AnalyzeN1ResilienceActionOutput {
@@ -195,10 +224,12 @@ export function createSafetyActionHandlers(
   service: SafetyCommandService = defaultSafetyCommandService,
 ) {
   async function computeSafeIsolationAction(
-    payload?: ActionPayloadBase & { siteId?: unknown; equipmentId?: unknown },
+    payload?: ActionPayloadBase & { siteId?: unknown; equipmentId?: unknown; minBarriers?: unknown },
   ): Promise<ComputeSafeIsolationActionOutput> {
     const requestedSiteId = readOptionalString(payload?.siteId);
     const equipmentId = readOptionalString(payload?.equipmentId);
+    const rawBarriers = payload?.minBarriers;
+    const minBarriers = rawBarriers === 2 || rawBarriers === '2' ? 2 : 1;
 
     const failClosed = (reason: string): ComputeSafeIsolationActionOutput => ({
       status: 'UNKNOWN_UNVERIFIED',
@@ -208,15 +239,23 @@ export function createSafetyActionHandlers(
       affectedLoadIds: '',
       optimalityProven: false,
       snapshotRevision: 0,
+      proofDigest: '',
+      doubleBlockProven: false,
+      observedVsProofDivergence: '',
       details: {
         siteId: requestedSiteId ?? '',
         equipmentId: equipmentId ?? '',
+        minBarriers,
         reason,
       },
     });
 
     if (!equipmentId || !isValidId(equipmentId)) {
       return failClosed('Missing or invalid equipmentId.');
+    }
+    if (rawBarriers !== undefined && rawBarriers !== null && rawBarriers !== '' &&
+        ![1, 2, '1', '2'].includes(rawBarriers as number | string)) {
+      return failClosed('minBarriers must be 1 or 2.');
     }
 
     try {
@@ -225,7 +264,9 @@ export function createSafetyActionHandlers(
         return failClosed(requestedSiteId ? 'Requested site not found.' : 'No active ZeroEnergy facility site found.');
       }
 
-      const plan = await service.computeMinCut({ siteId, equipmentId });
+      const plan = await service.computeMinCut({ siteId, equipmentId, ...(minBarriers === 2 ? { minBarriers: 2 as const } : {}) });
+      const certificate = plan.certificate;
+      const divergence = plan.observedVsProofDivergence;
       return {
         status: ensureString(plan.status, 'UNKNOWN_UNVERIFIED'),
         isolatorIds: joinUniqueStrings(plan.isolators?.map((item) => item.deviceId)),
@@ -234,7 +275,14 @@ export function createSafetyActionHandlers(
         affectedLoadIds: joinUniqueStrings(plan.affectedLoadIds),
         optimalityProven: ensureBoolean(plan.optimalityProven, false),
         snapshotRevision: ensureNumber(plan.snapshotRevision, 0),
+        proofDigest: certificate?.sufficient ? ensureString(certificate.proofDigest, '') : '',
+        doubleBlockProven: ensureBoolean(plan.doubleBlockProven, false),
+        observedVsProofDivergence: divergence?.diverges ? ensureString(divergence.explanation, '') : '',
         details: {
+          minBarriers,
+          unavoidableSingleBarriers: Array.isArray(plan.unavoidableSingleBarriers) ? plan.unavoidableSingleBarriers : [],
+          certificate: certificate ?? null,
+          observedVsProofDivergence: divergence ?? null,
           siteId,
           targetNodeId: ensureString(plan.targetNodeId, equipmentId),
           isolators: Array.isArray(plan.isolators) ? plan.isolators : [],
@@ -443,22 +491,23 @@ export function createSafetyActionHandlers(
     const issueKey =
       explicitIssueKey ?? (!deviceId && !requestedSiteId ? readContextIssueKey(payload) : undefined);
 
+    const output = (siteId: string, devices: DeviceLockSummary[], summary: string, snapshotRevision: number): InspectGroupLockboxActionOutput => ({
+      siteId,
+      devices,
+      summary,
+      deviceCount: devices.length,
+      totalLockCount: devices.reduce((sum, d) => sum + ensureNumber(d.lockCount, 0), 0),
+      lockedDeviceIds: joinUniqueStrings(devices.filter((d) => d.lockCount > 0).map((d) => d.deviceId)),
+      releaseEligibleDeviceIds: joinUniqueStrings(devices.filter((d) => d.canReleaseEquipmentLock).map((d) => d.deviceId)),
+      snapshotRevision,
+    });
+
     if (deviceId && !isValidId(deviceId)) {
-      return {
-        siteId: requestedSiteId ?? '',
-        devices: [],
-        summary: 'Invalid deviceId.',
-        snapshotRevision: 0,
-      };
+      return output(requestedSiteId ?? '', [], 'Invalid deviceId.', 0);
     }
 
     if (issueKey && !ISSUE_KEY_REGEX.test(issueKey)) {
-      return {
-        siteId: requestedSiteId ?? '',
-        devices: [],
-        summary: 'Invalid Jira issueKey.',
-        snapshotRevision: 0,
-      };
+      return output(requestedSiteId ?? '', [], 'Invalid Jira issueKey.', 0);
     }
 
     try {
@@ -466,12 +515,7 @@ export function createSafetyActionHandlers(
       if (!resolvedSiteId && !issueKey) {
         resolvedSiteId = await service.resolveDefaultSiteId(undefined);
         if (!resolvedSiteId) {
-          return {
-            siteId: '',
-            devices: [],
-            summary: 'No active ZeroEnergy facility site found.',
-            snapshotRevision: 0,
-          };
+          return output('', [], 'No active ZeroEnergy facility site found.', 0);
         }
       }
 
@@ -481,22 +525,17 @@ export function createSafetyActionHandlers(
         issueKey: issueKey?.toUpperCase(),
       });
 
-      return {
-        siteId: ensureString(result.siteId ?? resolvedSiteId, ''),
-        devices: Array.isArray(result.devices) ? result.devices : [],
-        summary: ensureString(result.summary, 'No Group Lockbox devices matched the query.'),
-        snapshotRevision: ensureNumber(result.snapshotRevision, 0),
-      };
+      return output(
+        ensureString(result.siteId ?? resolvedSiteId, ''),
+        Array.isArray(result.devices) ? result.devices : [],
+        ensureString(result.summary, 'No Group Lockbox devices matched the query.'),
+        ensureNumber(result.snapshotRevision, 0),
+      );
     } catch (err) {
       if (isAuthChallengeError(err)) {
         throw err;
       }
-      return {
-        siteId: requestedSiteId ?? '',
-        devices: [],
-        summary: 'Unable to inspect Group Lockbox.',
-        snapshotRevision: 0,
-      };
+      return output(requestedSiteId ?? '', [], 'Unable to inspect Group Lockbox.', 0);
     }
   }
 
@@ -570,57 +609,65 @@ export function createSafetyActionHandlers(
       remediationType?: unknown;
       rationale?: unknown;
       confirmStage?: unknown;
+      deviceId?: unknown;
+      desiredPosition?: unknown;
+      restoreTargetNodeId?: unknown;
     },
   ): Promise<StageIsolationRemediationActionOutput> {
+    const rejected = (reason: string, verification?: StagedActionVerification): StageIsolationRemediationActionOutput => ({
+      staged: false,
+      draftId: '',
+      status: 'REJECTED',
+      reason,
+      executable: false,
+      executableActionCount: 0,
+      actionSummary: '',
+      verificationMode: verification?.mode ?? '',
+      snapshotRevision: ensureNumber(verification?.verifiedRevision, 0),
+      ...(verification ? { verification } : {}),
+    });
+
     if (payload?.confirmStage !== true) {
-      return {
-        staged: false,
-        draftId: '',
-        status: 'REJECTED',
-        reason:
-          'Confirmation required: confirmStage must be explicitly boolean true to stage a remediation draft. No state was modified.',
-      };
+      return rejected(
+        'Confirmation required: confirmStage must be explicitly boolean true to stage a remediation draft. No state was modified.',
+      );
     }
 
     const rawType = readOptionalString(payload?.remediationType)?.toUpperCase();
     if (!rawType || !VALID_REMEDIATION_TYPES.has(rawType as StagedRemediationDraft['remediationType'])) {
-      return {
-        staged: false,
-        draftId: '',
-        status: 'REJECTED',
-        reason:
-          'Invalid remediationType. Allowed values: SAFE_RESTORATION, SIMOPS_REPAIR, ISOLATION_CHECKLIST.',
-      };
+      return rejected('Invalid remediationType. Allowed values: SAFE_RESTORATION, SIMOPS_REPAIR, ISOLATION_CHECKLIST.');
     }
 
     const rationale = readOptionalString(payload?.rationale);
     if (!rationale || rationale.length > MAX_RATIONALE_LENGTH) {
-      return {
-        staged: false,
-        draftId: '',
-        status: 'REJECTED',
-        reason: `rationale is required and must be 1-${MAX_RATIONALE_LENGTH} characters.`,
-      };
+      return rejected(`rationale is required and must be 1-${MAX_RATIONALE_LENGTH} characters.`);
     }
 
     const requestedSiteId = readOptionalString(payload?.siteId);
     if (requestedSiteId && !isValidId(requestedSiteId)) {
-      return {
-        staged: false,
-        draftId: '',
-        status: 'REJECTED',
-        reason: 'Invalid siteId.',
-      };
+      return rejected('Invalid siteId.');
     }
 
     const issueKey = readOptionalString(payload?.issueKey) ?? readContextIssueKey(payload);
     if (issueKey && !ISSUE_KEY_REGEX.test(issueKey)) {
-      return {
-        staged: false,
-        draftId: '',
-        status: 'REJECTED',
-        reason: 'Invalid Jira issueKey.',
-      };
+      return rejected('Invalid Jira issueKey.');
+    }
+
+    // Optional closed-loop switching proposal (re-verified server-side before an executable draft is stored).
+    const deviceId = readOptionalString(payload?.deviceId);
+    const desiredPosition = readOptionalString(payload?.desiredPosition)?.toUpperCase();
+    const restoreTargetNodeId = readOptionalString(payload?.restoreTargetNodeId);
+    if ((deviceId || desiredPosition || restoreTargetNodeId) && rawType !== 'SAFE_RESTORATION') {
+      return rejected('deviceId / desiredPosition / restoreTargetNodeId are only valid for SAFE_RESTORATION drafts.');
+    }
+    if ((deviceId || desiredPosition) && (!deviceId || !isValidId(deviceId))) {
+      return rejected('Missing or invalid deviceId for the proposed switching action.');
+    }
+    if (deviceId && desiredPosition !== 'OPEN' && desiredPosition !== 'CLOSED') {
+      return rejected('desiredPosition must be OPEN or CLOSED.');
+    }
+    if (restoreTargetNodeId && (!isValidId(restoreTargetNodeId) || !deviceId)) {
+      return rejected('restoreTargetNodeId requires a valid deviceId and desiredPosition proposal.');
     }
 
     try {
@@ -628,12 +675,7 @@ export function createSafetyActionHandlers(
         requestedSiteId ??
         (issueKey ? undefined : await service.resolveDefaultSiteId(undefined));
       if (!siteId && !issueKey) {
-        return {
-          staged: false,
-          draftId: '',
-          status: 'REJECTED',
-          reason: 'No active ZeroEnergy facility site or Jira issueKey specified.',
-        };
+        return rejected('No active ZeroEnergy facility site or Jira issueKey specified.');
       }
 
       const result = await service.stageRemediationDraft({
@@ -642,30 +684,110 @@ export function createSafetyActionHandlers(
         remediationType: rawType as StagedRemediationDraft['remediationType'],
         rationale,
         confirmStage: true,
+        ...(deviceId && (desiredPosition === 'OPEN' || desiredPosition === 'CLOSED')
+          ? { switchProposal: { deviceId, desiredPosition, ...(restoreTargetNodeId ? { restoreTargetNodeId } : {}) } }
+          : {}),
       });
 
+      if (!result.staged) {
+        return rejected(ensureString(result.reason, 'Unable to stage remediation draft.'), result.verification);
+      }
+      const actions = Array.isArray(result.draft?.payload?.actions) ? (result.draft!.payload.actions as SwitchAction[]) : [];
+      const executable = result.draft?.payload?.advisoryOnly === false && actions.length > 0;
       return {
-        staged: ensureBoolean(result.staged, false),
+        staged: true,
         draftId: ensureString(result.draft?.id, ''),
-        status: ensureString(result.draft?.status, result.staged ? 'PENDING' : 'REJECTED'),
+        status: ensureString(result.draft?.status, 'PENDING'),
         reason: ensureString(
           result.reason,
-          result.staged
-            ? 'Remediation draft staged for human review in ZeroEnergy Studio (no Jira tickets or physical locks modified).'
-            : 'Unable to stage remediation draft.',
+          executable
+            ? 'Executable SAFE_RESTORATION draft re-verified by Algorithm C and staged; a human must sign off (Apply) in ZeroEnergy Studio to execute it live.'
+            : 'Remediation draft staged for human review in ZeroEnergy Studio (no Jira tickets or physical locks modified).',
         ),
+        executable,
+        executableActionCount: executable ? actions.length : 0,
+        actionSummary: executable
+          ? actions.map((a) => `${a.desiredPosition === 'CLOSED' ? 'Close' : 'Open'} ${a.deviceId}`).join(' -> ')
+          : '',
+        verificationMode: result.verification?.mode ?? (executable ? 'REQUESTED_ACTION_VERIFIED' : 'ADVISORY_ONLY'),
+        snapshotRevision: ensureNumber(result.draft?.payload?.stagedRevision, 0),
         ...(result.draft ? { draft: result.draft } : {}),
+        ...(result.verification ? { verification: result.verification } : {}),
       };
     } catch (err) {
       if (isAuthChallengeError(err)) {
         throw err;
       }
+      return rejected('Unable to stage remediation for the requested scope.');
+    }
+  }
+
+  async function inspectAuditForensicsAction(
+    payload?: ActionPayloadBase & { siteId?: unknown; issueKey?: unknown; maxEvents?: unknown },
+  ): Promise<InspectAuditForensicsActionOutput> {
+    const requestedSiteId = readOptionalString(payload?.siteId);
+    const explicitIssueKey = readOptionalString(payload?.issueKey);
+    const issueKey = explicitIssueKey ?? (!requestedSiteId ? readContextIssueKey(payload) : undefined);
+    const rawMax = typeof payload?.maxEvents === 'string' ? Number(payload.maxEvents) : payload?.maxEvents;
+    const failClosed = (summary: string): InspectAuditForensicsActionOutput => ({
+      siteId: requestedSiteId ?? '',
+      chainValid: false,
+      checkedEventCount: 0,
+      headEventHash: '',
+      activeDriftAlarmCount: 0,
+      driftIssueKeys: '',
+      failureSummary: summary,
+      recentEventSummary: '',
+      summary,
+      snapshotRevision: 0,
+      details: { reason: summary },
+    });
+
+    if (requestedSiteId && !isValidId(requestedSiteId)) return failClosed('Invalid siteId.');
+    if (issueKey && !ISSUE_KEY_REGEX.test(issueKey)) return failClosed('Invalid Jira issueKey.');
+    if (rawMax !== undefined && (typeof rawMax !== 'number' || !Number.isFinite(rawMax) || rawMax < 1)) {
+      return failClosed('maxEvents must be a positive integer.');
+    }
+
+    try {
+      const report = await service.inspectAuditForensics({
+        siteId: requestedSiteId,
+        issueKey: issueKey?.toUpperCase(),
+        ...(typeof rawMax === 'number' ? { maxEvents: rawMax } : {}),
+      });
       return {
-        staged: false,
-        draftId: '',
-        status: 'REJECTED',
-        reason: 'Unable to stage remediation for the requested scope.',
+        siteId: report.siteId,
+        chainValid: report.verification.valid,
+        checkedEventCount: report.verification.checkedCount,
+        headEventHash: report.headEventHash,
+        activeDriftAlarmCount: report.activeDriftAlerts.length,
+        driftIssueKeys: joinUniqueStrings(report.activeDriftAlerts.map((a) => a.issueKey)),
+        failureSummary: report.verification.failures.map((f) => `#${f.sequence}: ${f.reason}`).join('; '),
+        recentEventSummary: report.eventDeltas
+          .map((d) => `#${d.sequence} ${d.eventType}: ${d.summary}`)
+          .join(' | '),
+        summary: report.summary,
+        snapshotRevision: report.snapshotRevision,
+        details: {
+          verification: report.verification,
+          activeDriftAlerts: report.activeDriftAlerts,
+          eventDeltas: report.eventDeltas,
+          recentEvents: report.recentEvents.map((e) => ({
+            sequence: e.sequence,
+            eventHash: e.eventHash,
+            eventType: e.body.eventType,
+            issueKey: e.body.issueKey ?? '',
+            summary: e.body.summary,
+            timestamp: e.body.timestamp,
+            redacted: Boolean(e.redacted),
+          })),
+        },
       };
+    } catch (err) {
+      if (isAuthChallengeError(err)) {
+        throw err;
+      }
+      return failClosed('Audit forensics are unavailable for the requested scope.');
     }
   }
 
@@ -840,6 +962,7 @@ export function createSafetyActionHandlers(
     stageIsolationRemediationAction,
     analyzeN1ResilienceAction,
     generateSwitchingRunbookAction,
+    inspectAuditForensicsAction,
   };
 }
 
@@ -853,3 +976,4 @@ export const optimizeSimopsScheduleAction = defaultActions.optimizeSimopsSchedul
 export const stageIsolationRemediationAction = defaultActions.stageIsolationRemediationAction;
 export const analyzeN1ResilienceAction = defaultActions.analyzeN1ResilienceAction;
 export const generateSwitchingRunbookAction = defaultActions.generateSwitchingRunbookAction;
+export const inspectAuditForensicsAction = defaultActions.inspectAuditForensicsAction;

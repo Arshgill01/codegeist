@@ -1,6 +1,35 @@
-import type { Carrier, Hazard, Id, NodeKind, NormalPhase, PortRef, PresetId, SiteSnapshot, SwitchState, Topology } from './types';
+import type {
+  Carrier, Hazard, Id, NodeKind, NormalPhase, PortRef, PresetId, ResidualDischargeModel, SiteSnapshot, SwitchState, Topology,
+} from './types';
 import { computeTopologyHash } from './topology';
 import { MICROGRID_500_PERMIT_BLUEPRINTS } from './microgridFixture';
+
+/** Descriptive engineering equipment labels (IDs, counts, edges and permit bindings are unchanged). */
+const EQUIPMENT_LABELS: Record<'hall-4' | 'process-200', Record<Id, string>> = {
+  'hall-4': {
+    UA: 'Utility Feed A', UB: 'Utility Feed B', 'UPS-A': 'UPS A', 'UPS-B': 'UPS B',
+    QA: 'Bus A Main Breaker', QB: 'Bus B Reserve Breaker', 'TB-1': 'Bus A–B Tie Breaker',
+    BA: '480V Busbar A', BB: '480V Busbar B', PDA: 'PDU A', PDB: 'PDU B', R4: 'AI GPU Rack R4 (2N)',
+    MA: 'Bus A Voltage Meter', MD: 'PDU A Voltage Meter', ME: 'Pump 480V Terminal Meter', MG: 'Loop Pressure Gauge',
+    'P-201': 'CDU Primary Glycol Pump', CH4: 'Chiller CH4 Glycol Supply', CDU4: 'CDU4 Glycol Return Manifold',
+    VS: 'Supply Header Valve', VR: 'Return Header Valve', A4: 'Glycol Accumulator A4',
+    BV4: 'Accumulator Bleed Valve', DRAIN4: 'Glycol Sump Drain',
+  },
+  'process-200': {
+    U: 'MCC Utility Feed', Q1: 'MCC Feeder Breaker', D1: 'Pump Motor Disconnect', P1: 'Jacketed Hydrocarbon Pump P1',
+    ME: 'Pump Motor Voltmeter', S: 'Steam Header', VS: 'Steam Jacket Supply Valve', VSR: 'Steam Return Valve',
+    H: 'Hydrocarbon Header', V0: 'Hydrocarbon Main Header Valve', VI: 'Pump Inlet Isolation Valve',
+    BY: 'Hydrocarbon Bypass Valve', VO: 'Discharge Isolation Valve', CV: 'Discharge Check Valve',
+    BS: 'Steam Bleed Valve', BH: 'Hydrocarbon Bleed Valve', MS: 'Steam Jacket Pressure Gauge',
+    MH: 'Hydrocarbon Loop Pressure Gauge', AS: 'Steam Jacket Accumulator', AH: 'Hydrocarbon Line Accumulator',
+  },
+};
+
+/** Physics-checked stored-energy discharge placards / time constants per preset residual. */
+const DISCHARGE_MODELS: Record<'hall-4' | 'process-200', Record<Id, ResidualDischargeModel>> = {
+  'hall-4': { A4: { kind: 'PLACARD', waitSeconds: 8 } },
+  'process-200': { AS: { kind: 'PLACARD', waitSeconds: 6 }, AH: { kind: 'PLACARD', waitSeconds: 6 } },
+};
 
 export interface PresetPermitBlueprint {
   permitId: Id;
@@ -49,8 +78,9 @@ function ref(key: string): PortRef {
   return { nodeId, portId };
 }
 
-function fixture(options: FixtureBuildOptions, preset: keyof typeof PRESET_PERMIT_BLUEPRINTS, name: string) {
+function fixture(options: FixtureBuildOptions, preset: 'hall-4' | 'process-200', name: string) {
   const now = options.nowIso ?? new Date().toISOString();
+  const labelOf = (id: Id) => EQUIPMENT_LABELS[preset][id] ?? id;
   const coordinatorId = options.currentUser.accountId;
   const topology: Topology = {
     schemaVersion: 1, id: preset, name, revision: 1, verified: true,
@@ -72,7 +102,7 @@ function fixture(options: FixtureBuildOptions, preset: keyof typeof PRESET_PERMI
   function node(id: Id, kind: NodeKind, zoneId: Id, x: number, y: number,
     ports: Record<string, Carrier>, sourcePorts: Id[] = [], ratedLabel?: string) {
     const n: Topology['nodes'][number] = {
-      id, label: id, ...(ratedLabel ? { ratedLabel } : {}), kind, layout: { x, y }, zoneIds: [zoneId], sourcePorts,
+      id, label: labelOf(id), ...(ratedLabel ? { ratedLabel } : {}), kind, layout: { x, y }, zoneIds: [zoneId], sourcePorts,
       ports: Object.entries(ports).map(([id, carrier]) => ({ id, carrier })), transfers: [],
       criticality: kind === 'RACK_LOAD' ? 10 : kind === 'PUMP' ? 1 : 0,
     };
@@ -96,16 +126,18 @@ function fixture(options: FixtureBuildOptions, preset: keyof typeof PRESET_PERMI
   }
   function meter(id: Id, zoneId: Id, x: number, y: number, carrier: Carrier, ratedLabel: string, ...covers: string[]) {
     node(id, 'METER_POINT', zoneId, x, y, { m: carrier }, [], ratedLabel);
-    topology.meters.push({ id, nodeId: id, label: id, covers: covers.map(ref), unit: carrier === E ? 'V' : 'PSI',
+    topology.meters.push({ id, nodeId: id, label: labelOf(id), covers: covers.map(ref), unit: carrier === E ? 'V' : 'PSI',
       procedureId: 'TEST-' + id, precision: 1, maximumAgeSeconds: 3600 });
     site.meters[id] = [];
   }
   function accumulator(id: Id, zoneId: Id, x: number, y: number, carrier: Carrier, target: string,
     bleed: Id, meterId: Id, nominalReading: string) {
     node(id, 'ACCUMULATOR', zoneId, x, y, { p: carrier }).ratedLabel = nominalReading + ' PSI';
+    const discharge = DISCHARGE_MODELS[preset][id];
     topology.residuals.push({
-      id, label: id, reservoir: ref(id + '.p'), exposedPorts: [ref(target)], bleedDeviceIds: [bleed],
+      id, label: labelOf(id), reservoir: ref(id + '.p'), exposedPorts: [ref(target)], bleedDeviceIds: [bleed],
       meterIds: [meterId], nominalReading, unit: 'PSI', dischargeProcedureId: 'VENT-' + id, reaccumulationPossible: true,
+      ...(discharge ? { discharge } : {}),
     });
     site.residuals[id] = { residualId: id, energizedLatch: true, dischargeEpoch: 1 };
     edge(id + '.p', target, carrier, true, true);

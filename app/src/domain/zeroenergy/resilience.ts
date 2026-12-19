@@ -25,6 +25,7 @@ export interface ResilienceOptions {
 
 const ELECTRICAL_SWITCH_KINDS: ReadonlySet<NodeKind> = new Set(['BREAKER', 'TIE_BREAKER', 'DISCONNECT']);
 const PROCESS_VALVE_KINDS: ReadonlySet<NodeKind> = new Set(['VALVE', 'BYPASS_VALVE']);
+const OUTAGE_KINDS: ReadonlySet<NodeKind> = new Set(['UTILITY_FEED', 'UPS', 'GENERATOR', 'TRANSFORMER']);
 
 const CLASSIFICATION_RANK: Record<FaultResilienceClassification, number> = {
   SINGLE_POINT_SAFETY_BREACH: 3,
@@ -53,6 +54,12 @@ function getEnergizedPortIds(node: TopologyNode, liveKeys: Set<string>): Id[] {
 }
 
 function faultModesForDevice(node: TopologyNode, obs: DeviceObservation | undefined): SimulatedFaultKind[] {
+  if (OUTAGE_KINDS.has(node.kind)) {
+    return [
+      ...(node.sourcePorts.length ? ['SOURCE_OUTAGE' as const] : []),
+      ...(node.transfers.some((t) => t.kind === 'CONVERT') ? ['CONVERSION_OUTAGE' as const] : []),
+    ];
+  }
   if (ELECTRICAL_SWITCH_KINDS.has(node.kind)) {
     const pos = obs?.position ?? 'UNKNOWN';
     if (pos === 'CLOSED' || pos === 'LOCKED_CLOSED') {
@@ -61,7 +68,8 @@ function faultModesForDevice(node: TopologyNode, obs: DeviceObservation | undefi
     return ['STUCK_CLOSED'];
   }
   if (PROCESS_VALVE_KINDS.has(node.kind)) {
-    return ['FAILED_OPEN'];
+    // A currently OPEN cooling/process valve can also seize shut, starving its downstream loads.
+    return obs?.position === 'OPEN' ? ['FAILED_OPEN', 'STUCK_CLOSED'] : ['FAILED_OPEN'];
   }
   if (node.kind === 'CHECK_VALVE') {
     return ['REVERSE_LEAK'];
@@ -78,6 +86,13 @@ function applyFaultObservation(
   faultMode: SimulatedFaultKind,
   nowIso: string,
 ): SiteSnapshot {
+  if (faultMode === 'SOURCE_OUTAGE' || faultMode === 'CONVERSION_OUTAGE') {
+    // Single-source outage stops supplying energy; conversion outage (inverter / transformer) stops conducting.
+    const nodes = snapshot.topology.nodes.map((n) => n.id !== node.id ? n : faultMode === 'SOURCE_OUTAGE'
+      ? { ...n, sourcePorts: [] }
+      : { ...n, transfers: n.transfers.filter((t) => t.kind !== 'CONVERT') });
+    return { ...snapshot, topology: { ...snapshot.topology, nodes } };
+  }
   const prev = snapshot.observations[node.id];
   const base: DeviceObservation = prev
     ? { ...prev }
@@ -92,7 +107,9 @@ function applyFaultObservation(
 
   let mutated: DeviceObservation;
   if (faultMode === 'STUCK_CLOSED') {
-    mutated = { ...base, fault: 'STUCK_CLOSED' };
+    mutated = PROCESS_VALVE_KINDS.has(node.kind)
+      ? { ...base, position: 'CLOSED', fault: 'STUCK_CLOSED' }
+      : { ...base, fault: 'STUCK_CLOSED' };
   } else if (faultMode === 'STUCK_OPEN') {
     mutated = { ...base, position: 'OPEN', fault: 'STUCK_OPEN' };
   } else if (faultMode === 'FAILED_OPEN') {
@@ -274,8 +291,10 @@ function findSafeRestorationDevicesForLoad(
 /**
  * Algorithm E — Automated N-1 Single-Point-of-Failure Stress Tester & Tier III/IV 2N SLA Analyzer.
  *
- * Sweeps realistic single-device N-1 faults across all operable switches, valves, check valves,
- * and bleed devices in deterministic order, classifying each device strictly into:
+ * Sweeps realistic single-device N-1 faults across all operable switches, valves (FAILED_OPEN, plus
+ * STUCK_CLOSED on currently-OPEN cooling/process valves), check valves, bleed devices, and single-source
+ * (UTILITY_FEED / UPS / GENERATOR) or conversion (inverter UPS / TRANSFORMER) outages in deterministic
+ * order, classifying each device strictly into:
  * - SINGLE_POINT_SAFETY_BREACH (breaks active permit isolation proof or re-exposes stored energy)
  * - SPOF_LOAD_BLACKOUT (drops a live critical load to 0N_BLACKOUT)
  * - DEGRADED_REDUNDANCY (degrades a 2N_FULL load to N_DEGRADED)
@@ -323,7 +342,7 @@ export function analyzeN1Resilience(
   const operableDevices = snapshot.topology.nodes
     .filter((n) => {
       if (includeFilter && !includeFilter.has(n.id)) return false;
-      return Boolean(n.device) || n.kind === 'CHECK_VALVE';
+      return Boolean(n.device) || n.kind === 'CHECK_VALVE' || OUTAGE_KINDS.has(n.kind);
     })
     .sort((a, b) => (a.id < b.id ? -1 : 1));
 

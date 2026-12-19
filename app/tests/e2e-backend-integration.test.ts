@@ -260,6 +260,8 @@ test('Full E2E Backend Integration (Wave 1A + 1B + 1C): Seed Hall 4 -> Min-Cut -
     commandId: 'cmd-bleed-bv4',
   });
   stamp = afterBleed.snapshot.stamp;
+  // Physics decay gate: the A4 placard requires 8 s of venting before "0.0" PSI is physically plausible.
+  nowMs += 10_000;
 
   const afterME = await service.recordMeterEvidence({
     siteId,
@@ -392,9 +394,14 @@ async function setup(presetId: 'hall-4' | 'process-200' = 'hall-4') {
   });
   const meter = async (commandId: string, meterId: string, reading = '0.0', permitId = 'DC-102') =>
     service.recordMeterEvidence({ ...await command(commandId), meterId, reading, permitId, instrumentId: 'T1' });
-  const bleed = async (commandId: string, desiredPosition: 'OPEN' | 'CLOSED' = 'OPEN') =>
-    service.toggleBleedValve({ ...await command(commandId), desiredPosition, deviceId: 'BV4' });
-  return { actions, command, meter, bleed, service, driver, store, jira, fake, site, siteId };
+  // Physics decay gate: the A4 placard requires 8 s of venting before a "0.0" PSI reading is plausible.
+  const advance = (ms: number) => { now += ms; };
+  const bleed = async (commandId: string, desiredPosition: 'OPEN' | 'CLOSED' = 'OPEN') => {
+    const view = await service.toggleBleedValve({ ...await command(commandId), desiredPosition, deviceId: 'BV4' });
+    if (desiredPosition === 'OPEN') advance(10_000);
+    return view;
+  };
+  return { actions, command, meter, bleed, advance, service, driver, store, jira, fake, site, siteId };
 }
 
 test('Fault, re-isolation and bleed closure retire all previous evidence without dropping active lock obligations', async () => {
@@ -532,7 +539,7 @@ test('Unknown sites and non-devices fail closed even with an existing site and a
 });
 
 test('Imported custom sites require standalone CAS verification, prohibit overwrite, cleanup and unauthorized lock enrollment', async () => {
-  const { service, site, jira, store, siteId: example } = await setup();
+  const { service, site, jira, store, advance, siteId: example } = await setup();
   const siteId = 'custom';
   const topology = structuredClone(site.snapshot.topology);
   topology.meters.find(m => m.id === 'ME')!.precision = 0;
@@ -562,6 +569,7 @@ test('Imported custom sites require standalone CAS verification, prohibit overwr
   const bled = await service.toggleBleedValve({
     siteId, deviceId: 'BV4', desiredPosition: 'OPEN', expectedStamp: locked.snapshot.stamp, commandId: 'vent',
   });
+  advance(10_000);
   const read = (meterId: string, reading: string, expectedStamp: string) => service.recordMeterEvidence({
     siteId, permitId, meterId, reading, instrumentId: 'T1', expectedStamp, commandId: 'read-' + meterId,
   });

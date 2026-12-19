@@ -1,9 +1,11 @@
 import { parseCanonicalDecimal } from './canonical';
+import { certifyIsolation, currentStateDivergence } from './certification';
 import { activeClaims, getDistinctActiveLockCountForPermit, protectedPermit } from './lockbox';
-import { energySources, flood, freshZero, paths } from './reachability';
+import { energySources, flood, freshZero, paths, residualDecayStatuses } from './reachability';
 import { expandGraph, portKey, secured } from './topology';
 import type {
-  Id, IsolationRequirement, JiraPermitEntityProperty, LiveDeadLiveCheck, NormalPhase, PermitEvaluation, SiteSnapshot,
+  Id, IsolationRequirement, JiraPermitEntityProperty, LiveDeadLiveCheck, NormalPhase, Permit, PermitEvaluation,
+  PermitWorkGate, SiteSnapshot,
 } from './types';
 
 export interface LiveDeadLiveValidationResult {
@@ -51,6 +53,52 @@ const phases: NormalPhase[] = [
   'DRAFT', 'ISOLATION_LOCKED', 'ZERO_ENERGY_VERIFIED', 'WORK_ACTIVE', 'CLEARANCE_REQUESTED', 'RESTORED',
 ];
 
+/** Earliest expiry (ms) of the latest permit-scoped zero reading across `meterIds`, or null without readings. */
+function evidenceExpiryMs(snapshot: SiteSnapshot, p: Permit, meterIds: Id[]): number | null {
+  let expiry: number | null = null;
+  for (const id of meterIds) {
+    const meter = snapshot.topology.meters.find(m => m.id === id);
+    const scoped = (snapshot.meters[id] ?? []).filter(e => e.isolationEpoch === p.isolationEpoch &&
+      'permitId' in e && e.permitId === p.id);
+    if (!meter || !scoped.length) continue;
+    const latest = Math.max(...scoped.map(e => Date.parse(e.measuredAt)));
+    for (const e of scoped.filter(e => Date.parse(e.measuredAt) === latest)) {
+      const until = Math.min(Date.parse(e.validUntil), latest + meter.maximumAgeSeconds * 1000);
+      if (Number.isFinite(until)) expiry = expiry === null ? until : Math.min(expiry, until);
+    }
+  }
+  return expiry;
+}
+
+function workGate(
+  p: Permit, evaluation: Omit<PermitEvaluation, 'gate'>, validUntilMs: number | null, proofDigest: string | null,
+): PermitWorkGate {
+  const verifiedPhase = p.phase === 'ZERO_ENERGY_VERIFIED' || p.phase === 'WORK_ACTIVE';
+  const workActiveAllowed = verifiedPhase && evaluation.zeroEnergyVerified && !evaluation.hasActiveHazard;
+  if (workActiveAllowed) {
+    const proof = proofDigest ? `, Menger isolation proof ${proofDigest.slice(0, 16)}` : '';
+    const validity = validUntilMs !== null
+      ? `; zero-energy evidence valid until ${new Date(validUntilMs).toISOString()}`
+      : evaluation.evidenceSustained ? '; WORK_ACTIVE evidence sustained (no re-accumulating residual)' : '';
+    return {
+      workActiveAllowed,
+      reason: `ALLOW: ${p.issueKey} zero energy verified on ${p.scope.targetNodeId} (${evaluation.lockCount} personal lock(s), ${evaluation.backfeedCount} backfeed path(s)${proof})${validity}.`,
+      validUntilMs,
+      proofDigest,
+    };
+  }
+  const reasons = [
+    ...(verifiedPhase ? [] : [`Permit ${p.issueKey} is ${evaluation.effectiveState}; WORK_ACTIVE requires ZERO_ENERGY_VERIFIED first`]),
+    ...evaluation.blockingReasons,
+  ];
+  return {
+    workActiveAllowed,
+    reason: [...new Set(reasons)].join('; ') || `Permit state ${evaluation.effectiveState} blocks WORK_ACTIVE`,
+    validUntilMs: null,
+    proofDigest,
+  };
+}
+
 export function evaluatePermit(
   snapshot: SiteSnapshot,
   permitId: Id,
@@ -91,9 +139,13 @@ export function evaluatePermit(
   }).sort();
   const meterIds = new Set(p.scope.requiredMeterIds);
   for (const r of t.residuals) if (residualIds.has(r.id)) for (const id of r.meterIds) meterIds.add(id);
+  // OSHA 1910.147(d)(5)(ii): fresh evidence gates ENTRY into WORK_ACTIVE. Once work is active (or clearing),
+  // elapsed validity alone cannot void the proof unless an attached residual can re-accumulate.
+  const evidenceSustained = (p.phase === 'WORK_ACTIVE' || p.phase === 'CLEARANCE_REQUESTED') &&
+    [...residualIds].every(id => t.residuals.find(r => r.id === id)?.reaccumulationPossible === false);
   const failedLiveDeadLiveMeterIds: Id[] = [];
   const missingMeterIds = [...meterIds].filter(id => {
-    if (!freshZero(snapshot, id, p.isolationEpoch, now, -Infinity, p.id)) return true;
+    if (!freshZero(snapshot, id, p.isolationEpoch, now, -Infinity, p.id, { ignoreExpiry: evidenceSustained })) return true;
     const meter = t.meters.find(m => m.id === id);
     const scoped = (snapshot.meters[id] ?? []).filter(e => e.isolationEpoch === p.isolationEpoch &&
       'permitId' in e && e.permitId === p.id);
@@ -147,11 +199,23 @@ export function evaluatePermit(
     }
     canTransitionTo[phase] = { allowed: reasons.length === 0, reasons };
   }
-  return {
+  const scopeResolvable = t.verified && targets.length > 0 && targets.every(k => g.refs.has(k));
+  const creditedCut = [...new Set(requirements.filter(r => r.purpose === 'ISOLATE').map(r => r.deviceId))]
+    .filter(id => { const n = t.nodes.find(n => n.id === id); return !!n && secured(snapshot, n, permitId); }).sort();
+  const certificate = active && scopeResolvable
+    ? certifyIsolation(snapshot, p.scope.protectedPorts, creditedCut, 'permit:' + p.id) : undefined;
+  const evaluation: Omit<PermitEvaluation, 'gate'> = {
     permitId, jiraIssueId: p.jiraIssueId, issueKey: p.issueKey, effectiveState, zeroEnergyVerified,
     lockCount, backfeedCount: witnesses.length, hasActiveHazard: backfeed || unknown || (active && !zeroEnergyVerified),
     missingIsolators, unresolvedResidualIds, missingMeterIds, backfeedWitnesses: witnesses, blockingReasons, canTransitionTo,
+    evidenceSustained,
+    ...(certificate ? { certificate } : {}),
+    ...(scopeResolvable ? { observedVsProofDivergence: currentStateDivergence(snapshot, p.scope.protectedPorts) } : {}),
+    residualDecay: residualDecayStatuses(snapshot, now, residualIds),
   };
+  const validUntilMs = evidenceSustained ? null : evidenceExpiryMs(snapshot, p, [...meterIds]);
+  const gate = workGate(p, evaluation, validUntilMs, certificate?.sufficient ? certificate.proofDigest : null);
+  return { ...evaluation, gate };
 }
 
 export function evaluateAllPermits(
@@ -176,5 +240,8 @@ export function buildPermitEntityProperty(
     lockCount: evaluation.lockCount, backfeedCount: evaluation.backfeedCount,
     hasActiveHazard: evaluation.hasActiveHazard ? 'true' : 'false',
     snapshotRevision: snapshot.revision, auditHash, updatedAt: nowIso,
+    gate: evaluation.gate ?? {
+      workActiveAllowed: false, reason: 'Permit gate unavailable — re-evaluate in ZeroEnergy Studio.', validUntilMs: null, proofDigest: null,
+    },
   };
 }
