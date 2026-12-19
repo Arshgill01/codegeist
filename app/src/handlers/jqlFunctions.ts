@@ -4,7 +4,7 @@ import { isForgeAuthChallenge } from '../jira/jiraAdapter';
 
 export const MAX_JQL_SHARED_LOCK_IDS = 900;
 export const EMPTY_JQL_FALLBACK = 'zeSiteId = "__EMPTY__"';
-export const BACKFEED_HAZARD_JQL = 'zeBackfeedCount > 0 OR zePermitState = "BACKFEED_BLOCKED"';
+export const BACKFEED_HAZARD_JQL = '(zeBackfeedCount > 0 OR zePermitState = "BACKFEED_BLOCKED")';
 export const UNVERIFIED_ISOLATION_JQL =
   'zePermitState in ("DRAFT", "ISOLATION_LOCKED", "UNKNOWN_UNVERIFIED") AND zeZeroEnergyVerified = "false"';
 

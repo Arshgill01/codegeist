@@ -23,7 +23,10 @@ import {
   evaluateAllPermits,
   evaluatePermit,
 } from '../domain/zeroenergy/permit';
+import { buildMicrogrid500Fixture } from '../domain/zeroenergy/microgridFixture';
 import { evaluateReachability, formatWitnessPath, freshZero, invalidateExposedEvidence } from '../domain/zeroenergy/reachability';
+import { analyzeN1Resilience } from '../domain/zeroenergy/resilience';
+import { composeSwitchingRunbook } from '../domain/zeroenergy/runbook';
 import { evaluateAndRepairSimops } from '../domain/zeroenergy/simops';
 import { simulateSwitchAction } from '../domain/zeroenergy/switching';
 import {
@@ -47,32 +50,46 @@ import type {
   PermitEvaluation,
   PermitState,
   PersonalLock,
+  PresetId,
   ProtectionClaim,
+  ResilienceReport,
   SimopsPlan,
   SimulationResult,
   SiteSnapshot,
   StagedRemediationDraft,
+  SwitchingRunbook,
   Topology,
 } from '../domain/zeroenergy/types';
 import type {
+  AnalyzeN1ResilienceRequest,
   AuditLedgerResponse,
   BindJiraIssueRequest,
   BootstrapResponse,
   CleanupSiteRequest,
   CleanupSiteResponse,
   ComputeMinCutRequest,
+  EmergencyRemoveLockRequest,
   ExportTopologyRequest,
   ExportTopologyResponse,
+  GenerateSwitchingRunbookRequest,
+  GetReplayFrameRequest,
+  GetSiteHeadStatusRequest,
   JiraIssueLiveStatus,
   JiraSearchCandidate,
+  OperateUnlockedDeviceRequest,
   OptimizeSimopsRequest,
+  PerformShiftHandoverRequest,
   PersonalLockMutationRequest,
   RecordMeterEvidenceRequest,
+  ReplayFramePayload,
   ResolveDraftRequest,
   ResolverErrorPayload,
+  ReverifyPermitsForTopologyRequest,
+  SaveNodeLayoutRequest,
   SeedPresetRequest,
   SeedPresetResponse,
   SimulateSwitchRequest,
+  SiteHeadStatusResponse,
   SiteSummary,
   SiteViewPayload,
   ToggleBleedValveRequest,
@@ -172,7 +189,11 @@ export interface SafetyEngineDeps {
   getDistinctActiveLockCountForPermit: typeof getDistinctActiveLockCountForPermit;
   buildHall4Fixture: typeof buildHall4Fixture;
   buildProcess200Fixture: typeof buildProcess200Fixture;
-  presetPermitBlueprints: Record<'hall-4' | 'process-200', PresetPermitBlueprint[]>;
+  buildMicrogrid500Fixture?: typeof buildMicrogrid500Fixture;
+  analyzeN1Resilience?: typeof analyzeN1Resilience;
+  composeSwitchingRunbook?: typeof composeSwitchingRunbook;
+  presetPermitBlueprints: Record<'hall-4' | 'process-200', PresetPermitBlueprint[]> &
+    Partial<Record<PresetId, PresetPermitBlueprint[]>>;
 }
 
 export interface SafetyCommandServiceDeps {
@@ -203,6 +224,9 @@ const DEFAULT_ENGINE_DEPS: SafetyEngineDeps = {
   getDistinctActiveLockCountForPermit,
   buildHall4Fixture,
   buildProcess200Fixture,
+  buildMicrogrid500Fixture,
+  analyzeN1Resilience,
+  composeSwitchingRunbook,
   presetPermitBlueprints: PRESET_PERMIT_BLUEPRINTS,
 };
 
@@ -2573,6 +2597,44 @@ export class SafetyCommandService {
         value: { label: 'UNVERIFIED', type: 'moved' },
       },
     };
+  }
+
+  // --- Wave 0 Typed Stub Declarations for Moonshot RPC / Action Methods (Implemented in Wave 1B) ---
+
+  async getSiteHeadStatus(_req: GetSiteHeadStatusRequest): Promise<SiteHeadStatusResponse> {
+    throw new SafetyCommandError('INTERNAL_ERROR', 'getSiteHeadStatus pending Wave 1 implementation.');
+  }
+
+  async getReplayFrame(_req: GetReplayFrameRequest): Promise<ReplayFramePayload> {
+    throw new SafetyCommandError('INTERNAL_ERROR', 'getReplayFrame pending Wave 1 implementation.');
+  }
+
+  async analyzeN1Resilience(_req: AnalyzeN1ResilienceRequest): Promise<ResilienceReport> {
+    throw new SafetyCommandError('INTERNAL_ERROR', 'analyzeN1Resilience pending Wave 1 implementation.');
+  }
+
+  async generateSwitchingRunbook(_req: GenerateSwitchingRunbookRequest): Promise<SwitchingRunbook> {
+    throw new SafetyCommandError('INTERNAL_ERROR', 'generateSwitchingRunbook pending Wave 1 implementation.');
+  }
+
+  async operateUnlockedDevice(_req: OperateUnlockedDeviceRequest): Promise<SiteViewPayload> {
+    throw new SafetyCommandError('INTERNAL_ERROR', 'operateUnlockedDevice pending Wave 1 implementation.');
+  }
+
+  async saveNodeLayout(_req: SaveNodeLayoutRequest): Promise<SiteViewPayload> {
+    throw new SafetyCommandError('INTERNAL_ERROR', 'saveNodeLayout pending Wave 1 implementation.');
+  }
+
+  async reverifyPermitsForTopology(_req: ReverifyPermitsForTopologyRequest): Promise<SiteViewPayload> {
+    throw new SafetyCommandError('INTERNAL_ERROR', 'reverifyPermitsForTopology pending Wave 1 implementation.');
+  }
+
+  async performShiftHandover(_req: PerformShiftHandoverRequest): Promise<SiteViewPayload> {
+    throw new SafetyCommandError('INTERNAL_ERROR', 'performShiftHandover pending Wave 1 implementation.');
+  }
+
+  async emergencyRemoveLock(_req: EmergencyRemoveLockRequest): Promise<SiteViewPayload> {
+    throw new SafetyCommandError('INTERNAL_ERROR', 'emergencyRemoveLock pending Wave 1 implementation.');
   }
 }
 

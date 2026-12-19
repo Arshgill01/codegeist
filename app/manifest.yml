@@ -273,6 +273,8 @@ modules:
         - inspect-group-lockbox
         - optimize-simops-schedule
         - stage-isolation-remediation
+        - analyze-n1-resilience
+        - generate-switching-runbook
       skills:
         - zeroenergy-loto-skill
 
@@ -288,6 +290,8 @@ modules:
           - inspect-group-lockbox
           - optimize-simops-schedule
           - stage-isolation-remediation
+          - analyze-n1-resilience
+          - generate-switching-runbook
 
   rovo:mcp:
     - key: zeroenergy-mcp
@@ -299,6 +303,8 @@ modules:
         - inspect-group-lockbox
         - optimize-simops-schedule
         - stage-isolation-remediation
+        - analyze-n1-resilience
+        - generate-switching-runbook
 
   automation:actionProvider:
     - key: zeroenergy-automation-provider
@@ -307,6 +313,8 @@ modules:
         - compute-safe-isolation
         - simulate-switch-action
         - optimize-simops-schedule
+        - analyze-n1-resilience
+        - generate-switching-runbook
 
   action:
     - key: compute-safe-isolation
@@ -485,6 +493,10 @@ modules:
           type: string
           nullable: false
           description: Current SHA-256 tamper-evident audit ledger head hash.
+        snapshotRevision:
+          type: number
+          nullable: false
+          description: Authoritative site snapshot revision used for permit gate evaluation.
       outputContext:
         entityName: PermitGate
         outputType: OBJECT
@@ -594,6 +606,133 @@ modules:
           required: true
           description: Must be true to stage draft.
 
+    - key: analyze-n1-resilience
+      name: Analyze N-1 Fault Resilience & 2N SLA
+      function: ze-act-resilience
+      actionVerb: GET
+      description: Sweeps N-1 single-device faults across a facility to detect
+        single-point safety breaches, active permit exposure, and Tier III/IV 2N
+        load blackout risks.
+      inputs:
+        siteId:
+          title: Site ID
+          type: string
+          required: false
+          description: Facility site ID (defaults to active site).
+      outputs:
+        status:
+          type: string
+          nullable: false
+          description: Resilience sweep status (COMPLETE or INCOMPLETE).
+        criticalSpofDeviceIds:
+          type: string
+          nullable: false
+          description: Comma-separated device IDs whose single failure breaches active
+            permit isolation.
+        breachedPermitCount:
+          type: number
+          nullable: false
+          description: Count of distinct active permits exposed under any single-device
+            fault.
+        blackoutLoadIds:
+          type: string
+          nullable: false
+          description: Comma-separated critical load IDs experiencing 0N blackout or N-1
+            blackout risk.
+        worstWitnessPath:
+          type: string
+          nullable: false
+          description: Primary multi-hop witness path for the highest-severity N-1 breach.
+        tier2nStatus:
+          type: string
+          nullable: false
+          description: Concise Tier III/IV 2N redundancy summary across critical loads.
+        evaluatedFaultCount:
+          type: number
+          nullable: false
+          description: Total single-device fault scenarios evaluated across the topology.
+        snapshotRevision:
+          type: number
+          nullable: false
+          description: Authoritative site snapshot revision used for resilience analysis.
+      outputContext:
+        entityName: Resilience
+        outputType: OBJECT
+        outputDomain: zeroenergy
+      config:
+        resource: zeroenergy-ui
+      resolver:
+        function: zeroenergy-resolver
+
+    - key: generate-switching-runbook
+      name: Generate OSHA LOTO Switching Runbook
+      function: ze-act-runbook
+      actionVerb: GET
+      description: Compiles an ordered OSHA 1910.147 isolation and restoration
+        switching runbook with per-step intermediate safety proofs, bleed steps,
+        and Live-Dead-Live checks.
+      inputs:
+        siteId:
+          title: Site ID
+          type: string
+          required: false
+          description: Facility site ID (defaults to active site).
+        equipmentId:
+          title: Equipment ID
+          type: string
+          required: true
+          description: Target equipment node ID (e.g. P-201, P1, MV-LINE).
+        mode:
+          title: Runbook Mode
+          type: string
+          required: false
+          description: Optional sequence mode ISOLATE, RESTORE, or BOTH (defaults to BOTH).
+      outputs:
+        status:
+          type: string
+          nullable: false
+          description: Runbook verification verdict (PROVEN, CANNOT_PROVE, or
+            UNKNOWN_UNVERIFIED).
+        stepCount:
+          type: number
+          nullable: false
+          description: Total number of ordered switching, bleed, and verification steps.
+        orderedSteps:
+          type: string
+          nullable: false
+          description: Numbered summary of verified isolation and restoration steps in
+            execution order.
+        isolatorIds:
+          type: string
+          nullable: false
+          description: Comma-separated mandatory lockable isolation device IDs.
+        bleedDeviceIds:
+          type: string
+          nullable: false
+          description: Comma-separated bleed or discharge devices required before
+            verification.
+        requiredMeterIds:
+          type: string
+          nullable: false
+          description: Comma-separated zero-energy meter IDs required for verification.
+        blockingReason:
+          type: string
+          nullable: false
+          description: Deterministic blocking reason if intermediate step safety cannot
+            be proven.
+        snapshotRevision:
+          type: number
+          nullable: false
+          description: Authoritative site snapshot revision used to compile the runbook.
+      outputContext:
+        entityName: Runbook
+        outputType: OBJECT
+        outputDomain: zeroenergy
+      config:
+        resource: zeroenergy-ui
+      resolver:
+        function: zeroenergy-resolver
+
   function:
     - key: zeroenergy-resolver
       handler: index.resolverHandler
@@ -619,3 +758,7 @@ modules:
       handler: index.optimizeSimopsScheduleAction
     - key: ze-act-stage-draft
       handler: index.stageIsolationRemediationAction
+    - key: ze-act-resilience
+      handler: index.analyzeN1ResilienceAction
+    - key: ze-act-runbook
+      handler: index.generateSwitchingRunbookAction

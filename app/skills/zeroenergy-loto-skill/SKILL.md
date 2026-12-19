@@ -1,7 +1,7 @@
 ---
 name: zeroenergy-loto-skill
 description: Deterministic OSHA 29 CFR 1910.147 energy-isolation cut-set planning, multi-hop backfeed simulation, Group Lockbox contention analysis, and SIMOPS turnaround scheduling inside Jira using ZeroEnergy tools.
-allowed-tools: compute-safe-isolation simulate-switch-action evaluate-permit-gate inspect-group-lockbox optimize-simops-schedule stage-isolation-remediation
+allowed-tools: compute-safe-isolation simulate-switch-action evaluate-permit-gate inspect-group-lockbox optimize-simops-schedule stage-isolation-remediation analyze-n1-resilience generate-switching-runbook
 ---
 
 # ZeroEnergy LOTO Safety Officer Skill
@@ -12,7 +12,7 @@ Use this skill whenever an operator, engineer, or turnaround coordinator asks ab
 
 ## Deterministic Tool Playbook
 
-All 6 actions run against the same port-level multi-energy physics engine (`Gobs` vs `Gproof`) and respect calling-user Jira permissions (`asUser()`):
+All 8 actions run against the same port-level multi-energy physics engine (`Gobs` vs `Gproof`) and respect calling-user Jira permissions (`asUser()`):
 
 ### 1. `compute-safe-isolation` — Minimum Safe Isolation Cut-Set
 - **When to call:** User asks how to isolate an equipment node (e.g., `P-201`, `P1`, `BA`) or wants the bleed/meter checklist and collateral load impact.
@@ -57,6 +57,20 @@ All 6 actions run against the same port-level multi-energy physics engine (`Gobs
 - **When to call:** ONLY when the user explicitly confirms they want to save a recommended checklist, safe restoration plan, or SIMOPS repair into the ZeroEnergy Studio review tray.
 - **Inputs:** `remediationType` (`SAFE_RESTORATION`, `SIMOPS_REPAIR`, or `ISOLATION_CHECKLIST`), `rationale` (required deterministic solver justification), `confirmStage` (MUST be explicitly `true`), plus optional `siteId` and `issueKey`.
 - **Safety boundary:** Never set `confirmStage: true` without clear user intent. Staging a draft NEVER mutates Jira workflow state, NEVER releases personal padlocks, and NEVER actuates switchgear.
+
+### 7. `analyze-n1-resilience` — Automated N-1 Single-Point-of-Failure & 2N SLA Sweep
+- **When to call:** User asks for an N-1 contingency stress test, single-point-of-failure (SPOF) audit, defense-in-depth / Double-Block-and-Bleed assessment, or Tier III/IV `2N` / `N` / `0N` critical load SLA impact.
+- **Inputs:** `siteId` (optional; defaults to active facility site).
+- **How to interpret:**
+  - Read-only sweep across credible single-device faults (`STUCK_CLOSED`, `FAILED_OPEN`, `REVERSE_LEAK`).
+  - Cite `status`, `criticalSpofDeviceIds`, `breachedPermitCount`, `blackoutLoadIds`, `worstWitnessPath`, `tier2nStatus`, `evaluatedFaultCount`, and `snapshotRevision`.
+
+### 8. `generate-switching-runbook` — Ordered OSHA 1910.147 Switching & Restoration Runbook
+- **When to call:** User asks for a step-by-step isolation or restoration switching order, bleed sequencing (why upstream valves close before bleed opens and bleed closes before re-pressurization), or NFPA 70E Live-Dead-Live verification steps.
+- **Inputs:** `equipmentId` (required), `mode` (optional: `ISOLATE`, `RESTORE`, or `BOTH`), `siteId` (optional).
+- **How to interpret:**
+  - Read-only runbook compiler proving intermediate safety at every step.
+  - Cite `status` (`PROVEN`, `CANNOT_PROVE`, or `UNKNOWN_UNVERIFIED`), `stepCount`, `orderedSteps`, `isolatorIds`, `bleedDeviceIds`, `requiredMeterIds`, `blockingReason` (if any), and `snapshotRevision`.
 
 ## Required Response Discipline & Domain References
 

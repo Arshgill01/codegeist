@@ -2707,5 +2707,12 @@ export async function mockInvoke<M extends ResolverMethodName>(
       });
       return { ok: true, data: buildSiteViewPayload(rec) as ResolverMethodMap[M]['res'] };
     }
+
+    default:
+      return {
+        ok: false,
+        code: 'NOT_FOUND',
+        message: `Mock resolver method "${String(method)}" pending Wave 1/2 wiring.`,
+      };
   }
 }

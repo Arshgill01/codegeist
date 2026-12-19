@@ -4,18 +4,27 @@ import type {
   Hazard,
   Id,
   IsolationPlan,
+  LayoutCoord,
   LedgerVerificationResult,
+  LiveDeadLiveCheck,
   NormalPhase,
   PermitEvaluation,
+  PresetId,
   ReachabilityResult,
+  ReplayFrame,
+  ResilienceReport,
+  RunbookMode,
   ServiceGoal,
   SimopsPlan,
   SimulationResult,
   SiteSnapshot,
   StagedRemediationDraft,
   SwitchAction,
+  SwitchingRunbook,
   Topology,
 } from '../domain/zeroenergy/types';
+
+export type { PresetId };
 
 export interface CurrentUserInfo {
   accountId: string;
@@ -58,6 +67,18 @@ export interface JiraIssueLiveStatus {
   errorCode?: 'NOT_FOUND' | 'FORBIDDEN';
 }
 
+export interface DriftAlertSummary {
+  eventSequence: number;
+  eventHash: string;
+  issueKey: string;
+  permitId?: Id;
+  equipmentId?: Id;
+  jiraStatusName?: string;
+  effectiveState?: string;
+  summary: string;
+  detectedAt: string;
+}
+
 export interface SiteViewPayload {
   snapshot: SiteSnapshot;
   observedReachability: ReachabilityResult;
@@ -69,6 +90,7 @@ export interface SiteViewPayload {
   stagedDrafts: StagedRemediationDraft[];
   headEventHash: string;
   eventCount: number;
+  activeDriftAlerts?: DriftAlertSummary[];
 }
 
 export interface BootstrapResponse {
@@ -93,7 +115,7 @@ export interface JiraSearchCandidate {
 }
 
 export interface SeedPresetRequest {
-  presetId: 'hall-4' | 'process-200';
+  presetId: PresetId;
   projectKey: string;
   issueTypeId?: string;
 }
@@ -162,6 +184,7 @@ export interface RecordMeterEvidenceRequest {
   meterId: Id;
   reading: string;
   instrumentId: string;
+  liveDeadLiveCheck?: LiveDeadLiveCheck;
   expectedStamp: string;
   commandId: Id;
 }
@@ -221,6 +244,93 @@ export interface ResolveDraftRequest {
   commandId: Id;
 }
 
+// --- Wave 0 Frozen Moonshot RPC Contracts ---
+
+export interface GetSiteHeadStatusRequest {
+  siteId: Id;
+}
+
+export interface SiteHeadStatusResponse {
+  siteId: Id;
+  stamp: string;
+  revision: number;
+  headEventHash: string;
+  topologyHash: string;
+}
+
+export interface GetReplayFrameRequest {
+  siteId: Id;
+  sequence: number;
+}
+
+export interface ReplayFramePayload extends ReplayFrame {
+  liveJiraIssues: Record<string, JiraIssueLiveStatus>;
+  stagedDrafts: StagedRemediationDraft[];
+  headEventHash: string;
+  eventCount: number;
+  activeDriftAlerts?: DriftAlertSummary[];
+}
+
+export interface AnalyzeN1ResilienceRequest {
+  siteId: Id;
+  includeDeviceIds?: Id[];
+}
+
+export interface GenerateSwitchingRunbookRequest {
+  siteId: Id;
+  targetNodeId: Id;
+  mode?: RunbookMode;
+  permitId?: Id;
+}
+
+export interface OperateUnlockedDeviceRequest {
+  siteId: Id;
+  deviceId: Id;
+  desiredPosition: 'OPEN' | 'CLOSED';
+  expectedStamp: string;
+  commandId: Id;
+}
+
+export interface SaveNodeLayoutRequest {
+  siteId: Id;
+  nodeLayouts: Record<Id, LayoutCoord>;
+  zoneBounds?: Record<Id, { x: number; y: number; width: number; height: number }>;
+  expectedStamp: string;
+  commandId: Id;
+}
+
+export interface ReverifyPermitsForTopologyRequest {
+  siteId: Id;
+  permitIds?: Id[];
+  rationale?: string;
+  expectedStamp: string;
+  commandId: Id;
+}
+
+export interface PerformShiftHandoverRequest {
+  siteId: Id;
+  permitId: Id;
+  incomingAccountId: Id;
+  incomingDisplayName: string;
+  incomingLockSerial?: string;
+  handoverNotes: string;
+  deviceIds?: Id[];
+  expectedStamp: string;
+  commandId: Id;
+}
+
+export interface EmergencyRemoveLockRequest {
+  siteId: Id;
+  permitId: Id;
+  personalLockId: Id;
+  verifiedOffSite: boolean;
+  contactAttemptLog: string;
+  returnToWorkNotificationHold: boolean;
+  witnessName: string;
+  expectedStamp: string;
+  commandId: Id;
+}
+
 export interface ResolverErrorPayload {
   ok: false;
   code:
@@ -261,7 +371,27 @@ export const RESOLVER_METHODS = {
   dismissOrApplyDraft: 'dismissOrApplyDraft',
 } as const;
 
-export type ResolverMethodName = (typeof RESOLVER_METHODS)[keyof typeof RESOLVER_METHODS];
+export const MOONSHOT_RESOLVER_METHODS = {
+  getSiteHeadStatus: 'getSiteHeadStatus',
+  getReplayFrame: 'getReplayFrame',
+  analyzeN1Resilience: 'analyzeN1Resilience',
+  generateSwitchingRunbook: 'generateSwitchingRunbook',
+  operateUnlockedDevice: 'operateUnlockedDevice',
+  saveNodeLayout: 'saveNodeLayout',
+  reverifyPermitsForTopology: 'reverifyPermitsForTopology',
+  performShiftHandover: 'performShiftHandover',
+  emergencyRemoveLock: 'emergencyRemoveLock',
+} as const;
+
+export const ALL_RESOLVER_METHODS = {
+  ...RESOLVER_METHODS,
+  ...MOONSHOT_RESOLVER_METHODS,
+} as const;
+
+export type CoreResolverMethodName = (typeof RESOLVER_METHODS)[keyof typeof RESOLVER_METHODS];
+export type MoonshotResolverMethodName =
+  (typeof MOONSHOT_RESOLVER_METHODS)[keyof typeof MOONSHOT_RESOLVER_METHODS];
+export type ResolverMethodName = keyof ResolverMethodMap;
 
 export interface ResolverMethodMap {
   getBootstrap: { req: { projectKey?: string; issueKey?: string; siteId?: Id }; res: BootstrapResponse };
@@ -283,4 +413,13 @@ export interface ResolverMethodMap {
   exportTopology: { req: ExportTopologyRequest; res: ExportTopologyResponse };
   getAuditLedger: { req: { siteId: Id }; res: AuditLedgerResponse };
   dismissOrApplyDraft: { req: ResolveDraftRequest; res: SiteViewPayload };
+  getSiteHeadStatus: { req: GetSiteHeadStatusRequest; res: SiteHeadStatusResponse };
+  getReplayFrame: { req: GetReplayFrameRequest; res: ReplayFramePayload };
+  analyzeN1Resilience: { req: AnalyzeN1ResilienceRequest; res: ResilienceReport };
+  generateSwitchingRunbook: { req: GenerateSwitchingRunbookRequest; res: SwitchingRunbook };
+  operateUnlockedDevice: { req: OperateUnlockedDeviceRequest; res: SiteViewPayload };
+  saveNodeLayout: { req: SaveNodeLayoutRequest; res: SiteViewPayload };
+  reverifyPermitsForTopology: { req: ReverifyPermitsForTopologyRequest; res: SiteViewPayload };
+  performShiftHandover: { req: PerformShiftHandoverRequest; res: SiteViewPayload };
+  emergencyRemoveLock: { req: EmergencyRemoveLockRequest; res: SiteViewPayload };
 }
