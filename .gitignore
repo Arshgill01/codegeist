@@ -24,6 +24,7 @@ npm-debug.log*
 pnpm-debug.log*
 .cache/
 .turbo/
+research-logs/
 
 # OS & editor files
 .DS_Store
