@@ -13,23 +13,27 @@ export interface IssueContextLozengeView {
 
 /**
  * Matches backend SafetyCommandService.resolveIssueContextStatus 1-to-1 (canonical 5-tier precedence):
- * 1. BACKFEED_BLOCKED / backfeedCount > 0 -> Crimson BACKFEED HAZARD ('removed')
+ * 1. BACKFEED_BLOCKED || (permit.phase !== 'DRAFT' && permit.phase !== 'RESTORED' && backfeedCount > 0) -> Crimson BACKFEED HAZARD ('removed')
  * 2. zeroEnergyVerified && effectiveLockCount >= 2 -> Purple SHARED LOCK (N) ('new')
  * 3. zeroEnergyVerified -> Emerald ZERO ENERGY ✓ ('success')
- * 4. !ev || !topology.verified || UNKNOWN_UNVERIFIED || (ISOLATION_LOCKED && missingIsolators.length === 0) -> Amber UNVERIFIED ('moved')
- * 5. Default (DRAFT, CLEARANCE_REQUESTED, or missingIsolators.length > 0) -> Blue ISOLATING ('inprogress')
+ * 4. !ev || !topology.verified || UNKNOWN_UNVERIFIED || (ISOLATION_LOCKED && missingIsolationLocks.length === 0) -> Amber UNVERIFIED ('moved')
+ * 5. Default (DRAFT, CLEARANCE_REQUESTED, or missing isolation locks) -> Blue ISOLATING ('inprogress')
  */
 export function resolveFrontendIssueContextLozenge(
   site: SiteViewPayload,
   permit: Permit,
 ): IssueContextLozengeView {
   const ev = site.permitEvaluations[permit.id];
+  const isProtectedPhase = permit.phase !== 'DRAFT' && permit.phase !== 'RESTORED';
 
-  if ((ev?.backfeedCount ?? 0) > 0 || ev?.effectiveState === 'BACKFEED_BLOCKED') {
+  if (
+    ev?.effectiveState === 'BACKFEED_BLOCKED' ||
+    (isProtectedPhase && (ev?.backfeedCount ?? 0) > 0)
+  ) {
     return { label: 'BACKFEED HAZARD', tone: 'removed' };
   }
 
-  if (!ev || !site.snapshot.topology.verified || ev.effectiveState === 'UNKNOWN_UNVERIFIED') {
+  if (!ev) {
     return { label: 'UNVERIFIED', tone: 'moved' };
   }
 
@@ -56,7 +60,12 @@ export function resolveFrontendIssueContextLozenge(
     return { label: 'ZERO ENERGY ✓', tone: 'success' };
   }
 
-  if (ev.effectiveState === 'ISOLATION_LOCKED' && ev.missingIsolators.length === 0) {
+  const missingIsolationLocks = ev.missingIsolators.filter((r) => r.purpose === 'ISOLATE');
+  if (
+    !site.snapshot.topology.verified ||
+    ev.effectiveState === 'UNKNOWN_UNVERIFIED' ||
+    (ev.effectiveState === 'ISOLATION_LOCKED' && missingIsolationLocks.length === 0)
+  ) {
     return { label: 'UNVERIFIED', tone: 'moved' };
   }
 

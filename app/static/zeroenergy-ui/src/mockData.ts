@@ -2,21 +2,31 @@ import type {
   AuditEventBody,
   AuditEventRecord,
   AuditEventType,
+  DeviceFaultImpact,
   DeviceLockSummary,
+  EmergencyLockRemovalRecord,
+  FaultResilienceClassification,
   Id,
   IsolationPlan,
   LedgerVerificationResult,
+  LoadRedundancyTier,
+  LoadSlaStatus,
   NormalPhase,
   Permit,
   PermitEvaluation,
   PortRef,
   ReachabilityResult,
+  ReplayFrameDelta,
+  ResilienceReport,
+  RunbookStep,
+  ShiftHandoverRecord,
   SimopsAllocation,
   SimopsConflict,
   SimopsPlan,
   SimulationResult,
   SiteSnapshot,
   StagedRemediationDraft,
+  SwitchingRunbook,
   Topology,
   TopologyEdge,
   TopologyNode,
@@ -28,10 +38,12 @@ import type {
   ExportTopologyResponse,
   JiraIssueLiveStatus,
   JiraSearchCandidate,
+  ReplayFramePayload,
   ResolverMethodMap,
   ResolverMethodName,
   ResolverResponse,
   SeedPresetResponse,
+  SiteHeadStatusResponse,
   SiteSummary,
   SiteViewPayload,
 } from '../../../src/handlers/resolverContract';
@@ -684,6 +696,7 @@ interface MockSiteRecord {
   stagedDrafts: StagedRemediationDraft[];
   events: AuditEventRecord[];
   simopsCommitted: boolean;
+  snapshotsBySequence?: Record<number, SiteSnapshot>;
 }
 
 const mockStore: {
@@ -741,6 +754,10 @@ async function appendAuditEvent(
     body,
   };
   rec.events.push(record);
+  if (!rec.snapshotsBySequence) {
+    rec.snapshotsBySequence = {};
+  }
+  rec.snapshotsBySequence[sequence] = structuredClone(rec.snapshot);
   return record;
 }
 
@@ -1171,10 +1188,300 @@ async function createProcess200Record(): Promise<MockSiteRecord> {
   return rec;
 }
 
+function makeMicrogrid500Topology(): Topology {
+  const AC = 'ELECTRICAL_480V' as const;
+  const DC = 'ELECTRICAL_DC' as const;
+  const nodes: TopologyNode[] = [
+    // Zone 1: Z-GRID (5 nodes)
+    { id: 'GRID-13K', label: '13.8kV Utility Grid Feeder', ratedLabel: '13.8kV 3~', kind: 'UTILITY_FEED', zoneIds: ['Z-GRID'], ports: [{ id: 'e', carrier: AC }], transfers: [], sourcePorts: ['e'], criticality: 0, layout: { x: 85, y: 110 } },
+    { id: 'DS-13K', label: '13.8kV Visible Air-Gap Disconnect', ratedLabel: '13.8kV DISC', kind: 'DISCONNECT', zoneIds: ['Z-GRID'], ports: [{ id: 'i', carrier: AC }, { id: 'o', carrier: AC }], transfers: [{ id: 't-ds13k', from: 'i', to: 'o', direction: 'BOTH', kind: 'SWITCH' }], device: { lockable: true, isolationPosition: 'OPEN', approvedIsolationDevice: true, procedureId: 'LOTO-DS-13K' }, sourcePorts: [], criticality: 0, layout: { x: 230, y: 110 } },
+    { id: 'CB-13K', label: '13.8kV Main Vacuum Breaker', ratedLabel: '13.8kV 1200A', kind: 'BREAKER', zoneIds: ['Z-GRID'], ports: [{ id: 'i', carrier: AC }, { id: 'o', carrier: AC }], transfers: [{ id: 't-cb13k', from: 'i', to: 'o', direction: 'BOTH', kind: 'SWITCH' }], device: { lockable: true, isolationPosition: 'OPEN', approvedIsolationDevice: true, procedureId: 'LOTO-CB-13K' }, sourcePorts: [], criticality: 0, layout: { x: 230, y: 245 } },
+    { id: 'MV-LINE', label: '13.8kV Distribution Line Bus', ratedLabel: '13.8kV BUS', kind: 'BUS', zoneIds: ['Z-GRID'], ports: [{ id: 'e', carrier: AC }], transfers: [], sourcePorts: [], criticality: 1, layout: { x: 230, y: 390 } },
+    { id: 'M-13K', label: '13.8kV HV Phasing Voltmeter', ratedLabel: '13.8kV MTR', kind: 'METER_POINT', zoneIds: ['Z-GRID'], ports: [{ id: 'm', carrier: AC }], transfers: [], sourcePorts: [], criticality: 0, layout: { x: 95, y: 390 } },
+    // Zone 2: Z-XFMR (7 nodes)
+    { id: 'XFMR-1', label: '2.5MVA Step-Up Transformer', ratedLabel: '480V↔13.8kV', kind: 'TRANSFORMER', zoneIds: ['Z-XFMR'], ports: [{ id: 'mv', carrier: AC }, { id: 'lv', carrier: AC }], transfers: [{ id: 't-xfmr1', from: 'mv', to: 'lv', direction: 'BOTH', kind: 'CONVERT' }], sourcePorts: [], criticality: 1, layout: { x: 470, y: 155 } },
+    { id: 'CB-BESS', label: '480V BESS Tie Breaker', ratedLabel: '480V TIE', kind: 'TIE_BREAKER', zoneIds: ['Z-XFMR'], ports: [{ id: 'i', carrier: AC }, { id: 'o', carrier: AC }], transfers: [{ id: 't-cbbess', from: 'i', to: 'o', direction: 'BOTH', kind: 'SWITCH' }], device: { lockable: true, isolationPosition: 'OPEN', approvedIsolationDevice: true, procedureId: 'LOTO-CB-BESS' }, sourcePorts: [], criticality: 0, layout: { x: 685, y: 155 } },
+    { id: 'BUS-480', label: '480V Microgrid Main Bus', ratedLabel: '480V BUS', kind: 'BUS', zoneIds: ['Z-XFMR'], ports: [{ id: 'e', carrier: AC }], transfers: [], sourcePorts: [], criticality: 1, layout: { x: 685, y: 295 } },
+    { id: 'M-480', label: '480V Bus Voltmeter', ratedLabel: '480V MTR', kind: 'METER_POINT', zoneIds: ['Z-XFMR'], ports: [{ id: 'm', carrier: AC }], transfers: [], sourcePorts: [], criticality: 0, layout: { x: 520, y: 315 } },
+    { id: 'CB-LOAD', label: '480V Protection Rack Feeder A', ratedLabel: '480V CB', kind: 'BREAKER', zoneIds: ['Z-XFMR'], ports: [{ id: 'i', carrier: AC }, { id: 'o', carrier: AC }], transfers: [{ id: 't-cbload', from: 'i', to: 'o', direction: 'BOTH', kind: 'SWITCH' }], device: { lockable: true, isolationPosition: 'OPEN', approvedIsolationDevice: true, procedureId: 'LOTO-CB-LOAD' }, sourcePorts: [], criticality: 0, layout: { x: 705, y: 430 } },
+    { id: 'CB-AUX', label: '480V Station Aux Feeder B', ratedLabel: '480V AUX CB', kind: 'BREAKER', zoneIds: ['Z-XFMR'], ports: [{ id: 'i', carrier: AC }, { id: 'o', carrier: AC }], transfers: [{ id: 't-cbaux', from: 'i', to: 'o', direction: 'BOTH', kind: 'SWITCH' }], device: { lockable: true, isolationPosition: 'OPEN', approvedIsolationDevice: true, procedureId: 'LOTO-CB-AUX' }, sourcePorts: [], criticality: 0, layout: { x: 465, y: 515 } },
+    { id: 'CRIT-LOAD', label: 'Substation SCADA & Protection Rack', ratedLabel: '480V 2N RACK', kind: 'RACK_LOAD', zoneIds: ['Z-XFMR'], ports: [{ id: 'a', carrier: AC }, { id: 'b', carrier: AC }], transfers: [], sourcePorts: [], criticality: 10, layout: { x: 595, y: 515 } },
+    // Zone 3: Z-BESS (10 nodes)
+    { id: 'BESS-DC', label: '800V DC Lithium BESS Bank', ratedLabel: '800V DC BESS', kind: 'GENERATOR', zoneIds: ['Z-BESS'], ports: [{ id: 'dc', carrier: DC }], transfers: [], sourcePorts: ['dc'], criticality: 0, layout: { x: 1110, y: 110 } },
+    { id: 'INV-1', label: 'BESS Bidirectional Inverter', ratedLabel: '800V DC→480V', kind: 'UPS', zoneIds: ['Z-BESS'], ports: [{ id: 'dc', carrier: DC }, { id: 'ac', carrier: AC }], transfers: [{ id: 't-inv1', from: 'dc', to: 'ac', direction: 'BOTH', kind: 'CONVERT' }], sourcePorts: [], criticality: 0, layout: { x: 935, y: 110 } },
+    { id: 'CB-PV', label: '480V Solar PV AC Breaker', ratedLabel: '480V PV CB', kind: 'BREAKER', zoneIds: ['Z-BESS'], ports: [{ id: 'i', carrier: AC }, { id: 'o', carrier: AC }], transfers: [{ id: 't-cbpv', from: 'i', to: 'o', direction: 'BOTH', kind: 'SWITCH' }], device: { lockable: true, isolationPosition: 'OPEN', approvedIsolationDevice: true, procedureId: 'LOTO-CB-PV' }, sourcePorts: [], criticality: 0, layout: { x: 845, y: 290 } },
+    { id: 'PV-INV', label: 'Solar PV Inverter & DC-Link', ratedLabel: '800V DC→480V', kind: 'UPS', zoneIds: ['Z-BESS'], ports: [{ id: 'dc', carrier: DC }, { id: 'ac', carrier: AC }], transfers: [{ id: 't-pvinv', from: 'dc', to: 'ac', direction: 'BOTH', kind: 'CONVERT' }], sourcePorts: [], criticality: 1, layout: { x: 965, y: 290 } },
+    { id: 'PLC-ESTOP', label: 'PLC Emergency Stop Control Relay', ratedLabel: 'PLC E-STOP', kind: 'DISCONNECT', zoneIds: ['Z-BESS'], ports: [{ id: 'i', carrier: DC }, { id: 'o', carrier: DC }], transfers: [{ id: 't-plc', from: 'i', to: 'o', direction: 'BOTH', kind: 'SWITCH' }], device: { lockable: false, isolationPosition: 'OPEN', approvedIsolationDevice: false, procedureId: 'CTRL-ESTOP' }, sourcePorts: [], criticality: 0, layout: { x: 1110, y: 240 } },
+    { id: 'DC-PV', label: '800V DC PV Array Disconnect', ratedLabel: '800V DC DISC', kind: 'DISCONNECT', zoneIds: ['Z-BESS'], ports: [{ id: 'i', carrier: DC }, { id: 'o', carrier: DC }], transfers: [{ id: 't-dcpv', from: 'i', to: 'o', direction: 'BOTH', kind: 'SWITCH' }], device: { lockable: true, isolationPosition: 'OPEN', approvedIsolationDevice: true, procedureId: 'LOTO-DC-PV' }, sourcePorts: [], criticality: 0, layout: { x: 1110, y: 375 } },
+    { id: 'GEN-PV', label: '800V DC Solar PV Array', ratedLabel: '800V DC PV', kind: 'GENERATOR', zoneIds: ['Z-BESS'], ports: [{ id: 'dc', carrier: DC }], transfers: [], sourcePorts: ['dc'], criticality: 0, layout: { x: 1110, y: 515 } },
+    { id: 'CAP-DC', label: '800V DC-Link Capacitor Bank', ratedLabel: '800.0 V', kind: 'ACCUMULATOR', zoneIds: ['Z-BESS'], ports: [{ id: 'dc', carrier: DC }], transfers: [], sourcePorts: [], criticality: 0, layout: { x: 965, y: 440 } },
+    { id: 'GND-DC', label: '800V DC Capacitor Discharge Switch', ratedLabel: '800V DC GND', kind: 'BLEED_VALVE', zoneIds: ['Z-BESS'], ports: [{ id: 'i', carrier: DC }, { id: 'o', carrier: DC }], transfers: [{ id: 't-gnddc', from: 'i', to: 'o', direction: 'FORWARD', kind: 'SWITCH' }], device: { lockable: false, isolationPosition: 'OPEN', approvedIsolationDevice: false, procedureId: 'VENT-CAP-DC' }, sourcePorts: [], criticality: 0, layout: { x: 845, y: 540 } },
+    { id: 'M-DC', label: '800V DC Bus Voltmeter', ratedLabel: '800V DC MTR', kind: 'METER_POINT', zoneIds: ['Z-BESS'], ports: [{ id: 'm', carrier: DC }], transfers: [], sourcePorts: [], criticality: 0, layout: { x: 845, y: 415 } },
+  ];
+
+  const edges: TopologyEdge[] = [
+    { id: 'E1', from: { nodeId: 'GRID-13K', portId: 'e' }, to: { nodeId: 'DS-13K', portId: 'i' }, carrier: AC, direction: 'FORWARD', type: AC },
+    { id: 'E2', from: { nodeId: 'DS-13K', portId: 'o' }, to: { nodeId: 'CB-13K', portId: 'i' }, carrier: AC, direction: 'FORWARD', type: AC },
+    { id: 'E3', from: { nodeId: 'CB-13K', portId: 'o' }, to: { nodeId: 'MV-LINE', portId: 'e' }, carrier: AC, direction: 'FORWARD', type: AC },
+    { id: 'E4', from: { nodeId: 'MV-LINE', portId: 'e' }, to: { nodeId: 'M-13K', portId: 'm' }, carrier: AC, direction: 'FORWARD', type: AC },
+    { id: 'E5', from: { nodeId: 'XFMR-1', portId: 'mv' }, to: { nodeId: 'MV-LINE', portId: 'e' }, carrier: AC, direction: 'BOTH', type: AC },
+    { id: 'E6', from: { nodeId: 'CB-BESS', portId: 'o' }, to: { nodeId: 'XFMR-1', portId: 'lv' }, carrier: AC, direction: 'BOTH', type: AC },
+    { id: 'E7', from: { nodeId: 'INV-1', portId: 'ac' }, to: { nodeId: 'CB-BESS', portId: 'i' }, carrier: AC, direction: 'BOTH', type: AC },
+    { id: 'E8', from: { nodeId: 'INV-1', portId: 'ac' }, to: { nodeId: 'BUS-480', portId: 'e' }, carrier: AC, direction: 'BOTH', type: AC },
+    { id: 'E9', from: { nodeId: 'BUS-480', portId: 'e' }, to: { nodeId: 'M-480', portId: 'm' }, carrier: AC, direction: 'FORWARD', type: AC },
+    { id: 'E10', from: { nodeId: 'BUS-480', portId: 'e' }, to: { nodeId: 'CB-LOAD', portId: 'i' }, carrier: AC, direction: 'FORWARD', type: AC },
+    { id: 'E11', from: { nodeId: 'CB-LOAD', portId: 'o' }, to: { nodeId: 'CRIT-LOAD', portId: 'a' }, carrier: AC, direction: 'FORWARD', type: AC },
+    { id: 'E12', from: { nodeId: 'GRID-13K', portId: 'e' }, to: { nodeId: 'CB-AUX', portId: 'i' }, carrier: AC, direction: 'FORWARD', type: AC },
+    { id: 'E13', from: { nodeId: 'CB-AUX', portId: 'o' }, to: { nodeId: 'CRIT-LOAD', portId: 'b' }, carrier: AC, direction: 'FORWARD', type: AC },
+    { id: 'E14', from: { nodeId: 'BESS-DC', portId: 'dc' }, to: { nodeId: 'INV-1', portId: 'dc' }, carrier: DC, direction: 'BOTH', type: DC },
+    { id: 'E15', from: { nodeId: 'BUS-480', portId: 'e' }, to: { nodeId: 'CB-PV', portId: 'i' }, carrier: AC, direction: 'BOTH', type: AC },
+    { id: 'E16', from: { nodeId: 'CB-PV', portId: 'o' }, to: { nodeId: 'PV-INV', portId: 'ac' }, carrier: AC, direction: 'BOTH', type: AC },
+    { id: 'E17', from: { nodeId: 'GEN-PV', portId: 'dc' }, to: { nodeId: 'DC-PV', portId: 'i' }, carrier: DC, direction: 'FORWARD', type: DC },
+    { id: 'E18', from: { nodeId: 'DC-PV', portId: 'o' }, to: { nodeId: 'PLC-ESTOP', portId: 'i' }, carrier: DC, direction: 'BOTH', type: DC },
+    { id: 'E19', from: { nodeId: 'PLC-ESTOP', portId: 'o' }, to: { nodeId: 'PV-INV', portId: 'dc' }, carrier: DC, direction: 'BOTH', type: DC },
+    { id: 'E20', from: { nodeId: 'CAP-DC', portId: 'dc' }, to: { nodeId: 'PV-INV', portId: 'dc' }, carrier: DC, direction: 'BOTH', type: 'STORED_RESIDUAL' },
+    { id: 'E21', from: { nodeId: 'CAP-DC', portId: 'dc' }, to: { nodeId: 'GND-DC', portId: 'i' }, carrier: DC, direction: 'FORWARD', type: DC },
+  ];
+
+  return {
+    schemaVersion: 1,
+    id: 'microgrid-500',
+    name: 'Substation 500 — Microgrid BESS & Solar PV Tie',
+    revision: 1,
+    verified: true,
+    nodes,
+    edges,
+    zones: [
+      { id: 'Z-GRID', label: '13.8kV Utility Grid Yard', adjacentZoneIds: ['Z-XFMR'], bounds: { x: 20, y: 30, width: 325, height: 550 } },
+      { id: 'Z-XFMR', label: 'Transformer & 480V Switchyard', adjacentZoneIds: ['Z-GRID', 'Z-BESS'], bounds: { x: 375, y: 30, width: 380, height: 550 } },
+      { id: 'Z-BESS', label: '800V DC BESS & Solar PV Yard', adjacentZoneIds: ['Z-XFMR'], bounds: { x: 785, y: 30, width: 375, height: 550 } },
+    ],
+    residuals: [
+      {
+        id: 'CAP-DC',
+        label: '800V DC-Link Capacitor Bank',
+        reservoir: { nodeId: 'CAP-DC', portId: 'dc' },
+        exposedPorts: [{ nodeId: 'PV-INV', portId: 'dc' }],
+        bleedDeviceIds: ['GND-DC'],
+        meterIds: ['M-DC'],
+        nominalReading: '800.0',
+        unit: 'V',
+        dischargeProcedureId: 'VENT-CAP-DC',
+        reaccumulationPossible: true,
+      },
+    ],
+    meters: [
+      { id: 'M-13K', nodeId: 'M-13K', label: '13.8kV HV Phasing Voltmeter', unit: 'V', precision: 1, covers: [{ nodeId: 'MV-LINE', portId: 'e' }], maximumAgeSeconds: 3600, procedureId: 'MTR-M-13K' },
+      { id: 'M-480', nodeId: 'M-480', label: '480V Bus Voltmeter', unit: 'V', precision: 1, covers: [{ nodeId: 'BUS-480', portId: 'e' }, { nodeId: 'PV-INV', portId: 'ac' }], maximumAgeSeconds: 3600, procedureId: 'MTR-M-480' },
+      { id: 'M-DC', nodeId: 'M-DC', label: '800V DC Bus Voltmeter', unit: 'V', precision: 1, covers: [{ nodeId: 'PV-INV', portId: 'dc' }, { nodeId: 'CAP-DC', portId: 'dc' }, { nodeId: 'INV-1', portId: 'dc' }], maximumAgeSeconds: 3600, procedureId: 'MTR-M-DC' },
+    ],
+  };
+}
+
+async function createMicrogrid500Record(): Promise<MockSiteRecord> {
+  const topology = makeMicrogrid500Topology();
+  const topologyHash = await sha256HexBrowser(canonicalJsonBrowser(topology));
+  const nowIso = '2026-12-18T08:15:00.000Z';
+
+  const snapshot: SiteSnapshot = {
+    siteId: 'microgrid-500',
+    projectKey: 'MG',
+    isExample: true,
+    revision: 3,
+    stamp: 'stamp-microgrid500-r3',
+    topologyHash,
+    topology,
+    turnaroundAnchorIso: '2026-12-18T00:00:00.000Z',
+    observations: {
+      'DS-13K': { deviceId: 'DS-13K', position: 'CLOSED', fault: 'NONE', observedAt: nowIso, observedBy: 'user-alice', revision: 1 },
+      'CB-13K': { deviceId: 'CB-13K', position: 'LOCKED_OPEN', fault: 'NONE', observedAt: nowIso, observedBy: 'user-alice', revision: 1 },
+      'CB-BESS': { deviceId: 'CB-BESS', position: 'LOCKED_OPEN', fault: 'NONE', observedAt: nowIso, observedBy: 'user-alice', revision: 1 },
+      'CB-LOAD': { deviceId: 'CB-LOAD', position: 'CLOSED', fault: 'NONE', observedAt: nowIso, observedBy: 'user-alice', revision: 1 },
+      'CB-AUX': { deviceId: 'CB-AUX', position: 'OPEN', fault: 'NONE', observedAt: nowIso, observedBy: 'user-alice', revision: 1 },
+      'CB-PV': { deviceId: 'CB-PV', position: 'LOCKED_OPEN', fault: 'NONE', observedAt: nowIso, observedBy: CURRENT_USER.accountId, revision: 1 },
+      'PLC-ESTOP': { deviceId: 'PLC-ESTOP', position: 'OPEN', fault: 'NONE', observedAt: nowIso, observedBy: CURRENT_USER.accountId, revision: 1 },
+      'DC-PV': { deviceId: 'DC-PV', position: 'LOCKED_OPEN', fault: 'NONE', observedAt: nowIso, observedBy: CURRENT_USER.accountId, revision: 1 },
+      'GND-DC': { deviceId: 'GND-DC', position: 'CLOSED', fault: 'NONE', observedAt: nowIso, observedBy: CURRENT_USER.accountId, revision: 1 },
+    },
+    residuals: {
+      'CAP-DC': { residualId: 'CAP-DC', energizedLatch: true, dischargeEpoch: 1 },
+    },
+    meters: {
+      'M-13K': [
+        {
+          id: 'ev-m13k-1',
+          permitId: 'MG-301',
+          meterId: 'M-13K',
+          reading: '0.0',
+          unit: 'V',
+          measuredAt: nowIso,
+          verifiedBy: 'user-alice',
+          verifiedByName: 'Alice Chen',
+          instrumentId: 'HV-PHASER-1',
+          procedureId: 'MTR-M-13K',
+          isolationEpoch: 1,
+          topologyHash,
+          validUntil: '2026-12-19T08:15:00.000Z',
+          liveDeadLiveCheck: {
+            knownLiveSourceLabel: '13.8kV Substation Reference Bus',
+            preTestLiveReading: '13800.0',
+            targetDeadReading: '0.0',
+            postTestLiveReading: '13800.0',
+            unit: 'V',
+            verifiedAt: nowIso,
+          },
+        },
+      ],
+      'M-480': [],
+      'M-DC': [],
+    },
+    permits: {
+      'MG-301': {
+        id: 'MG-301',
+        jiraIssueId: '30301',
+        issueKey: 'MG-301',
+        summary: '[ZeroEnergy Example] 13.8kV Distribution Line Insulator Replacement',
+        isExample: true,
+        phase: 'WORK_ACTIVE',
+        holds: [],
+        scope: {
+          targetNodeId: 'MV-LINE',
+          protectedPorts: [{ nodeId: 'MV-LINE', portId: 'e' }],
+          mandatoryDeviceIds: ['CB-13K', 'CB-BESS'],
+          requiredMeterIds: ['M-13K'],
+          residualIds: [],
+          zoneIds: ['Z-GRID'],
+          hazards: ['LIVE_ELECTRICAL'],
+          procedureId: 'WORK-MG-301',
+        },
+        schedule: { durationMinutes: 120, releaseMinute: 480, deadlineMinute: 720, proposedStart: 480, fixedStart: 480, prerequisites: [] },
+        coordinatorId: 'user-alice',
+        authorizedWorkerIds: ['user-alice'],
+        isolationRequirements: [
+          { deviceId: 'CB-13K', requiredPosition: 'OPEN', purpose: 'ISOLATE' },
+          { deviceId: 'CB-BESS', requiredPosition: 'OPEN', purpose: 'ISOLATE' },
+        ],
+        topologyHash,
+        isolationEpoch: 1,
+        revision: 1,
+      },
+      'MG-302': {
+        id: 'MG-302',
+        jiraIssueId: '30302',
+        issueKey: 'MG-302',
+        summary: '[ZeroEnergy Example] Solar PV Inverter 800V DC-Link Capacitor PM',
+        isExample: true,
+        phase: 'ISOLATION_LOCKED',
+        holds: [],
+        scope: {
+          targetNodeId: 'PV-INV',
+          protectedPorts: [{ nodeId: 'PV-INV', portId: 'dc' }, { nodeId: 'PV-INV', portId: 'ac' }],
+          mandatoryDeviceIds: ['CB-PV', 'DC-PV'],
+          requiredMeterIds: ['M-480', 'M-DC'],
+          residualIds: ['CAP-DC'],
+          zoneIds: ['Z-BESS'],
+          hazards: ['LIVE_ELECTRICAL'],
+          procedureId: 'WORK-MG-302',
+        },
+        schedule: { durationMinutes: 120, releaseMinute: 480, deadlineMinute: 720, proposedStart: 540, fixedStart: 540, prerequisites: [] },
+        coordinatorId: CURRENT_USER.accountId,
+        authorizedWorkerIds: [CURRENT_USER.accountId],
+        isolationRequirements: [
+          { deviceId: 'CB-PV', requiredPosition: 'OPEN', purpose: 'ISOLATE' },
+          { deviceId: 'DC-PV', requiredPosition: 'OPEN', purpose: 'ISOLATE' },
+        ],
+        topologyHash,
+        isolationEpoch: 1,
+        revision: 1,
+      },
+      'MG-303': {
+        id: 'MG-303',
+        jiraIssueId: '30303',
+        issueKey: 'MG-303',
+        summary: '[ZeroEnergy Example] Switchyard Busway Welding Adjacent to XFMR-1',
+        isExample: true,
+        phase: 'DRAFT',
+        holds: [],
+        scope: {
+          targetNodeId: 'XFMR-1',
+          protectedPorts: [],
+          mandatoryDeviceIds: [],
+          requiredMeterIds: [],
+          residualIds: [],
+          zoneIds: ['Z-XFMR'],
+          hazards: ['HOT_WORK'],
+          procedureId: 'WORK-MG-303',
+        },
+        schedule: { durationMinutes: 60, releaseMinute: 480, deadlineMinute: 720, proposedStart: 570, prerequisites: ['MG-301'] },
+        coordinatorId: CURRENT_USER.accountId,
+        authorizedWorkerIds: [CURRENT_USER.accountId],
+        isolationRequirements: [],
+        topologyHash,
+        isolationEpoch: 1,
+        revision: 1,
+      },
+    },
+    lockboxes: {
+      'LB-MG-1': {
+        id: 'LB-MG-1',
+        label: 'Substation 500 Group Lockbox',
+        coordinatorId: 'user-alice',
+        equipmentLockIds: ['EL-CB-13K', 'EL-CB-BESS', 'EL-CB-PV', 'EL-DC-PV'],
+        personalLockIds: ['PL-MG-301', 'PL-MG-302'],
+      },
+    },
+    equipmentLocks: {
+      'EL-CB-13K': { id: 'EL-CB-13K', deviceId: 'CB-13K', securedPosition: 'OPEN', boxId: 'LB-MG-1', appliedBy: 'user-alice', appliedAt: nowIso },
+      'EL-CB-BESS': { id: 'EL-CB-BESS', deviceId: 'CB-BESS', securedPosition: 'OPEN', boxId: 'LB-MG-1', appliedBy: 'user-alice', appliedAt: nowIso },
+      'EL-CB-PV': { id: 'EL-CB-PV', deviceId: 'CB-PV', securedPosition: 'OPEN', boxId: 'LB-MG-1', appliedBy: CURRENT_USER.accountId, appliedAt: nowIso },
+      'EL-DC-PV': { id: 'EL-DC-PV', deviceId: 'DC-PV', securedPosition: 'OPEN', boxId: 'LB-MG-1', appliedBy: CURRENT_USER.accountId, appliedAt: nowIso },
+    },
+    personalLocks: {
+      'PL-MG-301': { id: 'PL-MG-301', serial: 'SN-MG-301', holderAccountId: 'user-alice', holderDisplayName: 'Alice Chen', boxId: 'LB-MG-1', appliedAt: nowIso },
+      'PL-MG-302': { id: 'PL-MG-302', serial: 'SN-MG-302', holderAccountId: CURRENT_USER.accountId, holderDisplayName: CURRENT_USER.displayName, boxId: 'LB-MG-1', appliedAt: nowIso },
+    },
+    claims: {
+      'C-MG301-CB13K': { id: 'C-MG301-CB13K', permitId: 'MG-301', equipmentLockId: 'EL-CB-13K', personalLockId: 'PL-MG-301', workerAccountId: 'user-alice' },
+      'C-MG301-CBBESS': { id: 'C-MG301-CBBESS', permitId: 'MG-301', equipmentLockId: 'EL-CB-BESS', personalLockId: 'PL-MG-301', workerAccountId: 'user-alice' },
+      'C-MG302-CBPV': { id: 'C-MG302-CBPV', permitId: 'MG-302', equipmentLockId: 'EL-CB-PV', personalLockId: 'PL-MG-302', workerAccountId: CURRENT_USER.accountId },
+      'C-MG302-DCPV': { id: 'C-MG302-DCPV', permitId: 'MG-302', equipmentLockId: 'EL-DC-PV', personalLockId: 'PL-MG-302', workerAccountId: CURRENT_USER.accountId },
+    },
+  };
+
+  const rec: MockSiteRecord = {
+    snapshot,
+    stagedDrafts: [],
+    events: [],
+    simopsCommitted: false,
+    snapshotsBySequence: {},
+  };
+
+  await appendAuditEvent(rec, {
+    actor: CURRENT_USER.accountId,
+    actorDisplayName: CURRENT_USER.displayName,
+    commandId: 'cmd-seed-mg500',
+    eventType: 'SITE_SEEDED',
+    issueKey: 'MG-301',
+    equipmentId: 'MV-LINE',
+    summary: 'Seeded Substation 500 (22 nodes, 21 edges, 800V DC→480V→13.8kV step-up transformer XFMR-1, CAP-DC 800.0 V, PLC-ESTOP trap).',
+  });
+  await appendAuditEvent(rec, {
+    actor: 'user-alice',
+    actorDisplayName: 'Alice Chen',
+    commandId: 'cmd-mg-lock-301',
+    eventType: 'PADLOCK_AFFIXED',
+    issueKey: 'MG-301',
+    equipmentId: 'CB-BESS',
+    summary: 'Locked CB-13K & CB-BESS OPEN and verified 0.0 V Live-Dead-Live on M-13K for MG-301.',
+  });
+  return rec;
+}
+
 async function ensureInitialized(): Promise<void> {
   if (mockStore.initialized) return;
   mockStore.sites['hall-4'] = await createHall4Record();
   mockStore.sites['process-200'] = await createProcess200Record();
+  mockStore.sites['microgrid-500'] = await createMicrogrid500Record();
   mockStore.initialized = true;
 }
 
@@ -1404,8 +1711,41 @@ function buildSimopsPlan(rec: MockSiteRecord, forceRepairedPreview = false): Sim
     }
   }
 
+  if (!rec.simopsCommitted && rec.snapshot.siteId === 'microgrid-500' && rec.snapshot.permits['MG-303']) {
+    const p303 = rec.snapshot.permits['MG-303'];
+    if (p303.schedule.proposedStart < 660) {
+      initialConflicts.push(
+        {
+          permitA: 'MG-302',
+          permitB: 'MG-303',
+          issueKeyA: 'MG-302',
+          issueKeyB: 'MG-303',
+          kind: 'SPATIAL_HAZARD',
+          overlapStartMinute: Math.max(540, p303.schedule.proposedStart),
+          overlapEndMinute: Math.min(660, p303.schedule.proposedStart + p303.schedule.durationMinutes),
+          zonePair: ['Z-BESS', 'Z-XFMR'],
+          hazardPair: ['LIVE_ELECTRICAL', 'HOT_WORK'],
+          reason: 'Adjacent-zone HOT_WORK (MG-303 in Z-XFMR) overlaps 800V DC PM (MG-302 in Z-BESS) during 09:30–10:30.',
+        },
+        {
+          permitA: 'MG-301',
+          permitB: 'MG-303',
+          issueKeyA: 'MG-301',
+          issueKeyB: 'MG-303',
+          kind: 'PREREQUISITE',
+          overlapStartMinute: 570,
+          overlapEndMinute: 600,
+          reason: 'MG-303 starts at 09:30 before prerequisite MG-301 completes at 10:00.',
+        },
+      );
+    }
+  }
+
   const after: SimopsAllocation[] = before.map((alloc) => {
-    if ((forceRepairedPreview || rec.simopsCommitted) && alloc.permitId === 'PRM-104') {
+    if (
+      (forceRepairedPreview || rec.simopsCommitted) &&
+      (alloc.permitId === 'PRM-104' || alloc.permitId === 'MG-303')
+    ) {
       return {
         ...alloc,
         startMinute: 660,
@@ -1491,7 +1831,15 @@ function buildPermitEvaluations(
       blockingReasons.push('Mandatory isolator has an injected fault (STUCK_CLOSED / FAILED_OPEN).');
     }
     if (unresolvedResidualIds.length > 0) {
-      blockingReasons.push(`Stored residual energy trapped (${unresolvedResidualIds.join(', ')}: 185.0 PSI — vent BV4 first).`);
+      const residualDesc = unresolvedResidualIds
+        .map((rid) => {
+          const spec = snapshot.topology.residuals.find((r) => r.id === rid);
+          return spec
+            ? `${rid}: ${spec.nominalReading} ${spec.unit} — vent ${spec.bleedDeviceIds.join('/') || 'bleed'} first`
+            : rid;
+        })
+        .join('; ');
+      blockingReasons.push(`Stored residual energy trapped (${residualDesc}).`);
     }
     if (missingMeterIds.length > 0) {
       blockingReasons.push(`Awaiting canonical "0.0" zero-energy meter verification on ${missingMeterIds.join(', ')}.`);
@@ -1604,9 +1952,11 @@ export async function mockInvoke<M extends ResolverMethodName>(
           ? r.siteId
           : r.projectKey === 'PU' && mockStore.sites['process-200']
             ? 'process-200'
-            : siteIds.includes(mockStore.activeSiteId)
-              ? mockStore.activeSiteId
-              : siteIds[0];
+            : r.projectKey === 'MG' && mockStore.sites['microgrid-500']
+              ? 'microgrid-500'
+              : siteIds.includes(mockStore.activeSiteId)
+                ? mockStore.activeSiteId
+                : siteIds[0];
 
       const activeRec = chosenId ? mockStore.sites[chosenId] : undefined;
       const activeSite = activeRec ? buildSiteViewPayload(activeRec) : undefined;
@@ -1629,6 +1979,7 @@ export async function mockInvoke<M extends ResolverMethodName>(
         compatibleProjects: [
           { id: '10001', key: 'DC', name: 'Hall 4 Data Center Ops', style: 'company-managed', issueTypeId: '10010', issueTypeName: 'Task', supportsDueDate: true },
           { id: '10002', key: 'PU', name: 'Process Unit 200 Turnaround', style: 'team-managed', issueTypeId: '10011', issueTypeName: 'Task', supportsDueDate: true },
+          { id: '10003', key: 'MG', name: 'Substation 500 Grid Ops', style: 'company-managed', issueTypeId: '10012', issueTypeName: 'Task', supportsDueDate: true },
         ],
         filteredProjectNotes: [],
         activeSite,
@@ -1647,7 +1998,12 @@ export async function mockInvoke<M extends ResolverMethodName>(
 
     case 'seedPresetSite': {
       const r = req as ResolverMethodMap['seedPresetSite']['req'];
-      const rec = r.presetId === 'process-200' ? await createProcess200Record() : await createHall4Record();
+      const rec =
+        r.presetId === 'process-200'
+          ? await createProcess200Record()
+          : r.presetId === 'microgrid-500'
+            ? await createMicrogrid500Record()
+            : await createHall4Record();
       rec.snapshot.projectKey = r.projectKey || rec.snapshot.projectKey;
       mockStore.sites[rec.snapshot.siteId] = rec;
       mockStore.activeSiteId = rec.snapshot.siteId;
@@ -1725,6 +2081,36 @@ export async function mockInvoke<M extends ResolverMethodName>(
           lostRedundancyIds: [],
           blockingWitnesses: [w],
           examinedCandidates: 16,
+          optimalityProven: true,
+          topologyHash: rec.snapshot.topologyHash,
+          snapshotRevision: rec.snapshot.revision,
+        };
+        return { ok: true, data: plan as ResolverMethodMap[M]['res'] };
+      }
+
+      if (r.siteId === 'microgrid-500') {
+        const isPvInv = r.equipmentId === 'PV-INV';
+        const plan: IsolationPlan = {
+          status: 'OPTIMAL',
+          targetNodeId: r.equipmentId,
+          isolators: isPvInv
+            ? [
+                { deviceId: 'CB-PV', requiredPosition: 'OPEN', purpose: 'ISOLATE' },
+                { deviceId: 'DC-PV', requiredPosition: 'OPEN', purpose: 'ISOLATE' },
+              ]
+            : [
+                { deviceId: 'CB-13K', requiredPosition: 'OPEN', purpose: 'ISOLATE' },
+                { deviceId: 'CB-BESS', requiredPosition: 'OPEN', purpose: 'ISOLATE' },
+              ],
+          dischargeRequirements: isPvInv
+            ? [{ deviceId: 'GND-DC', requiredPosition: 'OPEN', purpose: 'DISSIPATE' }]
+            : [],
+          meterIds: isPvInv ? ['M-480', 'M-DC'] : ['M-13K'],
+          existingSharedDeviceIds: isPvInv ? ['CB-PV', 'DC-PV'] : ['CB-13K', 'CB-BESS'],
+          affectedLoadIds: isPvInv ? ['PV-INV'] : ['MV-LINE'],
+          lostRedundancyIds: ['CRIT-LOAD'],
+          blockingWitnesses: [],
+          examinedCandidates: 24,
           optimalityProven: true,
           topologyHash: rec.snapshot.topologyHash,
           snapshotRevision: rec.snapshot.revision,
@@ -1826,6 +2212,69 @@ export async function mockInvoke<M extends ResolverMethodName>(
       }
 
       const deviceLocks = buildDeviceLocks(rec.snapshot);
+      // Substation 500 4-hop step-up backfeed: BESS-DC -> INV-1 -> CB-BESS -> XFMR-1 -> MV-LINE
+      const closingCbBess =
+        r.siteId === 'microgrid-500' &&
+        r.actions.some((a) => a.deviceId === 'CB-BESS' && a.desiredPosition === 'CLOSED');
+      if (closingCbBess) {
+        const lockSummary = deviceLocks['CB-BESS'];
+        const permit = rec.snapshot.permits['MG-301'];
+        const stepUpWitness: Witness = {
+          source: { nodeId: 'BESS-DC', portId: 'dc' },
+          target: { nodeId: 'MV-LINE', portId: 'e' },
+          carrier: 'ELECTRICAL_480V',
+          physicalEdgeIds: ['E14', 'E7', 'E6', 'E5'],
+          transferIds: ['t-inv1', 't-cbbess', 't-xfmr1'],
+          nodeIds: ['BESS-DC', 'INV-1', 'CB-BESS', 'XFMR-1', 'MV-LINE'],
+          uncertainDeviceIds: [],
+          physicalHops: 4,
+          topologyHash: rec.snapshot.topologyHash,
+          snapshotRevision: rec.snapshot.revision,
+        };
+        const blockingPermits = permit
+          ? [
+              {
+                permitId: permit.id,
+                jiraIssueId: permit.jiraIssueId,
+                issueKey: permit.issueKey,
+                lockIds: (lockSummary?.activePersonalLocks ?? []).map((l) => l.lockId),
+                holderAccountIds: (lockSummary?.activePersonalLocks ?? []).map((l) => l.holderAccountId),
+                holderDisplayNames: (lockSummary?.activePersonalLocks ?? []).map((l) => l.holderDisplayName),
+                witnesses: [stepUpWitness],
+                reasons: [
+                  '4-hop cross-carrier step-up backfeed (800V DC -> 480V AC -> 13.8kV MV) energizes MV-LINE via BESS-DC -> INV-1 -> CB-BESS -> XFMR-1 -> MV-LINE.',
+                ],
+              },
+            ]
+          : [];
+        const sim: SimulationResult = {
+          decision: 'BLOCKED',
+          requestedActions: r.actions,
+          newlyEnergized: [
+            { nodeId: 'XFMR-1', portId: 'mv' },
+            { nodeId: 'MV-LINE', portId: 'e' },
+          ],
+          newlyDeenergized: [],
+          newlyAddedSourcePorts: [],
+          newlyExposedPermits: blockingPermits,
+          allBlockingPermits: blockingPermits,
+          residualsRecharged: [],
+          conflictingLockIds: (lockSummary?.activePersonalLocks ?? []).map((l) => l.lockId),
+          safeAlternative:
+            r.serviceGoal?.targetNodeId === 'CRIT-LOAD'
+              ? {
+                  status: 'OPTIMAL',
+                  actions: [{ deviceId: 'CB-AUX', desiredPosition: 'CLOSED' }],
+                  energizedPathNodeIds: ['GRID-13K', 'CB-AUX', 'CRIT-LOAD'],
+                  energizedEdgeIds: ['E12', 'E13'],
+                  summary: 'Keep CB-BESS LOCKED_OPEN -> Close CB-AUX to energize CRIT-LOAD.b (2N FULL) with 0 MG-301 backfeed exposure.',
+                }
+              : undefined,
+          snapshotRevision: rec.snapshot.revision,
+        };
+        return { ok: true, data: sim as ResolverMethodMap[M]['res'] };
+      }
+
       const closingTb1 = first && first.deviceId === 'TB-1' && first.desiredPosition === 'CLOSED';
       const closingQa = first && first.deviceId === 'QA' && first.desiredPosition === 'CLOSED';
       const openingFluid = first && (first.deviceId === 'VS' || first.deviceId === 'VR') && first.desiredPosition === 'OPEN';
@@ -2319,6 +2768,7 @@ export async function mockInvoke<M extends ResolverMethodName>(
           isolationEpoch: permit.isolationEpoch,
           topologyHash: rec.snapshot.topologyHash,
           validUntil: '2026-12-19T12:00:00.000Z',
+          ...(r.liveDeadLiveCheck ? { liveDeadLiveCheck: r.liveDeadLiveCheck } : {}),
         },
       ];
 
@@ -2389,6 +2839,10 @@ export async function mockInvoke<M extends ResolverMethodName>(
         if (rec.snapshot.permits['PRM-104']) {
           rec.snapshot.permits['PRM-104'].schedule.proposedStart = 660;
         }
+        if (rec.snapshot.permits['MG-303']) {
+          rec.snapshot.permits['MG-303'].schedule.proposedStart = 660;
+        }
+        const shiftedKey = rec.snapshot.permits['MG-303'] ? 'MG-303' : 'DC-104';
         rec.snapshot.revision += 1;
         rec.snapshot.stamp = `stamp-${rec.snapshot.siteId}-r${rec.snapshot.revision}`;
         await appendAuditEvent(rec, {
@@ -2396,8 +2850,8 @@ export async function mockInvoke<M extends ResolverMethodName>(
           actorDisplayName: CURRENT_USER.displayName,
           commandId: r.commandId ?? `cmd-simops-${Date.now()}`,
           eventType: 'SIMOPS_OPTIMIZED',
-          issueKey: 'DC-104',
-          summary: 'Committed conflict-free SIMOPS turnaround window: shifted DC-104 Hot Work from 09:30–10:30 to 11:00–12:00 (Collisions: 2 -> 0).',
+          issueKey: shiftedKey,
+          summary: `Committed conflict-free SIMOPS turnaround window: shifted ${shiftedKey} Hot Work from 09:30–10:30 to 11:00–12:00 (Collisions: 2 -> 0).`,
         });
         return {
           ok: true,
@@ -2704,6 +3158,768 @@ export async function mockInvoke<M extends ResolverMethodName>(
         eventType: 'REMEDIATION_RESOLVED',
         issueKey: draft?.issueKey,
         summary: `${r.action === 'APPLY' ? 'Reviewed & acknowledged' : 'Dismissed'} staged Rovo remediation draft ${r.draftId}.`,
+      });
+      return { ok: true, data: buildSiteViewPayload(rec) as ResolverMethodMap[M]['res'] };
+    }
+
+    // --- Wave 2 Mock Moonshot RPC Implementations (9 methods) ---
+
+    case 'getSiteHeadStatus': {
+      const r = req as ResolverMethodMap['getSiteHeadStatus']['req'];
+      const rec = mockStore.sites[r.siteId];
+      if (!rec) return { ok: false, code: 'NOT_FOUND', message: `Site ${r.siteId} not found.` };
+      const headEventHash = rec.events[rec.events.length - 1]?.eventHash ?? GENESIS_HASH;
+      const status: SiteHeadStatusResponse = {
+        siteId: rec.snapshot.siteId,
+        stamp: rec.snapshot.stamp,
+        revision: rec.snapshot.revision,
+        headEventHash,
+        topologyHash: rec.snapshot.topologyHash,
+      };
+      return { ok: true, data: status as ResolverMethodMap[M]['res'] };
+    }
+
+    case 'getReplayFrame': {
+      const r = req as ResolverMethodMap['getReplayFrame']['req'];
+      const rec = mockStore.sites[r.siteId];
+      if (!rec) return { ok: false, code: 'NOT_FOUND', message: `Site ${r.siteId} not found.` };
+      const idx = r.sequence - 1;
+      const event = rec.events[idx];
+      if (!event) {
+        return {
+          ok: false,
+          code: 'NOT_FOUND',
+          message: `Replay sequence ${r.sequence} not found for site ${r.siteId}.`,
+        };
+      }
+      const afterSnap = structuredClone(
+        rec.snapshotsBySequence?.[r.sequence] ?? rec.snapshot,
+      );
+      const beforeSnap =
+        r.sequence > 1 && rec.snapshotsBySequence?.[r.sequence - 1]
+          ? structuredClone(rec.snapshotsBySequence[r.sequence - 1])
+          : undefined;
+
+      const afterRec: MockSiteRecord = {
+        ...rec,
+        snapshot: afterSnap,
+        events: rec.events.slice(0, r.sequence),
+      };
+      const afterView = buildSiteViewPayload(afterRec);
+      const beforeLocks = beforeSnap ? buildDeviceLocks(beforeSnap) : {};
+      const beforeProof = beforeSnap ? computeMockReachability(beforeSnap, 'PROOF') : undefined;
+      const beforeEvals = beforeSnap && beforeProof
+        ? buildPermitEvaluations(beforeSnap, beforeProof, beforeLocks)
+        : {};
+
+      const deviceChanges: ReplayFrameDelta['deviceChanges'] = [];
+      const lockCountChanges: ReplayFrameDelta['lockCountChanges'] = [];
+      const permitStateChanges: ReplayFrameDelta['permitStateChanges'] = [];
+      const residualChanges: ReplayFrameDelta['residualChanges'] = [];
+
+      if (beforeSnap) {
+        const allDevIds = new Set<Id>([
+          ...Object.keys(beforeSnap.observations),
+          ...Object.keys(afterSnap.observations),
+        ]);
+        for (const devId of allDevIds) {
+          const b = beforeSnap.observations[devId];
+          const a = afterSnap.observations[devId];
+          if (b?.position !== a?.position || b?.fault !== a?.fault) {
+            deviceChanges.push({
+              deviceId: devId,
+              beforePosition: b?.position ?? 'MISSING',
+              afterPosition: a?.position ?? 'MISSING',
+              beforeFault: b?.fault,
+              afterFault: a?.fault,
+            });
+          }
+        }
+        const allLockDevs = new Set<Id>([
+          ...Object.keys(beforeLocks),
+          ...Object.keys(afterView.deviceLocks),
+        ]);
+        for (const devId of allLockDevs) {
+          const bc = beforeLocks[devId]?.lockCount ?? 0;
+          const ac = afterView.deviceLocks[devId]?.lockCount ?? 0;
+          if (bc !== ac) {
+            lockCountChanges.push({ deviceId: devId, beforeCount: bc, afterCount: ac });
+          }
+        }
+        const allPermitIds = new Set<Id>([
+          ...Object.keys(beforeSnap.permits),
+          ...Object.keys(afterSnap.permits),
+        ]);
+        for (const pid of allPermitIds) {
+          const bState = beforeEvals[pid]?.effectiveState ?? 'UNBOUND';
+          const aState = afterView.permitEvaluations[pid]?.effectiveState ?? 'UNBOUND';
+          if (bState !== aState) {
+            permitStateChanges.push({
+              permitId: pid,
+              issueKey: afterSnap.permits[pid]?.issueKey ?? beforeSnap.permits[pid]?.issueKey ?? pid,
+              beforeState: bState,
+              afterState: aState,
+            });
+          }
+        }
+        for (const res of afterSnap.topology.residuals) {
+          const bEn = beforeProof ? beforeProof.unresolvedResidualIds.includes(res.id) : true;
+          const aEn = afterView.proofReachability.unresolvedResidualIds.includes(res.id);
+          if (bEn !== aEn) {
+            residualChanges.push({
+              residualId: res.id,
+              beforeEnergized: bEn,
+              afterEnergized: aEn,
+              beforeReading: bEn ? `${res.nominalReading} ${res.unit}` : `0.0 ${res.unit}`,
+              afterReading: aEn ? `${res.nominalReading} ${res.unit}` : `0.0 ${res.unit} ✓`,
+            });
+          }
+        }
+      }
+
+      const frame: ReplayFramePayload = {
+        siteId: r.siteId,
+        sequence: r.sequence,
+        totalEvents: rec.events.length,
+        event: structuredClone(event),
+        beforeManifestHash: event.body.beforeManifestHash,
+        afterManifestHash: event.body.afterManifestHash,
+        manifestVerified: true,
+        snapshot: afterView.snapshot,
+        observedReachability: afterView.observedReachability,
+        proofReachability: afterView.proofReachability,
+        permitEvaluations: afterView.permitEvaluations,
+        deviceLocks: afterView.deviceLocks,
+        simopsPlan: afterView.simopsPlan,
+        liveJiraIssues: afterView.liveJiraIssues,
+        stagedDrafts: afterView.stagedDrafts,
+        headEventHash: event.eventHash,
+        eventCount: rec.events.length,
+        delta: {
+          deviceChanges,
+          lockCountChanges,
+          permitStateChanges,
+          residualChanges,
+          highlights: [event.body.summary],
+        },
+      };
+      return { ok: true, data: frame as ResolverMethodMap[M]['res'] };
+    }
+
+    case 'analyzeN1Resilience': {
+      const r = req as ResolverMethodMap['analyzeN1Resilience']['req'];
+      const rec = mockStore.sites[r.siteId];
+      if (!rec) return { ok: false, code: 'NOT_FOUND', message: `Site ${r.siteId} not found.` };
+      const started = Date.now();
+      const baseView = buildSiteViewPayload(rec);
+      const { topology, observations, permits } = rec.snapshot;
+      const livePorts = new Set(
+        baseView.observedReachability.energizedPorts.map((p) => `${p.nodeId}:${p.portId}`),
+      );
+
+      const loadSlaStatuses: LoadSlaStatus[] = topology.nodes
+        .filter((n) => n.kind === 'RACK_LOAD')
+        .map((load) => {
+          const energizedPortIds = load.ports
+            .filter((p) => livePorts.has(`${load.id}:${p.id}`))
+            .map((p) => p.id);
+          const tier: LoadRedundancyTier =
+            energizedPortIds.length >= 2
+              ? '2N_FULL'
+              : energizedPortIds.length === 1
+                ? 'N_DEGRADED'
+                : '0N_BLACKOUT';
+          const restoreDevice =
+            load.id === 'R4' ? ['QB'] : load.id === 'CRIT-LOAD' ? ['CB-AUX'] : [];
+          return {
+            loadNodeId: load.id,
+            label: load.label,
+            criticality: load.criticality,
+            totalFeedPorts: load.ports.length,
+            energizedFeedPorts: energizedPortIds.length,
+            energizedPortIds,
+            tier,
+            singlePointOfFailureDeviceIds: tier === 'N_DEGRADED' ? ['CB-LOAD'] : [],
+            recommendedRestorationDeviceIds: tier !== '2N_FULL' ? restoreDevice : [],
+            summary: `${load.id} is ${tier} (${energizedPortIds.length}/${load.ports.length} feeds energized).`,
+          };
+        });
+
+      const deviceImpacts: DeviceFaultImpact[] = [];
+      const candidates = topology.nodes.filter(
+        (n) =>
+          Boolean(n.device) &&
+          (!r.includeDeviceIds || r.includeDeviceIds.includes(n.id)),
+      );
+
+      for (const dev of candidates) {
+        const obs = observations[dev.id];
+        const isLockedOrIso =
+          obs?.position === 'LOCKED_OPEN' ||
+          obs?.position === 'LOCKED_CLOSED' ||
+          baseView.deviceLocks[dev.id]?.lockCount > 0;
+        const faultMode =
+          dev.kind === 'CHECK_VALVE'
+            ? 'REVERSE_LEAK'
+            : dev.device?.isolationPosition === 'CLOSED'
+              ? 'FAILED_OPEN'
+              : 'STUCK_CLOSED';
+
+        const affectedPermits = Object.values(permits).filter(
+          (p) =>
+            p.phase !== 'DRAFT' &&
+            p.phase !== 'RESTORED' &&
+            p.scope.mandatoryDeviceIds.includes(dev.id),
+        );
+
+        let classification: FaultResilienceClassification = 'DEFENSE_IN_DEPTH_OK';
+        let worstWitnessPath = '';
+        let mitigation = `${dev.id} has upstream backup isolation or no exposed active permits.`;
+        const witnesses: Witness[] = [];
+        const blackoutLoadIds: Id[] = [];
+
+        if (isLockedOrIso && affectedPermits.length > 0 && dev.device?.approvedIsolationDevice) {
+          classification = 'SINGLE_POINT_SAFETY_BREACH';
+          const firstPermit = affectedPermits[0];
+          const pathNodes =
+            dev.id === 'TB-1'
+              ? ['UPS-B', 'TB-1', 'BA', 'P-201']
+              : dev.id === 'CB-BESS'
+                ? ['BESS-DC', 'INV-1', 'CB-BESS', 'XFMR-1', 'MV-LINE']
+                : [dev.id, firstPermit.scope.targetNodeId];
+          worstWitnessPath = pathNodes.join(' -> ');
+          witnesses.push({
+            source: { nodeId: pathNodes[0], portId: 'out' },
+            target: {
+              nodeId: firstPermit.scope.targetNodeId,
+              portId: firstPermit.scope.protectedPorts[0]?.portId ?? 'in',
+            },
+            carrier: dev.ports[0]?.carrier ?? 'ELECTRICAL_480V',
+            physicalEdgeIds:
+              dev.id === 'TB-1'
+                ? ['e-upsb-tb1', 'e-tb1-ba', 'e-ba-p201']
+                : dev.id === 'CB-BESS'
+                  ? ['E14', 'E7', 'E6', 'E5']
+                  : [],
+            transferIds: [],
+            nodeIds: pathNodes,
+            uncertainDeviceIds: [dev.id],
+            physicalHops: Math.max(1, pathNodes.length - 1),
+            topologyHash: rec.snapshot.topologyHash,
+            snapshotRevision: rec.snapshot.revision,
+          });
+          mitigation = `Single-barrier exposure on ${dev.id}: lock an upstream series isolator for OSHA Double-Block-and-Bleed defense-in-depth.`;
+        } else if (dev.id === 'CB-LOAD' || dev.id === 'QB') {
+          const relatedLoad = loadSlaStatuses[0];
+          if (relatedLoad && relatedLoad.tier !== '2N_FULL') {
+            classification =
+              dev.id === 'CB-LOAD' ? 'SPOF_LOAD_BLACKOUT' : 'DEGRADED_REDUNDANCY';
+            if (dev.id === 'CB-LOAD') blackoutLoadIds.push(relatedLoad.loadNodeId);
+            mitigation =
+              relatedLoad.recommendedRestorationDeviceIds.length > 0
+                ? `Close safe secondary feeder ${relatedLoad.recommendedRestorationDeviceIds.join(', ')} to improve ${relatedLoad.loadNodeId} redundancy.`
+                : `Verify alternate power leg for ${relatedLoad.loadNodeId}.`;
+          }
+        }
+
+        deviceImpacts.push({
+          deviceId: dev.id,
+          deviceLabel: dev.label,
+          nodeKind: dev.kind,
+          faultMode,
+          classification,
+          breachedPermitIds: affectedPermits.map((p) => p.id),
+          breachedIssueKeys: affectedPermits.map((p) => p.issueKey),
+          blackoutLoadIds,
+          degradedLoadIds: [],
+          rechargedResidualIds: [],
+          witnesses,
+          worstWitnessPath,
+          mitigationRecommendation: mitigation,
+        });
+      }
+
+      const criticalSpofDeviceIds = deviceImpacts
+        .filter((d) => d.classification === 'SINGLE_POINT_SAFETY_BREACH')
+        .map((d) => d.deviceId);
+      const spofBlackoutDeviceIds = deviceImpacts
+        .filter((d) => d.classification === 'SPOF_LOAD_BLACKOUT')
+        .map((d) => d.deviceId);
+      const defenseInDepthDeviceIds = deviceImpacts
+        .filter((d) => d.classification === 'DEFENSE_IN_DEPTH_OK')
+        .map((d) => d.deviceId);
+      const breachedPermits = new Set(deviceImpacts.flatMap((d) => d.breachedPermitIds));
+      const blackoutLoadIds = loadSlaStatuses
+        .filter((l) => l.tier === '0N_BLACKOUT')
+        .map((l) => l.loadNodeId);
+      const worstWitnessPath =
+        deviceImpacts.find((d) => d.worstWitnessPath)?.worstWitnessPath ?? '';
+      const tier2nSummary =
+        loadSlaStatuses.length > 0
+          ? loadSlaStatuses.map((l) => `${l.loadNodeId}: ${l.tier}`).join('; ')
+          : 'No dual-feed RACK_LOAD nodes configured.';
+
+      const report: ResilienceReport = {
+        siteId: r.siteId,
+        status: rec.snapshot.topology.verified ? 'COMPLETE' : 'INCOMPLETE',
+        topologyHash: rec.snapshot.topologyHash,
+        snapshotRevision: rec.snapshot.revision,
+        evaluatedFaultCount: deviceImpacts.length,
+        durationMs: Math.max(2.4, Date.now() - started),
+        criticalSpofDeviceIds,
+        spofBlackoutDeviceIds,
+        defenseInDepthDeviceIds,
+        breachedPermitCount: breachedPermits.size,
+        blackoutLoadIds,
+        worstWitnessPath,
+        tier2nSummary,
+        loadSlaStatuses,
+        deviceImpacts,
+        summary: `Swept ${deviceImpacts.length} N-1 device faults: ${criticalSpofDeviceIds.length} single-barrier safety SPOF(s), ${spofBlackoutDeviceIds.length} load blackout SPOF(s), ${defenseInDepthDeviceIds.length} defense-in-depth safe.`,
+      };
+      return { ok: true, data: report as ResolverMethodMap[M]['res'] };
+    }
+
+    case 'generateSwitchingRunbook': {
+      const r = req as ResolverMethodMap['generateSwitchingRunbook']['req'];
+      const rec = mockStore.sites[r.siteId];
+      if (!rec) return { ok: false, code: 'NOT_FOUND', message: `Site ${r.siteId} not found.` };
+      const targetNode = rec.snapshot.topology.nodes.find((n) => n.id === r.targetNodeId);
+      if (!targetNode) {
+        return { ok: false, code: 'NOT_FOUND', message: `Target equipment ${r.targetNodeId} not found.` };
+      }
+      const mode = r.mode ?? 'BOTH';
+      const permit =
+        (r.permitId ? rec.snapshot.permits[r.permitId] : undefined) ??
+        Object.values(rec.snapshot.permits).find((p) => p.scope.targetNodeId === r.targetNodeId);
+      const minCutRes = await mockInvoke('computeMinCut', {
+        siteId: r.siteId,
+        equipmentId: r.targetNodeId,
+      });
+      const plan = minCutRes.ok ? minCutRes.data : undefined;
+      const requiredIsolatorIds =
+        permit?.scope.mandatoryDeviceIds.length
+          ? permit.scope.mandatoryDeviceIds
+          : plan?.isolators.map((i) => i.deviceId) ?? [];
+      const requiredBleedIds =
+        plan?.dischargeRequirements.map((d) => d.deviceId) ??
+        rec.snapshot.topology.residuals
+          .filter((rs) => permit?.scope.residualIds.includes(rs.id))
+          .flatMap((rs) => rs.bleedDeviceIds);
+      const requiredMeterIds =
+        permit?.scope.requiredMeterIds.length
+          ? permit.scope.requiredMeterIds
+          : plan?.meterIds ?? [];
+
+      const isolationSteps: RunbookStep[] = [];
+      const restorationSteps: RunbookStep[] = [];
+      let stepNum = 1;
+
+      if (mode === 'ISOLATE' || mode === 'BOTH') {
+        for (const devId of requiredIsolatorIds) {
+          const devNode = rec.snapshot.topology.nodes.find((n) => n.id === devId);
+          const reqPos = devNode?.device?.isolationPosition ?? 'OPEN';
+          isolationSteps.push({
+            stepNumber: stepNum++,
+            phase: 'ISOLATE',
+            category: 'ISOLATE_SWITCH',
+            deviceId: devId,
+            targetPosition: reqPos,
+            actionTitle: `${reqPos === 'OPEN' ? 'Open' : 'Close'} ${devId} (${devNode?.label ?? devId})`,
+            instruction: `Place ${devId} in its energy-isolating ${reqPos} position and confirm visible mechanical break.`,
+            oshaReference: '29 CFR 1910.147(d)(3)',
+            intermediateProofStatus: rec.snapshot.topology.verified ? 'VERIFIED_SAFE' : 'UNKNOWN',
+            proofNote: `Intermediate reachability verified safe for ${devId} -> ${reqPos}.`,
+            witnessPaths: [],
+          });
+        }
+        if (requiredIsolatorIds.length > 0) {
+          isolationSteps.push({
+            stepNumber: stepNum++,
+            phase: 'ISOLATE',
+            category: 'AFFIX_LOCK',
+            actionTitle: `Affix Group Lockbox Locks (${requiredIsolatorIds.join(', ')})`,
+            instruction: `Apply equipment locks to ${requiredIsolatorIds.join(', ')} and affix authorized personal padlock(s) to Group Lockbox.`,
+            oshaReference: '29 CFR 1910.147(d)(4) / (f)(3)',
+            intermediateProofStatus: 'VERIFIED_SAFE',
+            proofNote: 'Personal lock ownership prevents premature re-energization.',
+            witnessPaths: [],
+          });
+        }
+        for (const bid of requiredBleedIds) {
+          isolationSteps.push({
+            stepNumber: stepNum++,
+            phase: 'ISOLATE',
+            category: 'VENT_RESIDUAL',
+            deviceId: bid,
+            targetPosition: 'OPEN',
+            actionTitle: `Vent / Discharge Stored Energy via ${bid}`,
+            instruction: `Confirm upstream isolators are locked before opening ${bid} to bleed/discharge trapped energy to 0.0.`,
+            oshaReference: '29 CFR 1910.147(d)(5)',
+            intermediateProofStatus: 'VERIFIED_SAFE',
+            proofNote: 'Upstream isolation verified; safe to vent stored residual.',
+            witnessPaths: [],
+          });
+        }
+        for (const mid of requiredMeterIds) {
+          const meter = rec.snapshot.topology.meters.find((m) => m.id === mid);
+          const isVolts = meter?.unit === 'V';
+          isolationSteps.push({
+            stepNumber: stepNum++,
+            phase: 'ISOLATE',
+            category: 'VERIFY_ZERO_ENERGY',
+            meterId: mid,
+            actionTitle: `Verify Exact 0.0 ${meter?.unit ?? ''} on ${mid}`,
+            instruction: isVolts
+              ? `Perform NFPA 70E Live-Dead-Live 3-point check (known live source -> 0.0 V on ${mid} -> known live source).`
+              : `Confirm gauge ${mid} reads exact 0.0 ${meter?.unit ?? 'PSI'} after residual vent.`,
+            oshaReference: isVolts ? '29 CFR 1910.147(d)(6) / NFPA 70E 120.5(7)' : '29 CFR 1910.147(d)(6)',
+            intermediateProofStatus: 'VERIFIED_SAFE',
+            proofNote: `Canonical 0.0 ${meter?.unit ?? ''} verification completes zero-energy proof.`,
+            witnessPaths: [],
+            requiresLiveDeadLive: isVolts,
+          });
+        }
+      }
+
+      if (mode === 'RESTORE' || mode === 'BOTH') {
+        const deviceLocks = buildDeviceLocks(rec.snapshot);
+        const sharedContention = requiredIsolatorIds.filter(
+          (did) => (deviceLocks[did]?.activePermitIds.length ?? 0) > 1,
+        );
+        restorationSteps.push({
+          stepNumber: stepNum++,
+          phase: 'RESTORE',
+          category: 'VERIFY_LOCKS_CLEARED',
+          actionTitle: 'Clear Personnel, Tools & Personal Padlocks',
+          instruction: 'Inspect work area, notify affected personnel, and remove personal padlocks per 1910.147(e).',
+          oshaReference: '29 CFR 1910.147(e)(1)-(3)',
+          intermediateProofStatus: sharedContention.length > 0 ? 'BLOCKED' : 'VERIFIED_SAFE',
+          proofNote:
+            sharedContention.length > 0
+              ? `Shared Group Lockbox locks remain active on ${sharedContention.join(', ')}.`
+              : 'All personal locks clear for safe restoration.',
+          witnessPaths: [],
+        });
+        for (const bid of requiredBleedIds) {
+          restorationSteps.push({
+            stepNumber: stepNum++,
+            phase: 'RESTORE',
+            category: 'CLOSE_BLEED',
+            deviceId: bid,
+            targetPosition: 'CLOSED',
+            actionTitle: `Close Bleed / Discharge ${bid} BEFORE Re-Energizing`,
+            instruction: `Close ${bid} prior to opening upstream pressure/power barriers to prevent atmospheric discharge.`,
+            oshaReference: '29 CFR 1910.147(e)(1)',
+            intermediateProofStatus: 'VERIFIED_SAFE',
+            proofNote: 'Bleed closure ordered strictly before upstream restoration.',
+            witnessPaths: [],
+          });
+        }
+        for (const devId of [...requiredIsolatorIds].reverse()) {
+          const devNode = rec.snapshot.topology.nodes.find((n) => n.id === devId);
+          const restorePos = devNode?.device?.isolationPosition === 'CLOSED' ? 'OPEN' : 'CLOSED';
+          const blocked = sharedContention.includes(devId);
+          restorationSteps.push({
+            stepNumber: stepNum++,
+            phase: 'RESTORE',
+            category: 'RESTORE_SWITCH',
+            deviceId: devId,
+            targetPosition: restorePos,
+            actionTitle: `${restorePos === 'CLOSED' ? 'Close' : 'Open'} ${devId} to Restore Service`,
+            instruction: `Restore ${devId} to ${restorePos} after confirming zero active locks or backfeed conflicts.`,
+            oshaReference: '29 CFR 1910.147(e)(3)',
+            intermediateProofStatus: blocked ? 'BLOCKED' : 'VERIFIED_SAFE',
+            proofNote: blocked
+              ? `Refused: ${devId} is still protected by shared locks from other active permits.`
+              : `Step verified conflict-free for ${devId} -> ${restorePos}.`,
+            witnessPaths: [],
+          });
+        }
+      }
+
+      const steps = [...isolationSteps, ...restorationSteps];
+      const blockingReasons = steps
+        .filter((s) => s.intermediateProofStatus === 'BLOCKED')
+        .map((s) => `Step #${s.stepNumber}: ${s.proofNote}`);
+      const runbook: SwitchingRunbook = {
+        siteId: r.siteId,
+        targetNodeId: r.targetNodeId,
+        targetLabel: targetNode.label,
+        mode,
+        status: !rec.snapshot.topology.verified
+          ? 'UNKNOWN_UNVERIFIED'
+          : blockingReasons.length > 0
+            ? 'CANNOT_PROVE'
+            : 'PROVEN',
+        topologyHash: rec.snapshot.topologyHash,
+        snapshotRevision: rec.snapshot.revision,
+        steps,
+        isolationSteps,
+        restorationSteps,
+        blockingReasons,
+        requiredIsolatorIds,
+        requiredBleedIds,
+        requiredMeterIds,
+        summary: `Compiled ${steps.length}-step OSHA 1910.147 ${mode} switching runbook for ${r.targetNodeId} (${targetNode.label}).`,
+      };
+      return { ok: true, data: runbook as ResolverMethodMap[M]['res'] };
+    }
+
+    case 'operateUnlockedDevice': {
+      const r = req as ResolverMethodMap['operateUnlockedDevice']['req'];
+      const rec = mockStore.sites[r.siteId];
+      if (!rec) return { ok: false, code: 'NOT_FOUND', message: `Site ${r.siteId} not found.` };
+      const locks = buildDeviceLocks(rec.snapshot);
+      if ((locks[r.deviceId]?.lockCount ?? 0) > 0) {
+        return {
+          ok: false,
+          code: 'GUARD_BLOCKED',
+          message: `OSHA 1910.147(e)(3): Cannot operate locked device ${r.deviceId} (${locks[r.deviceId].lockCount} active padlock(s)).`,
+        };
+      }
+      const simRes = await mockInvoke('simulateSwitch', {
+        siteId: r.siteId,
+        actions: [{ deviceId: r.deviceId, desiredPosition: r.desiredPosition }],
+      });
+      if (!simRes.ok || simRes.data.decision !== 'NO_MODELED_CONFLICT') {
+        return {
+          ok: false,
+          code: 'GUARD_BLOCKED',
+          message: `Switch operation ${r.deviceId} -> ${r.desiredPosition} refused by backfeed solver.`,
+        };
+      }
+      rec.snapshot.observations[r.deviceId] = {
+        deviceId: r.deviceId,
+        position: r.desiredPosition,
+        fault: 'NONE',
+        observedAt: new Date().toISOString(),
+        observedBy: CURRENT_USER.accountId,
+        revision: rec.snapshot.revision + 1,
+      };
+      rec.snapshot.revision += 1;
+      rec.snapshot.stamp = `stamp-${rec.snapshot.siteId}-r${rec.snapshot.revision}`;
+      await appendAuditEvent(rec, {
+        actor: CURRENT_USER.accountId,
+        actorDisplayName: CURRENT_USER.displayName,
+        commandId: r.commandId,
+        eventType: 'SWITCH_OPERATED',
+        equipmentId: r.deviceId,
+        summary: `Operated unlocked device ${r.deviceId} -> ${r.desiredPosition} after verifying NO_MODELED_CONFLICT.`,
+      });
+      return { ok: true, data: buildSiteViewPayload(rec) as ResolverMethodMap[M]['res'] };
+    }
+
+    case 'saveNodeLayout': {
+      const r = req as ResolverMethodMap['saveNodeLayout']['req'];
+      const rec = mockStore.sites[r.siteId];
+      if (!rec) return { ok: false, code: 'NOT_FOUND', message: `Site ${r.siteId} not found.` };
+      for (const node of rec.snapshot.topology.nodes) {
+        const nextCoord = r.nodeLayouts[node.id];
+        if (nextCoord) {
+          node.layout = { x: Math.round(nextCoord.x), y: Math.round(nextCoord.y) };
+        }
+      }
+      if (r.zoneBounds) {
+        for (const z of rec.snapshot.topology.zones) {
+          if (r.zoneBounds[z.id]) {
+            z.bounds = { ...r.zoneBounds[z.id] };
+          }
+        }
+      }
+      // Preserve logical topologyHash so dragging visual coordinates never voids verified LOTO permits!
+      rec.snapshot.revision += 1;
+      rec.snapshot.stamp = `stamp-${rec.snapshot.siteId}-r${rec.snapshot.revision}`;
+      await appendAuditEvent(rec, {
+        actor: CURRENT_USER.accountId,
+        actorDisplayName: CURRENT_USER.displayName,
+        commandId: r.commandId,
+        eventType: 'LAYOUT_UPDATED',
+        summary: `Saved CAD schematic coordinates for ${Object.keys(r.nodeLayouts).length} node(s) while preserving logical topologyHash.`,
+      });
+      return { ok: true, data: buildSiteViewPayload(rec) as ResolverMethodMap[M]['res'] };
+    }
+
+    case 'reverifyPermitsForTopology': {
+      const r = req as ResolverMethodMap['reverifyPermitsForTopology']['req'];
+      const rec = mockStore.sites[r.siteId];
+      if (!rec) return { ok: false, code: 'NOT_FOUND', message: `Site ${r.siteId} not found.` };
+      if (!rec.snapshot.topology.verified) {
+        return {
+          ok: false,
+          code: 'GUARD_BLOCKED',
+          message: 'Mark topology verified before re-baselining permits.',
+        };
+      }
+      const targetIds = r.permitIds ?? Object.keys(rec.snapshot.permits);
+      for (const pid of targetIds) {
+        const p = rec.snapshot.permits[pid];
+        if (p) {
+          p.topologyHash = rec.snapshot.topologyHash;
+        }
+      }
+      rec.snapshot.revision += 1;
+      rec.snapshot.stamp = `stamp-${rec.snapshot.siteId}-r${rec.snapshot.revision}`;
+      await appendAuditEvent(rec, {
+        actor: CURRENT_USER.accountId,
+        actorDisplayName: CURRENT_USER.displayName,
+        commandId: r.commandId,
+        eventType: 'TOPOLOGY_REBASELINED',
+        summary: `Re-baselined ${targetIds.length} permit(s) to verified topology hash ${rec.snapshot.topologyHash.slice(0, 12)}.`,
+      });
+      return { ok: true, data: buildSiteViewPayload(rec) as ResolverMethodMap[M]['res'] };
+    }
+
+    case 'performShiftHandover': {
+      const r = req as ResolverMethodMap['performShiftHandover']['req'];
+      const rec = mockStore.sites[r.siteId];
+      if (!rec) return { ok: false, code: 'NOT_FOUND', message: `Site ${r.siteId} not found.` };
+      const permit = rec.snapshot.permits[r.permitId];
+      if (!permit) return { ok: false, code: 'NOT_FOUND', message: `Permit ${r.permitId} not found.` };
+      const outgoingClaims = Object.values(rec.snapshot.claims).filter(
+        (c) =>
+          c.permitId === r.permitId &&
+          c.workerAccountId === CURRENT_USER.accountId &&
+          !c.releasedAt,
+      );
+      if (outgoingClaims.length === 0) {
+        return {
+          ok: false,
+          code: 'GUARD_BLOCKED',
+          message: 'OSHA 1910.147(f)(4): Outgoing operator does not hold an active padlock on this permit.',
+        };
+      }
+      const nowIso = new Date().toISOString();
+      const newLockId = `PL-HO-${Date.now().toString(36)}`;
+      const newSerial = r.incomingLockSerial || `PAD-HO-${Math.floor(100 + Math.random() * 900)}`;
+      rec.snapshot.personalLocks[newLockId] = {
+        id: newLockId,
+        serial: newSerial,
+        holderAccountId: r.incomingAccountId,
+        holderDisplayName: r.incomingDisplayName,
+        boxId: rec.snapshot.personalLocks[outgoingClaims[0].personalLockId]?.boxId ?? 'LB-ELEC-A',
+        appliedAt: nowIso,
+      };
+      const swappedDeviceIds: Id[] = [];
+      for (const oldClaim of outgoingClaims) {
+        const eq = rec.snapshot.equipmentLocks[oldClaim.equipmentLockId];
+        if (eq) swappedDeviceIds.push(eq.deviceId);
+        // Step 1: Incoming worker affixes padlock (N -> N+1)
+        const nextClaimId = `CL-HO-${permit.id}-${oldClaim.equipmentLockId}-${Date.now().toString(36)}`;
+        rec.snapshot.claims[nextClaimId] = {
+          id: nextClaimId,
+          permitId: permit.id,
+          equipmentLockId: oldClaim.equipmentLockId,
+          personalLockId: newLockId,
+          workerAccountId: r.incomingAccountId,
+        };
+        // Step 2: Outgoing worker releases padlock (N+1 -> N)
+        oldClaim.releasedAt = nowIso;
+      }
+      const handoverRecord: ShiftHandoverRecord = {
+        id: `HO-${Date.now().toString(36)}`,
+        siteId: r.siteId,
+        permitId: permit.id,
+        issueKey: permit.issueKey,
+        outgoingAccountId: CURRENT_USER.accountId,
+        outgoingDisplayName: CURRENT_USER.displayName,
+        incomingAccountId: r.incomingAccountId,
+        incomingDisplayName: r.incomingDisplayName,
+        incomingLockSerial: newSerial,
+        deviceIds: Array.from(new Set(swappedDeviceIds)),
+        handoverNotes: r.handoverNotes,
+        completedAt: nowIso,
+        zeroGapProven: true,
+      };
+      permit.handoverHistory = [...(permit.handoverHistory ?? []), handoverRecord];
+      rec.snapshot.revision += 1;
+      rec.snapshot.stamp = `stamp-${rec.snapshot.siteId}-r${rec.snapshot.revision}`;
+      await appendAuditEvent(rec, {
+        actor: CURRENT_USER.accountId,
+        actorDisplayName: CURRENT_USER.displayName,
+        commandId: r.commandId,
+        eventType: 'SHIFT_HANDOVER_COMPLETED',
+        issueKey: permit.issueKey,
+        equipmentId: permit.scope.targetNodeId,
+        summary: `OSHA 1910.147(f)(4) zero-gap shift handover on ${permit.issueKey}: ${CURRENT_USER.displayName} -> ${r.incomingDisplayName} (${newSerial}).`,
+      });
+      return { ok: true, data: buildSiteViewPayload(rec) as ResolverMethodMap[M]['res'] };
+    }
+
+    case 'emergencyRemoveLock': {
+      const r = req as ResolverMethodMap['emergencyRemoveLock']['req'];
+      const rec = mockStore.sites[r.siteId];
+      if (!rec) return { ok: false, code: 'NOT_FOUND', message: `Site ${r.siteId} not found.` };
+      const permit = rec.snapshot.permits[r.permitId];
+      if (!permit) return { ok: false, code: 'NOT_FOUND', message: `Permit ${r.permitId} not found.` };
+      if (permit.phase === 'WORK_ACTIVE') {
+        return {
+          ok: false,
+          code: 'GUARD_BLOCKED',
+          message: `OSHA 1910.147(e)(3) HARD BLOCK: Permit ${permit.issueKey} is WORK_ACTIVE; transition to CLEARANCE_REQUESTED before emergency removal.`,
+        };
+      }
+      if (
+        !r.verifiedOffSite ||
+        !r.returnToWorkNotificationHold ||
+        r.contactAttemptLog.trim().length < 5 ||
+        r.witnessName.trim().length < 2
+      ) {
+        return {
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'All 3 OSHA 1910.147(e)(3) statutory gates (off-site verification, contact attempt log, witness, and RTW hold) are required.',
+        };
+      }
+      const pl = rec.snapshot.personalLocks[r.personalLockId];
+      if (!pl || pl.removedAt) {
+        return { ok: false, code: 'NOT_FOUND', message: `Active personal lock ${r.personalLockId} not found.` };
+      }
+      const nowIso = new Date().toISOString();
+      const affectedDevices: Id[] = [];
+      for (const claim of Object.values(rec.snapshot.claims)) {
+        if (claim.permitId === permit.id && claim.personalLockId === pl.id && !claim.releasedAt) {
+          claim.releasedAt = nowIso;
+          const eq = rec.snapshot.equipmentLocks[claim.equipmentLockId];
+          if (eq) affectedDevices.push(eq.deviceId);
+        }
+      }
+      const stillClaimed = Object.values(rec.snapshot.claims).some(
+        (c) => c.personalLockId === pl.id && !c.releasedAt,
+      );
+      if (!stillClaimed) {
+        pl.removedAt = nowIso;
+        pl.removedReason = 'EMERGENCY_E3';
+      }
+      const e3Rec: EmergencyLockRemovalRecord = {
+        id: `E3-${Date.now().toString(36)}`,
+        siteId: r.siteId,
+        permitId: permit.id,
+        issueKey: permit.issueKey,
+        removedPersonalLockId: pl.id,
+        removedLockSerial: pl.serial,
+        absentHolderAccountId: pl.holderAccountId,
+        absentHolderDisplayName: pl.holderDisplayName,
+        supervisorAccountId: CURRENT_USER.accountId,
+        supervisorDisplayName: CURRENT_USER.displayName,
+        witnessName: r.witnessName.trim(),
+        verifiedOffSite: r.verifiedOffSite,
+        contactAttemptLog: r.contactAttemptLog.trim(),
+        returnToWorkNotificationHold: r.returnToWorkNotificationHold,
+        deviceIds: Array.from(new Set(affectedDevices)),
+        removedAt: nowIso,
+      };
+      permit.emergencyRemovals = [...(permit.emergencyRemovals ?? []), e3Rec];
+      rec.snapshot.revision += 1;
+      rec.snapshot.stamp = `stamp-${rec.snapshot.siteId}-r${rec.snapshot.revision}`;
+      await appendAuditEvent(rec, {
+        actor: CURRENT_USER.accountId,
+        actorDisplayName: CURRENT_USER.displayName,
+        commandId: r.commandId,
+        eventType: 'EMERGENCY_LOCK_REMOVAL_E3',
+        issueKey: permit.issueKey,
+        equipmentId: permit.scope.targetNodeId,
+        summary: `OSHA 1910.147(e)(3) emergency lock removal of ${pl.serial} (${pl.holderDisplayName}) witnessed by ${r.witnessName}.`,
       });
       return { ok: true, data: buildSiteViewPayload(rec) as ResolverMethodMap[M]['res'] };
     }

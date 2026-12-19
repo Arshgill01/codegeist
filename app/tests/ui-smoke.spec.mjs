@@ -113,12 +113,27 @@ function verifyBuildAndCspHygiene() {
     );
   }
 
-  // 3. Verify compiled Vite bundle assets
+  // 3. Verify compiled Vite bundle assets & lazy mockData code-splitting (#9 §3)
   const assetsDir = path.join(BUILD_DIR, 'assets');
   const jsAssets = collectFiles(assetsDir, ['.js']);
   const cssAssets = collectFiles(assetsDir, ['.css']);
   assert.ok(jsAssets.length > 0, 'Expected compiled JS bundle in build/assets/');
   assert.ok(cssAssets.length > 0, 'Expected compiled CSS bundle in build/assets/');
+
+  const indexHtml = fs.readFileSync(path.join(BUILD_DIR, 'index.html'), 'utf8');
+  const entryScriptMatch = indexHtml.match(/src="\.\/assets\/([^"]+\.js)"/);
+  assert.ok(entryScriptMatch, 'Expected main Vite entry script in build/index.html');
+  const entryJsPath = path.join(assetsDir, entryScriptMatch[1]);
+  const entryJs = fs.readFileSync(entryJsPath, 'utf8');
+  const mockChunkAssets = jsAssets.filter((f) => path.basename(f).startsWith('mockData-'));
+  assert.ok(
+    mockChunkAssets.length >= 1,
+    `Expected mockData.ts to be code-split into its own lazy Vite chunk (found: ${jsAssets.map((f) => path.basename(f)).join(', ')})`,
+  );
+  assert.ok(
+    !entryJs.includes('PAD-J202') && !entryJs.includes('Hall 4 Data Center Ops'),
+    'mockData.ts must NOT be statically inlined into the main production Forge entry chunk',
+  );
 
   const combinedJs = jsAssets.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
   const combinedCss = cssAssets.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
@@ -191,6 +206,11 @@ async function verifyComponentsAndWebCryptoViaViteSsr() {
     const gadgetMod = await ssrServer.ssrLoadModule('/src/surfaces/GadgetView.tsx');
     const cmdMod = await ssrServer.ssrLoadModule('/src/surfaces/CommandModalView.tsx');
     const autoMod = await ssrServer.ssrLoadModule('/src/surfaces/AutomationConfig.tsx');
+    const replayMod = await ssrServer.ssrLoadModule('/src/components/ReplayScrubberBar.tsx');
+    const resilienceMod = await ssrServer.ssrLoadModule('/src/components/ResilienceOverlayPanel.tsx');
+    const tourMod = await ssrServer.ssrLoadModule('/src/components/GuidedJudgeTour.tsx');
+    const runbookMod = await ssrServer.ssrLoadModule('/src/components/RunbookAndCertificateModal.tsx');
+    const handoverMod = await ssrServer.ssrLoadModule('/src/components/HandoverAndE3Modal.tsx');
 
     // 1. Verify bootstrap, Min-Cut, What-If TB-1 backfeed + QB safe alternative
     const bootRes = await mockMod.mockInvoke('getBootstrap', { issueKey: 'DC-102' });
@@ -276,15 +296,15 @@ async function verifyComponentsAndWebCryptoViaViteSsr() {
     );
     assert.ok(panelUnboundHtml.includes('data-testid="unbound-quick-bind-bar"'), 'Missing 44px unbound quick-bind bar');
 
-    const ctxIsolatingHtml = renderToStaticMarkup(
+    const ctxUnverifiedHtml = renderToStaticMarkup(
       React.createElement(ctxMod.IssueContextView, {
         bootstrap,
         issueKey: 'DC-102',
       }),
     );
     assert.ok(
-      ctxIsolatingHtml.includes('ISOLATING'),
-      'Expected ISOLATING lozenge on unverified DC-102 before BV4 bleed',
+      ctxUnverifiedHtml.includes('UNVERIFIED'),
+      'Expected UNVERIFIED lozenge on locked-but-unbled DC-102 before BV4 bleed (#21 precedence)',
     );
 
     const ctxSharedHtml = renderToStaticMarkup(
@@ -347,7 +367,10 @@ async function verifyComponentsAndWebCryptoViaViteSsr() {
         moduleKey: 'evaluate-permit-gate',
       }),
     );
-    assert.ok(autoHtml.includes('{{zeroenergyGate.gateDecision}}'), 'Missing Automation smart value preview');
+    assert.ok(
+      autoHtml.includes('{{getZeroenergyPermitGate.gateDecision}}'),
+      'Missing Forge smart value preview {{getZeroenergyPermitGate.gateDecision}}',
+    );
 
     // Render Studio secondary tabs & OnboardingCard
     assert.ok(renderToStaticMarkup(React.createElement(topologyMod.TopologyEditor, { site, onSiteUpdated: noop })).includes('Netlist'));
@@ -771,18 +794,28 @@ async function verifyComponentsAndWebCryptoViaViteSsr() {
       'AUTOMATION_ACTION_SUBMIT must forward declared-only payload to view.submit',
     );
 
-    // Verify IssueContextView 1-to-1 status lozenge priority matrix
+    // Verify IssueContextView 1-to-1 status lozenge priority matrix (#21 + #25 canonical 5-tier precedence)
     assert.equal(
       ctxMod.resolveFrontendIssueContextLozenge(site, site.snapshot.permits['PRM-101']).label,
       'SHARED LOCK (3)',
     );
     assert.equal(
       ctxMod.resolveFrontendIssueContextLozenge(site, site.snapshot.permits['PRM-102']).label,
-      'ISOLATING',
+      'UNVERIFIED',
     );
     assert.equal(
       ctxMod.resolveFrontendIssueContextLozenge(site, site.snapshot.permits['PRM-104']).label,
-      'UNVERIFIED',
+      'ISOLATING',
+    );
+    const draftBackfeedSite = structuredClone(site);
+    draftBackfeedSite.permitEvaluations['PRM-104'].backfeedCount = 1;
+    assert.equal(
+      ctxMod.resolveFrontendIssueContextLozenge(
+        draftBackfeedSite,
+        draftBackfeedSite.snapshot.permits['PRM-104'],
+      ).label,
+      'ISOLATING',
+      'DRAFT permits must NOT show BACKFEED HAZARD when backfeedCount > 0 (#25 guard)',
     );
     const backfeedSite = structuredClone(site);
     backfeedSite.permitEvaluations['PRM-101'].backfeedCount = 1;
@@ -803,6 +836,217 @@ async function verifyComponentsAndWebCryptoViaViteSsr() {
       ).label,
       'ZERO ENERGY ✓',
     );
+
+    // 7. Wave 2 Moonshots SSR & Functional Verification (All 5 Moonshots + Substation 500 + Gap Kills)
+    // 7a. Studio toolbar moonshot controls + GuidedJudgeTour + ProjectPage Onboarding (#8 item 16) + Drift Banner
+    assert.ok(
+      studioGlobalHtml.includes('data-testid="n1-stress-test-btn"') &&
+        studioGlobalHtml.includes('data-testid="replay-timeline-toggle-btn"') &&
+        studioGlobalHtml.includes('data-testid="guided-judge-tour"') &&
+        studioGlobalHtml.includes('data-testid="header-arrange-toggle-btn"'),
+      'CommandStudio must render N-1 Stress Test, Replay Timeline, Arrange Layout, and GuidedJudgeTour',
+    );
+
+    const emptyScopedProjectHtml = renderToStaticMarkup(
+      React.createElement(studioMod.CommandStudio, {
+        bootstrap,
+        scopedProjectKey: 'EMPTY',
+        onRefreshBootstrap: noopAsync,
+      }),
+    );
+    assert.ok(
+      emptyScopedProjectHtml.includes('Process Unit 200') &&
+        emptyScopedProjectHtml.includes('Substation 500') &&
+        !emptyScopedProjectHtml.includes('data-testid="n1-stress-test-btn"'),
+      'jira:projectPage with 0 facilities in scopedProjectKey must show OnboardingCard instead of falling back to another project (#8 item 16)',
+    );
+
+    const driftSite = structuredClone(site);
+    driftSite.activeDriftAlerts = [
+      {
+        eventSequence: 9,
+        eventHash: 'a'.repeat(64),
+        issueKey: 'DC-102',
+        permitId: 'PRM-102',
+        equipmentId: 'P-201',
+        jiraStatusName: 'In Progress',
+        effectiveState: 'ISOLATION_LOCKED',
+        summary: 'Jira status moved to In Progress while DC-102 is NOT zero-energy verified!',
+        detectedAt: '2026-12-18T09:10:00.000Z',
+      },
+    ];
+    const driftStudioHtml = renderToStaticMarkup(
+      React.createElement(studioMod.CommandStudio, {
+        bootstrap: { ...bootstrap, activeSite: driftSite },
+        onRefreshBootstrap: noopAsync,
+      }),
+    );
+    assert.ok(
+      driftStudioHtml.includes('data-testid="jira-drift-alert-banner"') &&
+        driftStudioHtml.includes('JIRA WORKFLOW DRIFT') &&
+        driftStudioHtml.includes('DC-102 ↗'),
+      'CommandStudio must surface activeDriftAlerts as urgent crimson drift alarm banner with clickable issue keys',
+    );
+
+    // 7b. Substation 500 (microgrid-500) preset + 4-hop step-up backfeed + PLC-ESTOP exclusion + clip-free mini fit
+    const mgRes = await mockMod.mockInvoke('getSiteState', { siteId: 'microgrid-500' });
+    assert.ok(mgRes.ok, 'Expected microgrid-500 site state');
+    const mgSite = mgRes.data;
+    assert.equal(mgSite.snapshot.topology.nodes.length, 22, 'Substation 500 must have 22 nodes');
+    assert.equal(mgSite.snapshot.topology.edges.length, 21, 'Substation 500 must have 21 edges');
+
+    const mgMinCut = await mockMod.mockInvoke('computeMinCut', {
+      siteId: 'microgrid-500',
+      equipmentId: 'PV-INV',
+    });
+    assert.ok(mgMinCut.ok && mgMinCut.data.status === 'OPTIMAL');
+    assert.ok(
+      !mgMinCut.data.isolators.some((i) => i.deviceId === 'PLC-ESTOP'),
+      'Substation 500 Min-Cut must exclude non-isolating control trap PLC-ESTOP',
+    );
+    const mgSim = await mockMod.mockInvoke('simulateSwitch', {
+      siteId: 'microgrid-500',
+      actions: [{ deviceId: 'CB-BESS', desiredPosition: 'CLOSED' }],
+      serviceGoal: { targetNodeId: 'CRIT-LOAD', minEnergizedPorts: 1 },
+    });
+    assert.ok(mgSim.ok && mgSim.data.decision === 'BLOCKED');
+    assert.equal(
+      mgSim.data.allBlockingPermits[0].witnesses[0].physicalHops,
+      4,
+      'Closing CB-BESS must produce 4-hop step-up backfeed witness',
+    );
+
+    const mgCanvasHtml = renderToStaticMarkup(
+      React.createElement(canvasMod.SchematicCanvas, {
+        site: mgSite,
+        selectedNodeId: 'PV-INV',
+        isolationPlan: mgMinCut.data,
+        simulation: mgSim.data,
+      }),
+    );
+    assert.ok(
+      mgCanvasHtml.includes('CTRL ONLY') &&
+        mgCanvasHtml.includes('data-testid="hop-medallion-4"'),
+      'Substation 500 canvas must render PLC-ESTOP CTRL ONLY badge and 4-hop medallion ④',
+    );
+
+    // 7c. ReplayScrubberBar, ResilienceOverlayPanel, GuidedJudgeTour, RunbookAndCertificateModal, HandoverAndE3Modal SSR
+    const replayFrameRes = await mockMod.mockInvoke('getReplayFrame', {
+      siteId: 'hall-4',
+      sequence: 1,
+    });
+    assert.ok(replayFrameRes.ok && replayFrameRes.data.manifestVerified === true);
+    const replayHtml = renderToStaticMarkup(
+      React.createElement(replayMod.ReplayScrubberBar, {
+        frame: replayFrameRes.data,
+        currentSequence: 1,
+        totalEvents: site.eventCount,
+        onSelectSequence: noop,
+        onExitReplay: noop,
+      }),
+    );
+    assert.ok(
+      replayHtml.includes('data-testid="replay-scrubber-bar"') &&
+        replayHtml.includes('TIME-TRAVEL REPLAY'),
+      'ReplayScrubberBar SSR failed',
+    );
+
+    const n1Res = await mockMod.mockInvoke('analyzeN1Resilience', { siteId: 'hall-4' });
+    assert.ok(n1Res.ok && n1Res.data.criticalSpofDeviceIds.includes('TB-1'));
+    const resilienceHtml = renderToStaticMarkup(
+      React.createElement(resilienceMod.ResilienceOverlayPanel, {
+        report: n1Res.data,
+        siteName: site.snapshot.topology.name,
+        selectedDeviceId: 'TB-1',
+        onSelectImpact: noop,
+        onAskRovo: noop,
+        onClose: noop,
+      }),
+    );
+    assert.ok(
+      resilienceHtml.includes('data-testid="resilience-overlay-panel"') &&
+        resilienceHtml.includes('Ask Rovo about N-1 Risks'),
+      'ResilienceOverlayPanel SSR failed',
+    );
+
+    const tourHtml = renderToStaticMarkup(
+      React.createElement(tourMod.GuidedJudgeTour, {
+        site: mgSite,
+        onRunDrill: noop,
+      }),
+    );
+    assert.ok(
+      tourHtml.includes('4-Hop Step-Up Backfeed') &&
+        tourHtml.includes('800.0V DC Discharge Drill') &&
+        tourHtml.includes('Connect Claude / Cursor MCP'),
+      'GuidedJudgeTour must adapt drills dynamically to Substation 500',
+    );
+
+    const runbookRes = await mockMod.mockInvoke('generateSwitchingRunbook', {
+      siteId: 'hall-4',
+      targetNodeId: 'P-201',
+      mode: 'BOTH',
+      permitId: 'PRM-102',
+    });
+    assert.ok(runbookRes.ok && runbookRes.data.steps.length >= 6);
+    const runbookHtml = renderToStaticMarkup(
+      React.createElement(runbookMod.RunbookAndCertificateModal, {
+        site,
+        targetNodeId: 'P-201',
+        permit: site.snapshot.permits['PRM-102'],
+        initialTab: 'certificate',
+        onClose: noop,
+      }),
+    );
+    assert.ok(
+      runbookHtml.includes('data-testid="runbook-certificate-modal"') &&
+        runbookHtml.includes('DANGER — DO NOT OPERATE'),
+      'RunbookAndCertificateModal SSR failed',
+    );
+    const certHtml = runbookMod.buildPrintableCertificateHtml({
+      site,
+      targetNodeId: 'P-201',
+      permit: site.snapshot.permits['PRM-102'],
+      runbook: runbookRes.data,
+    });
+    assert.ok(
+      certHtml.includes('OSHA 29 CFR 1910.147') && !certHtml.includes('https://'),
+      'Printable certificate HTML must be zero-egress self-contained',
+    );
+
+    const handoverHtml = renderToStaticMarkup(
+      React.createElement(handoverMod.HandoverAndE3Modal, {
+        site,
+        permit: site.snapshot.permits['PRM-101'],
+        currentUser: bootstrap.currentUser,
+        initialTab: 'e3',
+        onSiteUpdated: noop,
+        onClose: noop,
+      }),
+    );
+    assert.ok(
+      handoverHtml.includes('data-testid="handover-e3-modal"') &&
+        handoverHtml.includes('data-testid="e3-work-active-block"'),
+      'HandoverAndE3Modal must hard-block E3 removal on WORK_ACTIVE permits',
+    );
+
+    // 7d. Verify saveNodeLayout preserves topologyHash and operateUnlockedDevice guards locks
+    const prevHash = mgSite.snapshot.topologyHash;
+    const savedLayoutRes = await mockMod.mockInvoke('saveNodeLayout', {
+      siteId: 'microgrid-500',
+      nodeLayouts: { 'XFMR-1': { x: 480, y: 160 } },
+      expectedStamp: mgSite.snapshot.stamp,
+      commandId: 'cmd-smoke-layout',
+    });
+    assert.ok(savedLayoutRes.ok);
+    assert.equal(
+      savedLayoutRes.data.snapshot.topologyHash,
+      prevHash,
+      'saveNodeLayout must preserve logical topologyHash',
+    );
+
+    const headStatusRes = await mockMod.mockInvoke('getSiteHeadStatus', { siteId: 'microgrid-500' });
+    assert.ok(headStatusRes.ok && headStatusRes.data.stamp === savedLayoutRes.data.snapshot.stamp);
   } finally {
     await ssrServer.close();
   }
@@ -904,19 +1148,15 @@ async function runSmoke() {
         `Expected verified ledger banner, got: ${bannerText}`,
       );
 
-      // Verify AutomationConfig immediate render + per-change view.submit without extra keys
+      // Verify AutomationConfig immediate render + Forge smart-value preview without redundant Save button
       await page.goto(`${baseUrl}/?surface=automationConfig&actionKey=simulate-switch-action&theme=dark`, {
         waitUntil: 'networkidle',
       });
       await page.locator('[data-testid="automation-config-form"]').waitFor({ state: 'visible' });
-      await page.fill('#ze-auto-dev', 'QB');
-      await page.getByRole('button', { name: /Save Action Configuration/i }).click();
-      const submittedAlert = await page.locator('.ze-banner').textContent();
+      const autoText = await page.locator('[data-testid="automation-config-form"]').textContent();
       assert.ok(
-        submittedAlert?.includes('"deviceId":"QB"') &&
-          submittedAlert?.includes('"desiredPosition":"CLOSED"') &&
-          !submittedAlert?.includes('"actionKey"'),
-        `Expected declared-only view.submit payload on AutomationConfig, got: ${submittedAlert}`,
+        autoText?.includes('{{getZeroenergySimulation.decision}}'),
+        `Expected Forge smart value {{getZeroenergySimulation.decision}} on AutomationConfig, got: ${autoText}`,
       );
 
       assert.deepEqual(errors, [], `Browser console/page errors detected:\n${errors.join('\n')}`);
