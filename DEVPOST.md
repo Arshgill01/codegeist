@@ -1,59 +1,55 @@
 # ZeroEnergy — Codegeist 2026 Devpost Submission Copy
 
-> **Project Name:** ZeroEnergy  
-> **Tagline:** Deterministic OSHA LOTO Energy-Isolation Graph Solver, Multi-Hop Backfeed Simulator, Group Lockbox, N-1 Resilience & SIMOPS Turnaround Engine — 100% Native on Atlassian Forge.  
-> **Main Track:** **Apps for Specialized Industries** ($15,000 Grand Prize)  
-> **Primary Bonus Category:** **Best Agents** ($1,500 — co-shipping **Best MCP Servers & Skills** + **Jira Automation** over the exact same 8 deterministic tools)  
-> **Live Forge App ID:** `3cb16b03-18e1-4c7d-b278-2c47a0098622`  
-> **External MCP Endpoint (`rovo:mcp`):** `https://mcp.atlassian.com/forge/3cb16b03-18e1-4c7d-b278-2c47a0098622`  
+> **Project Name:** ZeroEnergy
+>
+> **Tagline:** Deterministic OSHA LOTO one-line proof engine, multi-hop backfeed simulator, Menger isolation certificates, Group Lockbox & SIMOPS scheduler — 100% native on Atlassian Forge.
+>
+> **Main Track:** **Apps for Specialized Industries** ($15,000 Grand Prize)
+>
+> **Primary Bonus Category:** **Best Agents** ($1,500 — co-shipping **Best MCP Servers & Skills** + **Jira Automation** over the exact same 9 deterministic tools)
+>
+> **Live Forge App ID:** `3cb16b03-18e1-4c7d-b278-2c47a0098622`
+>
+> **External MCP Endpoint (`rovo:mcp`):** `https://mcp.atlassian.com/forge/3cb16b03-18e1-4c7d-b278-2c47a0098622`
+>
 > **Trust Profile:** **Runs on Atlassian** eligible · Zero external egress · 6 minimal OAuth scopes · $0 runtime cost
 
 ---
 
 ## Inspiration
 
-Every day, high-density **AI data centers** (480V dual-bus switchgear paired with 185 PSI liquid cooling loops), **industrial process plants** (high-pressure steam and hydrocarbon pumps), and **utility BESS/solar microgrids** (800V DC battery banks tied to 13.8kV feeders through step-up transformers) track live maintenance permits in Jira.
+In **Hall 4 AI Data Center**, GPU Rack `R4` is dark (`0N Blackout`) while three maintenance teams hold active Jira tickets on `480 V` switchgear and a `185 PSI` glycol cooling skid. An operator wants to close tie breaker `TB-1` to restore power.
 
-The problem is that **Jira tickets are flat text — physical energy is a cyclic, multi-carrier graph**. Flat tickets cannot see:
-- **Multi-hop backfeed** when closing a tie-breaker (`TB-1`) routes 480V power from Bus B back into an isolated coolant pump (`UPS-B → TB-1 → BA → P-201`), or when closing a battery tie breaker (`CB-BESS`) steps `800V DC` up through an inverter and bidirectional transformer onto a `13.8kV` overhead line (`BESS-DC → INV-1 → CB-BESS → XFMR-1 → MV-LINE`).
-- **Trapped residual energy** in pressurized glycol accumulators (`185.0 PSI`) or `800.0 V` DC-link capacitors that remain lethal even after every upstream breaker and valve is locked out.
-- **Shared Group Lockbox contention** when three different maintenance tickets share one upstream isolator and one crew finishes early while another crew's hands are still inside the cabinet.
-- **Hidden single-point-of-failure barriers** (like a `FAILED_OPEN` bypass valve defeating a local inlet valve, or a non-isolating `PLC-ESTOP` control relay masquerading as a physical disconnect) and **SIMOPS collisions** where Hot Work overlaps pressurized line opening in an adjacent bay.
+**Jira tickets are flat text — facility energy is a cyclic, multi-carrier graph.** Flat tickets cannot prove that closing `TB-1` backfeeds `480 V` along `UPS-B → TB-1 → BA → P-201` straight into three locked permits (`DC-101`, `DC-102`, `DC-103`), nor that closing reserve breaker `QB` restores `R4` safely (`UPS-B → QB → BB → PDB → R4`) without violating a single padlock. The same gap repeats across industrial process units (a `FAILED_OPEN` hydrocarbon bypass valve defeating a local inlet valve, or a check valve masking reverse leakage) and utility BESS/solar substations (`800 V DC` stepping up through an inverter and bidirectional transformer onto a `13.8 kV` overhead line where a crew is working).
 
-Existing enterprise ePTW/LOTO suites sit completely disconnected from Jira, and generic AI chatbots are dangerously unreliable at circuit topology and OSHA compliance because LLMs guess instead of proving. We built **ZeroEnergy** so Jira itself becomes a deterministic, SCADA-grade digital-twin safety engine — with a **Rovo Safety Officer** and **External MCP Server** that never hallucinate safety math.
+Disconnected ePTW suites live outside Jira, and general-purpose AI chatbots should never calculate electrical or hydraulic safety from prose. We built **ZeroEnergy** so Jira itself hosts a deterministic **one-line electrical & process drawing instrument** — where **Rovo Safety Officer**, **External MCP**, and **Jira Automation** cannot invent safety math and can only invoke formal graph proofs.
 
 ---
 
 ## What it does
 
-**ZeroEnergy** embeds a formal multi-energy isolation solver, Group Lockbox ledger, and interactive 20-symbol IEEE/ISA SCADA schematic natively across **7 Jira surfaces**, **3 native JQL functions**, **Rovo Agent + Skill**, **External MCP**, and **Jira Automation**:
+ZeroEnergy embeds a deterministic multi-energy isolation solver, Group Lockbox ledger, native workflow validator, and bespoke one-line drawing instrument across **7 Jira surfaces**, **3 native JQL functions**, **Rovo Agent + Skill**, **External MCP**, and **Jira Automation**:
 
-1. **6 Deterministic Physics & Compliance Solvers (Algorithms A–F, `<20 ms` in Forge):**
-   - **A — Multi-Energy Port-Level `Gobs` / `Gproof` Reachability:** Separates live observed telemetry (`Gobs`) from proof-level isolation (`Gproof`) across 5 energy carriers (`ELECTRICAL_480V`, `ELECTRICAL_DC`, `PRESSURIZED_GLYCOL`, `PRESSURIZED_STEAM`, `HYDROCARBON`). Enforces inverted electrical (`OPEN`) vs fluid (`CLOSED`) isolation semantics, denies check valves isolation credit in `Gproof`, tracks latched residuals, and returns exact 0–1 physical-hop shortest witness paths.
-   - **B — Exact Branch-and-Bound Minimum Isolating Cut-Set:** Proves globally minimum lockable cut-sets in `Gproof` (`optimalityProven: true`), enforces OSHA `1910.147(b)` eligibility (rejecting check valves, faulted devices, and control-circuit traps like `PLC-ESTOP`), and auto-discovers bleed valves, zero-energy meters, and collateral load impact.
-   - **C — Counterfactual Switching & Safe Restoration Planner:** Simulates single- or multi-step switch actions read-only, flags exact backfeed witness paths and blocking lockbox permits, and computes intermediate-safe alternative restoration paths (e.g., keep `TB-1` `LOCKED_OPEN` and close `QB` to restore GPU Rack `R4` via `UPS-B → QB → BB → PDB → R4`) — with gated 1-click **Execute Safe Switch** for unlocked, conflict-free operations.
-   - **D — Exact Disjunctive Precedence SIMOPS Schedule Repair:** Detects spatial-temporal collisions across 5 hazard classes (`HOT_WORK`, `LIVE_ELECTRICAL`, `PRESSURIZED_OPENING`, `CONFINED_SPACE`, `OVERHEAD_LIFT`) over same/adjacent zones plus DAG prerequisites, and computes the lexicographically optimal conflict-free turnaround schedule without moving `WORK_ACTIVE` work.
-   - **E — Automated N-1 SPOF Fault Resilience & Tier III/IV `2N`/`N`/`0N` SLA Heatmap:** Sweeps single-device faults (`STUCK_CLOSED`, `STUCK_OPEN`, `FAILED_OPEN`, `REVERSE_LEAK`) across every device, highlights crimson `N-1 BREACH` single-barrier halos and live `2N`/`N`/`0N` rack SLA badges directly on the SVG, and proposes concrete Double-Block or feeder mitigations.
-   - **F — Intermediate-Proof Ordered Switching Runbook Compiler + Printable OSHA Danger Tag:** Compiles step-by-step OSHA `1910.147(d)` isolation and `1910.147(e)` restoration sequences proving intermediate safety at every step, paired with zero-egress client-side exports for a **Printable OSHA Danger Tag (SVG + 16×16 SHA-256 verification grid)** and **Zero-Energy Certificate (HTML)**.
+1. **6 Deterministic Physics & Compliance Solvers (`<20 ms` in Forge) + Browser-Verified Menger Certificates:**
+   - **Port-Level `Gobs` / `Gproof` Reachability:** Models typed ports (`nodeId.portId`) across 5 energy carriers (`ELECTRICAL_480V`, `ELECTRICAL_DC`, `PRESSURIZED_GLYCOL`, `PRESSURIZED_STEAM`, `HYDROCARBON`), separating observed telemetry (`Gobs`) from conservative proof (`Gproof`: check valves grant zero credit; unlocked/faulted/unknown devices conduct; latched residuals stay live until bled and `"0.0"` metered).
+   - **Exact Min-Cut, `k=2` Double-Block-and-Bleed (DBB) & Menger Proofs:** Branch-and-bound proves globally optimal isolation cut-sets (`optimalityProven: true`) and exact `k=2` DBB cuts (`minBarriers: 2`), rejects control-circuit traps like `PLC-ESTOP` per OSHA `1910.147(b)`, surfaces **Observed-vs-Proof Divergence** (`CV` check valves), and emits a **Menger proof-carrying certificate** (`k` eligible-device-disjoint paths + SHA-256 `proofDigest`) independently verified in the browser.
+   - **Counterfactual Switching, Intermediate Blowout Latch & Safe Restoration:** Simulates single- or multi-step switch actions read-only, latches open-bleed blowout and bolted-ground-fault hazards at every intermediate step, reports exact multi-hop witness paths and blocking permits, and proves safe alternatives (`Keep TB-1 LOCKED_OPEN; Close QB → R4`).
+   - **Exact SIMOPS Repair & Lock Holdover Envelopes:** Detects spatial-temporal collisions across 5 hazard classes over same/adjacent zones plus DAG prerequisites, visualizes shared-isolator **Lock Holdover Envelopes** (`QA`, `TB-1`), and computes the lexicographically optimal repair without moving `WORK_ACTIVE` work.
+   - **N-1 Fault Resilience & Tier III/IV `2N`/`N`/`0N` SLA:** Sweeps single-device faults and source/conversion outages across the facility, ranking `WORK_ACTIVE`-first single-barrier breaches and critical-load blackouts alongside concrete Double-Block / feeder mitigations.
+   - **Intermediate-Proof Ordered Switching Runbooks & Offline Prints:** Compiles step-by-step OSHA `1910.147(d)` isolation and `1910.147(e)` restoration runbooks verified at every intermediate step, paired with zero-egress exports for an authentic **OSHA Danger Tag SVG** (with 16×16 SHA-256 grid) and **Printable Zero-Energy Certificate HTML**.
 
-2. **Full OSHA 29 CFR 1910.147 / 1910.333 & NFPA 70E Guard Mechanics:**
-   - **Derived Reference-Counted Group Lockbox (`|H_d|`):** Prevents removing equipment locks while any other worker's personal padlock or active permit remains.
-   - **Bleed-Under-Pressure Hard Block (`1910.147(d)(5)`):** Refuses opening bleed/discharge switches while primary sources still reach the reservoir.
-   - **Atomic Zero-Gap Shift Handover (`1910.147(f)(4)`):** Single-CAS `N → N+1 → N` lock swap guarantees protection never drops to zero during active work.
-   - **Statutory Absent-Worker Lock Removal (`1910.147(e)(3)`):** Hard-blocked during `WORK_ACTIVE`; enforces all 3 statutory verification gates and logs `EMERGENCY_LOCK_REMOVAL_E3`.
-   - **Canonical Exact `"0.0"` Meter Proof + NFPA 70E `120.5(7)` Live-Dead-Live:** Rejects float approximations and logs `METER_LIVE_DETECTED` on non-zero voltage/pressure readings.
+2. **Full OSHA 29 CFR 1910.147 / 1910.333 / NFPA 70E Enforcement + Native Jira Workflow Gate:**
+   - **Derived Group Lockbox (`|H_d|`):** Reference-counted from active personal locks and claims; `releaseEquipmentLock` is blocked until all personal locks clear and any E3 return-to-work hold is acknowledged.
+   - **Physics-Checked Stored-Energy Decay Gate:** Premature `"0.0"` meter entries submitted before modeled RC/placard discharge elapses are refused and logged as `EVIDENCE_IMPLAUSIBLE`; live readings commit `METER_LIVE_DETECTED`; electrical meters enforce NFPA 70E `120.5(7)` Live-Dead-Live.
+   - **Bleed-Under-Pressure (`1910.147(d)(5)`), Atomic Zero-Gap Shift Handover (`1910.147(f)(4)`), & 3-Gate Emergency Lock Removal (`1910.147(e)(3)` with Return-to-Work Hold).**
+   - **Native `jira:workflowValidator` (`ze-proof-gate`, 0 new scopes):** Blocks Jira transitions into work-in-progress until `com.zeroenergy.permit.gate` proves unexpired zero energy, while verification milestones post deterministic **ADF Permit Evidence Receipt** comments directly on bound Jira tickets.
 
-3. **Cryptographic Time-Travel SHA-256 SCADA Replay:**
-   - Every mutation is stored in a SHA-256 hash-chained Custom Entity ledger (`ze-event`) anchored to an immutable content-addressed snapshot blob in Forge KVS. Operators can scrub `#1 → #N` directly on the live SCADA SVG to replay historical padlock counts, accumulator depressurization, backfeed refusals, and SIMOPS shifts — with independent browser Web Crypto verification and current-user `asUser()` redaction.
+3. **Bespoke One-Line Drawing Interface + Cryptographic Time-Travel Replay:**
+   - Designed around *"the one-line electrical drawing is the interface"*: a `48px` command rail, ~70% drafting viewport with 20 inline IEEE 315 / ISA symbols and selectable Menger proof lanes (`P1..P5`), a 7-step OSHA vertical stepper evidence sheet, and a `56px` unified **Bottom Time Rail** (`Ledger ← NOW → SIMOPS`) that expands into SHA-256 Time-Travel Replay or the 0px-aligned SIMOPS Gantt.
+   - Ships 3 built-in facilities (**Hall 4 AI Data Center**, **Process Unit 200**, **Substation 500**) plus a live CSV/JSON topology editor with layout-safe CAD dragging (`saveNodeLayout` preserves `topologyHash`).
 
-4. **3 Built-In Industry Presets + Custom CSV/JSON Netlist Builder:**
-   - **Hall 4 AI Data Center** (`hall-4`, 24 nodes / 23 edges — 3-hop `TB-1` backfeed vs safe `QB` restore, `185.0 PSI` glycol accumulator `A4`, 3-craft Group Lockbox, SIMOPS repair).
-   - **Process Unit 200** (`process-200`, 20 nodes / 21 edges — `FAILED_OPEN` bypass `BY`, check-valve `CV` reverse leakage, dual `120.0 PSI` steam + `80.0 PSI` hydrocarbon residuals).
-   - **Substation 500** (`microgrid-500`, 22 nodes / 21 edges — 4-hop `800V DC → 480V → 13.8kV` step-up backfeed via `XFMR-1`, `800.0 V` DC-link capacitor `CAP-DC`, non-isolating `PLC-ESTOP` control-circuit trap).
-   - Plus live node/edge editing, 10px CAD drag-to-arrange (preserving `topologyHash`), CSV/JSON import/export, and binding to any real Jira issue.
-
-5. **ZeroEnergy Safety Officer (`rovo:agent` + `rovo:skill`), External MCP (`rovo:mcp`) & Jira Automation (`automation:actionProvider`):**
-   - **8 shared deterministic tools** (`compute-safe-isolation`, `simulate-switch-action`, `evaluate-permit-gate`, `inspect-group-lockbox`, `optimize-simops-schedule`, `stage-isolation-remediation`, `analyze-n1-resilience`, `generate-switching-runbook`) guarantee that native Rovo Chat, external AI clients (Claude Code, Cursor, Codex over OAuth 2.1), and Jira Automation rules (`{{getZeroenergyPermitGate.*}}`, `{{getZeroenergySimulation.*}}`, `{{getZeroenergyIsolation.*}}`, `{{getZeroenergySimopsPlan.*}}`, `{{getZeroenergyResilience.*}}`, `{{getZeroenergyRunbook.*}}`) execute the **exact same formal proofs** as Studio — and can only stage drafts for human review, never remotely actuate switchgear or mutate live locks.
+4. **9 Shared Deterministic Tools Across Rovo, External MCP & Jira Automation:**
+   - `compute-safe-isolation`, `simulate-switch-action`, `evaluate-permit-gate`, `inspect-group-lockbox`, `optimize-simops-schedule`, `stage-isolation-remediation`, `analyze-n1-resilience`, `generate-switching-runbook`, and `inspect-audit-forensics` run the exact same proofs across native **Rovo Safety Officer** (9/9), **External MCP** (9/9 over OAuth 2.1), and **Jira Automation** (7/9 read-only actions returning `{{getZeroenergy*}}` smart values). Staged `SAFE_RESTORATION` drafts are re-verified server-side and execute only on human sign-off in Studio.
 
 > **Honest Regulatory Boundary:** ZeroEnergy is a **digital-twin decision-support and tamper-evident evidence-recording system**. It never remotely actuates physical switchgear/valves, never removes physical personal locks, and never replaces qualified field verification under OSHA 29 CFR 1910.147 / 1910.333 / NFPA 70E.
 
@@ -61,47 +57,45 @@ Existing enterprise ePTW/LOTO suites sit completely disconnected from Jira, and 
 
 ## How we built it
 
-- **100% Native Atlassian Forge (`nodejs24.x` `arm64`, `Runs on Atlassian` Eligible):** Zero external compute, zero external databases, zero external network egress, zero paid `@forge/llm` or Forge Containers, and only **6 minimal OAuth scopes** (`read:jira-user`, `read:jira-work`, `write:jira-work`, `storage:app`, `read:app-data:jira`, `write:app-data:jira`).
-- **Pure TypeScript Physics Engine (`app/src/domain/zeroenergy/`):** Zero platform imports inside the solver layer — enabling strict TypeScript verification, sub-20ms execution, and 97 fast automated unit, service, and integration tests.
-- **Transactional CAS Custom Entities + Content-Addressed Immutable Snapshots (`app/src/storage/safetyStore.ts`):** Uses 4 Forge Custom Entities (`ze-head`, `ze-event`, `ze-command`, `ze-outbox`) for compare-and-swap concurrency, idempotent command replay, and a SHA-256 hash-chained audit ledger, paired with content-addressed KVS snapshot blobs (`ze:site:{id}:manifest:{hash}`) that power **Cryptographic Time-Travel Replay with zero extra storage writes**.
-- **Single Unified Custom UI Bundle Across 7 Jira Surfaces (`app/static/zeroenergy-ui/`):** React 19 + Vite 6 + TypeScript rendering `jira:globalPage`, `jira:projectPage`, `jira:issuePanel`, `jira:issueContext`, `jira:dashboardGadget`, `jira:command`, and `automation:actionProvider` from one CSP-strict bundle (zero inline styles, zero external CDNs) with native Atlassian Design System `--ds-*` tokens in both Light and Dark modes, plus 20 custom IEEE/ISA SVG equipment symbols.
-- **Native Jira Platform Depth:** Indexed `jira:entityProperty` (`com.zeroenergy.permit` with 8 search aliases), **3 native `jira:jqlFunction` modules** (`zeroEnergyBackfeedHazard()`, `zeroEnergyUnverifiedIsolation()`, `zeroEnergySharingLock("TB-1")`), dynamic `jira:issueContext` lozenge status function, and a fast-exit `avi:jira:updated:issue` drift trigger.
-- **Unified Agent + MCP + Automation Surface:** 8 typed `action` modules shared across `rovo:agent` + `rovo:skill` (with domain reference tables), `rovo:mcp` (with compliant `app.rovo` discovery metadata and companion `skills/external-mcp-skill/SKILL.md`), and `automation:actionProvider` (6 read-only actions returning typed `{{getZeroenergy*}}` smart values).
+- **100% Native Atlassian Forge (`nodejs24.x` `arm64`, `Runs on Atlassian` Eligible):** Zero external servers, zero external egress, zero paid `@forge/llm` or Forge Containers, and strictly **6 minimal OAuth scopes**.
+- **Pure TypeScript Physics & Proof Core (`app/src/domain/zeroenergy/`):** Zero Forge imports inside the solver layer — enabling strict TypeScript checks, `<20 ms` execution, browser-side proof re-verification (`mengerProof.ts`, `pureHash.ts`), and **121 automated backend/domain/integration tests**.
+- **CAS Custom Entities + Content-Addressed Immutable Snapshots (`app/src/storage/safetyStore.ts`):** 4 Forge Custom Entities (`ze-head`, `ze-event`, `ze-command`, `ze-outbox`) provide optimistic CAS concurrency, idempotent replay, outbox reconciliation, and a SHA-256 hash-chained audit ledger linked to content-addressed KVS snapshot blobs (`ze:site:{id}:manifest:{hash}`) for zero-write-overhead Time-Travel Replay.
+- **Bespoke Zero-Inline-Style Custom UI (`app/static/zeroenergy-ui/`):** Single React 19 + Vite 6 bundle serving all 7 Jira surfaces with strict CSP hygiene (zero inline `style={{}}`, zero `<style>` tags, zero CDN assets, zero emojis), semantic Dark/Light tokens (`60/60` contrast pairs ≥ `5.57:1`), `<meta name="darkreader-lock" />`, and real-Chrome Playwright verification (`ui-smoke.spec.mjs`) enforcing `≥4 px` conductor clearance, `≥6 px` label clearance, and `0 px` SIMOPS ruler alignment across 8 viewport widths (`1680 → 390`).
+- **Native Jira Platform Depth:** `jira:workflowValidator` (`ze-proof-gate`), indexed `jira:entityProperty` (`com.zeroenergy.permit` with 8 search aliases), 3 native `jira:jqlFunction` modules, dynamic `jira:issueContext` lozenge, ADF receipt comments, and a fast-exit `avi:jira:updated:issue` drift trigger.
 
 ---
 
 ## Challenges we ran into
 
-1. **Modeling Multi-Energy Physics Without False Cross-Conduction or False Negatives:** Dual-carrier equipment like CDU pump `P-201` (480V electrical + 185 PSI glycol) or bidirectional inverters (`800V DC ↔ 480V AC`) cannot be modeled as simple node-to-node graphs without causing electricity to "leak" into glycol pipes. Moving to a typed **port-level graph (`nodeId:portId`)** with explicit `SWITCH` / `CONVERT` / `CHECK` transfers and separate `Gobs` vs `Gproof` expansions solved both cross-carrier fidelity and check-valve conservatism cleanly.
-2. **Preventing Visual Layout Edits from Voiding Active LOTO Proofs:** Early on, any topology save bumped `topologyHash` — which meant simply dragging an icon to tidy a schematic invalidated every verified permit on the site. We solved this by excluding purely visual `node.layout` / `zone.bounds` coordinates from canonical `topologyHash` (via `saveNodeLayout`), while adding an audited `reverifyPermitsForTopology` (`TOPOLOGY_REBASELINED`) command for structural edits that preserves unaffected permits and bumps `isolationEpoch` only when a permit's cut-set or exposed residuals actually change.
-3. **Fail-Closed `asUser()` Redaction in Historical Replay & Async Jira Triggers:** Time-traveling to an earlier snapshot could accidentally expose a Jira ticket that the viewer no longer has permission to see — and async `avi:jira:updated:issue` triggers do not carry interactive `asUser()` context. We enforced live `asUser()` redaction on every historical replay frame (`redactSiteViewForUser`), added explicit `redacted: true` markers so browser Web Crypto verification distinguishes authorized `403` redaction from storage tampering, and refactored the async trigger to update the JQL index and run `asApp()` JQL refresh cleanly while surfacing redacted `activeDriftAlerts` in Studio and Gadget.
-4. **Forge Automation Smart-Value & Strict CSP Discipline:** Ensuring Jira Automation's `{{getZeroenergyPermitGate.*}}` / `{{getZeroenergyResilience.*}}` / `{{getZeroenergyRunbook.*}}` smart values matched `outputContext` declarations in `app/manifest.yml` 1-to-1 — while shipping a zero-inline-style CSP-safe SCADA canvas and client-side printable OSHA Danger Tag / Certificate exports — required rigorous automated verification across manifest, bundle, and SSR smoke tests.
+1. **Multi-Carrier Physics Without False Conduction or False Safety:** Modeling dual-carrier equipment (480V + 185 PSI glycol pump `P-201`; 800V DC ↔ 480V AC inverter `INV-1`) required a port-level graph (`nodeId.portId`) separating live telemetry (`Gobs`) from conservative proof (`Gproof`), plus latching open-bleed blowout and bolted-ground hazards across every intermediate step of multi-action switching sequences.
+2. **Proving Isolation Independently in the Browser Without Trusting the Server's Summary:** Rather than rendering an opaque "Proven" badge, we built a pure-TS **Menger proof-carrying certificate** (`k` eligible-device-disjoint paths bound to the permit's exact credited lock cut and snapshot topology) verified independently via Web Crypto SHA-256 inside the client.
+3. **Fail-Closed `asUser()` Redaction Across Replay, Triggers & Browser Verification:** Historical replay frames and audit forensics must never leak tickets a viewer can no longer read. We enforced live `asUser()` redaction on every replay frame and forensics response, distinguished authorized `403` redaction from storage tampering in browser hash checks, and kept async `avi:jira:updated:issue` triggers strictly on `asApp()` JQL refresh while surfacing redacted drift alarms.
+4. **Drafting-Grade One-Line Legibility Across `1680 px → 390 px` Under Strict CSP:** Preventing overlapping labels, colliding padlocks, or ruler drift across 3 dense 20–24 node facilities without inline styles required a deterministic conductor-aware label placer (`drawingLabels.ts`), adaptive compact pitch (`routing.ts`), server-anchored decay clocks, and automated Chrome pixel-clearance checks (`≥4 px` conductors, `≥6 px` labels, `0 px` Gantt drift).
 
 ---
 
 ## Accomplishments that we're proud of
 
-- **Genuine Specialized-Industry Engineering Depth:** 6 formal graph, combinatorial optimization, contingency, and runbook-verification solvers running deterministically in `<20 ms` natively inside Atlassian Forge with zero external infrastructure.
-- **Zero-Hallucination Safety AI Across 3 Surfaces:** One shared set of **8 deterministic tools** powers the native **Rovo Safety Officer**, **External MCP Server** (`Claude Code` / `Cursor` / `Codex`), and **Jira Automation**, with strict fail-closed handling (`UNKNOWN` / `CANNOT_ISOLATE` / `[Restricted Permit]`).
-- **Cryptographic Time-Travel SCADA Replay:** Turning content-addressed audit snapshots into an interactive, Web-Crypto-verified forensic scrubber right over the live facility schematic — with zero extra KVS write amplification.
-- **Real End-to-End Verification:** 97 automated backend/domain/service/integration tests across 8 suites plus `ui-smoke.spec.mjs` validating CSP hygiene, 7 Jira surfaces, 20 IEEE/ISA symbols, Web Crypto tamper detection, and 9 UI routes across both Light and Dark themes.
-- **Frictionless Judge Experience:** `<8s` 1-click seeding across 3 realistic industry facilities, a built-in 5-drill Guided Judge Tour + 1-click MCP Quick-Connect drawer, and `<4s` clean teardown leaving zero stray Jira issues.
+- **Mathematical Proof Carried Into the UI:** Every isolation plan and permit carries a browser-verified Menger `k`-disjoint-path certificate, exact `k=2` Double-Block-and-Bleed mode, and physics-checked stored-energy decay enforcement (`EVIDENCE_IMPLAUSIBLE`).
+- **One Authoritative Proof Layer Across 4 Surfaces:** Studio, native **Rovo Safety Officer** (9 tools), **External MCP** (9 tools over OAuth 2.1), and **Jira Automation** (7 tools with typed smart values) all call the exact same deterministic Forge functions — plus native Jira `ze-proof-gate` workflow validation with zero extra OAuth scopes.
+- **Bespoke Drafting-Instrument UX:** Built from scratch with zero template feel, verified in real Chrome across 9 routes × 2 themes and 66 equipment IDs × 8 viewport widths (`4.55 px` min conductor clearance, `7.42 px` min label gap, `0 px` SIMOPS drift, `0` console errors, `0` inline styles).
+- **121 Automated Tests + Live Jira Cloud Verification:** End-to-end coverage across domain oracles, concurrency CAS, `403` redaction, outbox reconciliation, ADF receipts, workflow validator expressions, manifest/bundle gates, and Forge `Runs on Atlassian` eligibility.
 
 ---
 
 ## What we learned
 
-- **In safety-critical workflows, LLMs should narrate and orchestrate — never calculate.** Pairing Rovo and MCP with deterministic, fail-closed Forge actions produces responses that cite exact witness paths, padlock counts, and snapshot revisions every single time.
-- **Forge Custom Entities + content-addressed KVS blobs are surprisingly powerful.** Designing around immutable snapshot digests gave us atomic CAS concurrency, idempotent command replay, tamper-evident audit verification, *and* historical Time-Travel Replay out of a single clean storage model.
-- **Building for `Runs on Atlassian` from day one is a feature, not a constraint.** Zero external egress and 6 minimal OAuth scopes dramatically simplify enterprise security review for regulated energy, manufacturing, and data-center operators.
+- **In safety workflows, LLMs should explain and stage — never compute.** Constraining Rovo and MCP to deterministic, fail-closed Forge proofs produces answers grounded in exact witness paths, lock counts, and proof digests every time.
+- **Putting the one-line drawing first eliminates dashboard bloat.** Collapsing tabs, legends, and split panels into one drafting sheet + 7-step vertical OSHA stepper + unified `Ledger ← NOW → SIMOPS` time rail made every complex proof legible at a glance.
+- **Designing for `Runs on Atlassian` from day one pays off immediately.** Zero external egress and 6 minimal scopes keep deployment, security review, and Forge free-tier runtime cost at zero friction.
 
 ---
 
 ## What's next
 
-- **Opt-In Read-Only SCADA/BMS Telemetry Connectors:** Optional IEC 61850 / Modbus / BACnet read-only telemetry bridges for sites wishing to stream live breaker and pressure sensor observations into `Gobs` while keeping `Gproof` human-verified.
-- **DEXPI / AutoCAD P&ID Netlist Ingestion:** Automated graph extraction from industrial P&ID and single-line electrical drawings into ZeroEnergy's JSON/CSV netlist schema.
-- **Multi-Site Portfolio Turnaround Rollups & Enterprise Marketplace Listing:** Cross-facility outage readiness dashboards, recurring turnaround templates, and formal Atlassian Marketplace publication.
+- **Opt-In Read-Only SCADA/BMS Telemetry Bridges:** Optional IEC 61850 / Modbus / BACnet read-only feeds populating `Gobs` while keeping `Gproof` human-verified.
+- **DEXPI / AutoCAD P&ID Netlist Ingestion:** Automated graph extraction from industrial P&ID and single-line drawings into ZeroEnergy's JSON/CSV schema.
+- **Portfolio Turnaround Rollups & Marketplace Release:** Multi-site outage readiness rollups, recurring turnaround templates, and Atlassian Marketplace listing.
 
 ---
 
@@ -113,43 +107,32 @@ Existing enterprise ePTW/LOTO suites sit completely disconnected from Jira, and 
 
 ## Try It Out / Judge Verification Guide
 
-1. **Install via Production Sharing Link** on a Forge-provisioned Jira + Rovo demo site (`forge site provision`).
-2. **Seed in `<8s`:** Open **Apps → ZeroEnergy**, pick any Jira project, choose **Hall 4 AI Data Center** (or **Process Unit 200** / **Substation 500**), and click **Seed Example Facility**.
-3. **Run the Built-In 5 Guided Judge Drills** right from Studio's top tour bar:
-   - *Drill 1:* 3-Hop Backfeed (`Close TB-1` → blocked by 3 locks; proves safe `QB` restore for Rack `R4` + 1-click **Execute Safe Switch**).
-   - *Drill 2:* `185.0 PSI` Trapped Residual (`A4` bleed via `BV4` + `"0.0"` meter verification with NFPA 70E Live-Dead-Live on electrical meters).
-   - *Drill 3:* **N-1 Fault Resilience Heatmap** (`<20 ms` SPOF sweep + `2N`/`N`/`0N` rack SLA badges + Double-Block mitigations).
-   - *Drill 4:* **SIMOPS Turnaround Repair** (`DC-104` Hot Work collision resolved `2 → 0` without moving active work).
-   - *Drill 5:* **Cryptographic SHA-256 Time-Travel Replay** (`#1 → #N` scrubber over live SVG + Web Crypto verification).
-4. **Explore Substation 500 (`microgrid-500`), Real Jira Tickets & JQL:**
-   - Seed **Substation 500** to test the **4-hop cross-carrier step-up backfeed** (`BESS-DC → INV-1 → CB-BESS → XFMR-1 → MV-LINE`), `800.0 V` DC capacitor discharge (`CAP-DC`/`GND-DC`), and `PLC-ESTOP` OSHA `1910.147(b)` rejection.
-   - Click any permit badge (e.g., `DC-102`) to open the real Jira issue and inspect `jira:issuePanel`, the dynamic `jira:issueContext` lozenge, and the **Printable OSHA Danger Tag / Ordered Switching Runbook** modal.
-   - Run native JQL in Jira Issue Search: `issue in zeroEnergyUnverifiedIsolation()` and `issue in zeroEnergySharingLock("TB-1")`.
-5. **Test Native Rovo Safety Officer (`rovo:agent` + `rovo:skill`):**
-   - Open **Rovo Chat → ZeroEnergy Safety Officer** and ask:
-     - *"Simulate closing TB-1 and find a safe way to restore power to Rack R4."*
-     - *"Run an N-1 resilience audit and generate an ordered OSHA switching runbook for P-201."*
-6. **Optional — Test External MCP (`rovo:mcp`):**
-   - Enable **Expose tools to MCP-compatible apps** in **Atlassian Admin → Apps → Sites → `<site>` → Connected apps → ZeroEnergy (`3cb16b03-18e1-4c7d-b278-2c47a0098622`) → Details → Tools**.
-   - Prime `asUser()` consent once via Studio or native Rovo Chat, then connect:
-     ```bash
-     claude mcp add --transport http zeroenergy https://mcp.atlassian.com/forge/3cb16b03-18e1-4c7d-b278-2c47a0098622
-     ```
-7. **Clean Teardown (`<4s`):** Click **Cleanup Example Data** in Studio's header to remove only `[ZeroEnergy Example]` Jira tickets and KVS state cleanly.
+1. **Install via Production Sharing Link** on a Jira + Rovo Cloud site.
+2. **Seed in `<8s`:** Open **Apps → ZeroEnergy**, choose any Jira project, select **Hall 4 · AI Data Center** (or **Process Unit 200** / **Substation 500**), and click **Seed example facility**.
+3. **Verify the Core Flows:**
+   - **What-if (`TB-1` vs `QB`):** Open **What-if** → confirm `TB-1` **BLOCKED** (`UPS-B → TB-1 → BA → P-201`, 3 locked permits) → click **Compare QB route** to view the safe `R4` restoration overlay.
+   - **Menger Proof & Decay Gate (`DC-102`):** In **Live**, open `DC-102 · P-201` → click `P1..P4` proof lanes on the drawing or toggle **2 barriers · DBB** → test `BV4` bleed & `"0.0"` meter proof on `A4` (`185.0 PSI`) → click **Runbook & danger tag** to inspect/download the OSHA Danger Tag SVG and HTML certificate.
+   - **Barriers (N-1 Sweep):** Switch to **Barriers** to inspect single-barrier exposures and `R4` `0N Blackout` status.
+   - **SIMOPS + Lock Holdover:** Click the red collision notch on the **Bottom Time Rail** (or open **SIMOPS**) → inspect `Z-COOL` / `Z-POD` hazard hatch and `QA`/`TB-1` Lock Holdover rows → click **Preview repair** (`2 → 0` conflicts, `11:00–12:00`).
+   - **Time-Travel Replay, Real Jira Issue & JQL:** Scrub the **Ledger** slider (`#1 → #N`) with browser Web Crypto verification; click `DC-102 ↗` to inspect `jira:issuePanel`, `jira:issueContext`, and ADF receipt comment; query `issue in zeroEnergySharingLock("TB-1")` in Jira Search.
+4. **Test Rovo Safety Officer & Optional External MCP:**
+   - Open **Rovo Chat → ZeroEnergy Safety Officer** (or click **Ask Rovo** in Studio) and ask: *"Simulate closing TB-1 and find a safe way to restore power to Rack R4."* or *"Verify the SHA-256 audit chain and list active drift alarms."*
+   - Optional External MCP: enable **ZeroEnergy MCP** in Atlassian Admin → Connected apps, prime consent in Jira once, and run `claude mcp add --transport http zeroenergy https://mcp.atlassian.com/forge/3cb16b03-18e1-4c7d-b278-2c47a0098622`.
+5. **Clean Teardown (`<4s`):** Open **`More → Reset Demo Site`** to remove only `[ZeroEnergy Example]` Jira tickets and Forge KVS state cleanly.
 
 ---
 
 ## 4:30 Demo Video Shot List (Production Storyboard)
 
-Target runtime: **4:25 – 4:30** (comfortably under Codegeist's strict 5:00 judge ceiling; 100% real working product footage on live Jira Cloud).
+Target runtime: **4:25 – 4:30** (under Codegeist's 5:00 ceiling; 100% real working product footage on live Jira Cloud).
 
 | Timecode | Segment | Exact On-Screen Footage & Key Proof Points |
 |---|---|---|
-| **0:00 – 0:28** | **Hook & `<8s` Live Seed** | Open Jira Cloud → **Apps → ZeroEnergy**. Show flat maintenance tickets problem in 1 sentence, select project + **Hall 4 AI Data Center**, click **Seed Example Facility** (`<8s` real-time creation of 4 live Jira permits + 24-node IEEE/ISA SCADA schematic + Group Lockbox + SHA-256 genesis block `#1`). |
-| **0:28 – 1:12** | **3-Hop Backfeed Wave + Group Lockbox + Safe Restoration** | Trigger **Drill 1** (or click `TB-1` → **Simulate Close**). Watch the animated **3-hop crimson backfeed wave** (`UPS-B → TB-1 → BA → P-201`) light up across the schematic with **`BLOCKED` (3 shared personal locks: `DC-101`, `DC-102`, `DC-103`)**. Show the solver's verified safe alternative (`Keep TB-1 LOCKED_OPEN; Close QB → UPS-B → QB → BB → PDB → R4`) and click **Execute Safe Switch** to close `QB` and energize GPU Rack `R4` safely in real time. |
-| **1:12 – 1:48** | **185 PSI Trapped Residual + Real Jira Ticket (`issuePanel` & `issueContext`)** | Select `P-201` / `A4` (`185.0 PSI` pulsing gold residual). Click `DC-102` badge to jump into the **real Jira issue**: show `jira:issueContext` right-rail **`UNVERIFIED`** lozenge and `jira:issuePanel`. Open bleed valve `BV4` (noting Bleed-Under-Pressure guard), record exact `"0.0"` PSI (`MG`) and `"0.0"` V (`ME` with **NFPA 70E Live-Dead-Live**), and watch the Jira sidebar lozenge flip live to **`SHARED LOCK (3)` / `ZERO ENERGY ✓`**. |
-| **1:48 – 2:30** | **Substation 500 (`microgrid-500`): 4-Hop Step-Up Backfeed + `PLC-ESTOP` Trap + N-1 Fault Heatmap** | Switch to **Substation 500**. Simulate closing `CB-BESS` to show the **4-hop cross-carrier step-up backfeed wave** (`BESS-DC 800V DC → INV-1 → CB-BESS → XFMR-1 480V↔13.8kV → MV-LINE`). Highlight `PLC-ESTOP` (`CTRL ONLY` badge rejected by Min-Cut per OSHA `1910.147(b)`). Click **`🛡 N-1 Stress Test`**: watch crimson **`N-1 BREACH`** single-barrier halos, amber **`SPOF BLACKOUT`** rings, and live **`2N` / `N` / `0N`** SLA badges light up across the schematic in `<20 ms`, with concrete Double-Block mitigations. |
-| **2:30 – 3:08** | **SIMOPS Turnaround Repair + Ordered Runbook & Printable OSHA Danger Tag** | Open **Tab 3 (SIMOPS Timeline)**: show spatial-temporal Hot Work collision (`2` conflicts) → click **Repair Schedule** → watch `Collisions: 2 → 0` while `WORK_ACTIVE` permits remain pinned. Open **Runbook & Danger Tag** modal: show per-step intermediate safety proofs (`ISOLATE` + `RESTORE`) and download/preview the **Printable OSHA Danger Tag SVG** (with 16×16 SHA-256 verification matrix). |
-| **3:08 – 3:42** | **Cryptographic Time-Travel SHA-256 SCADA Replay** | Click **`⏱ Replay Timeline`** (or jump from **Tab 5 Audit Ledger**). Scrub `#1 → #N` across the top of the live SCADA SVG: watch padlock counts, `A4` `185 PSI → 0.0 PSI` bleed-down, `QB` safe restoration, and SIMOPS shift animate deterministically with the **Before → After Delta Strip** and independent **Web Crypto SHA-256 Verified ✓** badge on every frame. |
-| **3:42 – 4:14** | **Live Rovo Safety Officer + External MCP + Jira Automation + JQL** | Open **Rovo Chat → ZeroEnergy Safety Officer**: ask *"Simulate closing TB-1 and find a safe way to restore power to Rack R4."* Show Rovo calling `simulate-switch-action` live and citing exact witness path & `snapshotRevision`. Quick-cut (8s) to Studio's **MCP Quick-Connect drawer** (`https://mcp.atlassian.com/forge/3cb16b03-18e1-4c7d-b278-2c47a0098622` + 8 tools), **Jira Automation Rule Builder** (`{{getZeroenergyPermitGate.gateDecision}}` smart values), and native JQL `issue in zeroEnergySharingLock("TB-1")`. |
-| **4:14 – 4:30** | **Honest Regulatory Framing, `Runs on Atlassian` & `<4s` Cleanup** | Show Studio's digital-twin OSHA disclaimer + **Runs on Atlassian** profile (zero external egress, 6 minimal scopes, $0 runtime cost). Click **Cleanup Example Data** (`<4s` clean teardown) and close on the ZeroEnergy title card. |
+| **0:00 – 0:28** | **Hook & `<8s` Seed** | Open Jira Cloud → **Apps → ZeroEnergy**. State the Hall 4 incident in one sentence (`R4` is dark; flat tickets can't see backfeed), choose project + **Hall 4 · AI Data Center**, click **Seed example facility** (`<8s` real-time creation of 4 Jira tickets + bespoke one-line drawing + SHA-256 block `#1`). |
+| **0:28 – 1:12** | **3-Hop Backfeed (`TB-1`) vs Safe `QB` Restoration** | Switch to **What-if**. Show the animated 3-hop crimson witness (`UPS-B → TB-1 → BA → P-201`) **BLOCKED** by 3 shared locks (`DC-101`, `DC-102`, `DC-103`). Click **Compare QB route** to overlay the blue safe restoration path (`UPS-B → QB → BB → PDB → R4`) and restore `R4` safely without touching any padlock. |
+| **1:12 – 1:52** | **Menger Proof Lanes + Decay Gate + Real Jira Ticket** | In **Live**, open `DC-102 · P-201`. Click `P1..P4` proof lanes directly on the drawing (`Optimal · verified in browser`), toggle **2 barriers · DBB**, then jump to the real Jira ticket (`DC-102 ↗`): show `jira:issuePanel`, `jira:issueContext` lozenge, ADF receipt comment, `BV4` bleed + decay gate + exact `"0.0"` proof on `ME`/`MG` unlocking `ZERO_ENERGY_VERIFIED` and `ze-proof-gate`. |
+| **1:52 – 2:32** | **Substation 500 (`microgrid-500`) + N-1 Barriers** | Switch to **Substation 500**. Open **What-if** to show the 4-hop cross-carrier step-up backfeed (`BESS-DC 800 V DC → INV-1 → CB-BESS → XFMR-1 → MV-LINE`), point out `PLC-ESTOP` (`Control only`, rejected per OSHA `1910.147(b)`), and click **Barriers** to inspect N-1 single-barrier breaches and `CRIT-LOAD` `1 feed · Degraded` mitigation (`CB-AUX`). |
+| **2:32 – 3:10** | **SIMOPS + Lock Holdover + OSHA Danger Tag** | Click the red collision notch on the **Bottom Time Rail** to hatch `Z-COOL` / `Z-POD`, expand **SIMOPS** showing 0px-aligned bars and purple `QA`/`TB-1` **Lock Holdover** envelopes, and click **Preview repair** (`2 → 0` conflicts, `11:00–12:00`). Open **Runbook & danger tag** to preview/download the offline **OSHA Danger Tag SVG** and HTML certificate. |
+| **3:10 – 3:42** | **SHA-256 Time-Travel Replay** | Scrub the **Ledger** slider (`#1 → #N`) on the Bottom Time Rail: watch historical lock counts, `A4` `185.0 PSI → 0.0 PSI` discharge, and `QB` restoration replay live on the one-line drawing with independent browser **SHA-256 Verified in browser** confirmation. |
+| **3:42 – 4:14** | **Rovo Safety Officer + External MCP + Automation + JQL** | Click **Ask Rovo** → prompt **ZeroEnergy Safety Officer**: *"Simulate closing TB-1 and find a safe way to restore power to Rack R4."* Show live `simulate-switch-action` output citing witness path & revision. Quick-cut to `More → Connect External MCP` (`9` shared tools), Jira Automation (`{{getZeroenergyPermitGate.gateDecision}}`), and JQL `issue in zeroEnergySharingLock("TB-1")`. |
+| **4:14 – 4:30** | **Honest Boundary, `Runs on Atlassian` & `<4s` Reset** | Highlight the drawing's *"Decision support · No remote actuation"* title block + **Runs on Atlassian** (0 egress, 6 minimal scopes). Click **`More → Reset Demo Site`** (`<4s` clean teardown) and close. |
