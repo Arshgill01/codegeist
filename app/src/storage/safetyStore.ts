@@ -984,13 +984,15 @@ export class SafetyStore {
   async listOutboxRecords(siteId: Id, max = 50): Promise<OutboxListing[]> {
     const commands = ((await this.driver.get<Id[]>(siteCommandsKey(siteId))) ?? []).slice(-Math.max(1, max));
     if (!commands.length) return [];
-    const fetched = await this.batchGetInWaves<OutboxRecord>(
-      commands.map((id) => ({ key: `${siteId}:${id}`, entityName: 'ze-outbox' })),
+    // Individual entityGet calls tolerate commands without an outbox record (e.g. genesis replay frames
+    // #1-#3), whereas real Forge KVS batchGet puts non-existent custom entity keys into failedKeys.
+    const rows = await Promise.all(
+      commands.map(async (commandId) => {
+        const record = await this.driver.entityGet<OutboxRecord>('ze-outbox', `${siteId}:${commandId}`);
+        return record ? ({ commandId, record } as OutboxListing) : undefined;
+      }),
     );
-    return commands.flatMap((commandId) => {
-      const record = fetched.get(`${siteId}:${commandId}`);
-      return record ? [{ commandId, record }] : [];
-    });
+    return rows.filter((row): row is OutboxListing => Boolean(row));
   }
 
   /**
@@ -1009,11 +1011,10 @@ export class SafetyStore {
     const mergedUnverified = new Set<string>();
 
     if (siteIds.length > 0) {
-      const contribs = await this.batchGetInWaves<SiteJqlContribution>(
-        siteIds.map((id) => ({ key: siteJqlKey(id) })),
+      const rows = await Promise.all(
+        siteIds.map((id) => this.driver.get<SiteJqlContribution>(siteJqlKey(id))),
       );
-      for (const id of siteIds) {
-        const contrib = contribs.get(siteJqlKey(id));
+      for (const contrib of rows) {
         if (!contrib) continue;
         for (const [deviceId, issueIds] of Object.entries(contrib.sharingLock ?? {})) {
           let set = mergedSharing.get(deviceId);

@@ -61,7 +61,7 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  const [review,setReview]=useState<{actions:SwitchAction[];draft?:StagedRemediationDraft;stamp:string;recorded:number}>();
  const [previewDraft,setPreviewDraft]=useState<StagedRemediationDraft>();
  const [repair,setRepair]=useState<{plan:SimopsPlan;stamp:string;draft?:StagedRemediationDraft}>();
- const gateSuffix=s.workflowGateStatus?s.workflowGateStatus.attached?' · ze-proof-gate auto-wired':' · drift-alarm fallback':'';
+ const gateSuffix=s.workflowGateStatus?s.workflowGateStatus.attached?' · ze-proof-gate auto-wired':` · drift-alarm fallback (${s.workflowGateStatus.detail.slice(0,90)})`:'';
  const [notice,setNotice]=useState(handoff?.revision!==undefined&&handoff.revision!==s.revision?
   `Command from r${handoff.revision} · checking current r${s.revision}`:created?'Created · '+Object.values(s.permits).map(p=>p.issueKey).join(', ')+gateSuffix:'');
  const [syncNote,setSyncNote]=useState('');
@@ -381,7 +381,7 @@ function Instrument({site,bootstrap:b,onSiteUpdated:update,onRefreshBootstrap:re
  <TimeRail site={replayFrame??site} preview={simopsPreview} {...{ledger,time,change,expanded}} expand={v=>{expand(v);if(v==='schedule'&&!time)void change({minute:start})}}/>
  {modal&&<Dialog title={dialogTitles[modal]} close={()=>{const prev=modal;setModal(undefined);requestAnimationFrame(()=>(prev==='mcp'?mcpBtn.current:more.current)?.focus())}}>
  {modal==='key'?<div className="line-key"><h2>Drawing key</h2><span className="elec">━ Electrical</span><span className="fluid">━ Pressurized</span><span>┄ Inactive</span><span>·· ? Unknown</span><span className="hazard">➝ Hazard witness</span><span className="verified">➝ Safe restoration</span><span className="lock">⟂ Proof cut</span></div>:
- modal==='mcp'?<McpConnect/>:modal==='preferences'?<><h2>Motion / Preferences</h2><label>Motion<select value={motion} onChange={e=>setMotion(e.target.value)}><option value="system">System</option><option value="reduced">Reduced</option></select></label>
+ modal==='mcp'?<McpConnect activeSiteId={siteId} defaultIssueKey={Object.values(s.permits).find(p=>p.phase==='ISOLATION_LOCKED')?.issueKey??Object.values(s.permits)[0]?.issueKey}/>:modal==='preferences'?<><h2>Motion / Preferences</h2><label>Motion<select value={motion} onChange={e=>setMotion(e.target.value)}><option value="system">System</option><option value="reduced">Reduced</option></select></label>
  {!inForgeIframe&&<label>Standalone theme<select defaultValue={document.documentElement.getAttribute('data-color-mode')??'auto'} onChange={e=>document.documentElement.setAttribute('data-color-mode',e.target.value)}><option>auto</option><option>dark</option><option>light</option></select></label>}</>:modal==='reset'?<>
  <h2>Reset {facility(s.topology)}?</h2><p>{Object.keys(s.permits).length} tickets. Delete example issues and unbind other tickets. This cannot be undone.</p>
  <button disabled={busy||readOnly} onClick={async()=>{

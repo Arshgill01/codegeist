@@ -346,7 +346,7 @@ function makeWorkflowAwareFakeJira(config: MockWorkflowConfig) {
                 toStatusReference: 'st-ip',
                 validators: existingValidators,
               },
-              { id: '21', name: 'Complete', type: 'DIRECTED', toStatusReference: 'st-done', validators: [] },
+              { id: '21', name: 'Complete', type: 'DIRECTED', toStatusReference: 'st-done', validators: existingValidators },
             ],
           },
         ],
@@ -473,8 +473,19 @@ test('CP1.2 seedPresetSite auto-wires ze-proof-gate for Jira Admins, detects EXI
 
   assert.equal(adminRes.workflowGateStatus?.attached, true);
   assert.equal(adminRes.workflowGateStatus?.mode, 'AUTO_WIRED');
+
+  // Regression for live Forge KVS Replay -> NOW bug: seed frames #1-#4 create ze-command
+  // entries without ze-outbox records; listOutboxRecords & getSiteState(includeOutbox:true)
+  // must tolerate missing outbox entities instead of throwing on batchGet failedKeys.
+  const outboxRecords = await adminStore.listOutboxRecords(adminRes.site.snapshot.siteId, 50);
+  assert.deepEqual(outboxRecords, []);
+  const liveAfterReplay = await adminService.getSiteState({
+    siteId: adminRes.site.snapshot.siteId,
+    includeOutbox: true,
+  });
+  assert.equal(liveAfterReplay.snapshot.revision, 4);
   assert.equal(adminRes.workflowGateStatus?.workflowName, 'OPS LOTO Workflow');
-  assert.deepEqual(adminRes.workflowGateStatus?.transitionNames, ['Start Work']);
+  assert.deepEqual(adminRes.workflowGateStatus?.transitionNames, ['Start Work', 'Complete']);
   assert.equal(adminMock.getWorkflowUpdateCount(), 1);
   assert.deepEqual(adminRes.site.snapshot.workflowGateStatus, adminRes.workflowGateStatus);
 
@@ -482,17 +493,25 @@ test('CP1.2 seedPresetSite auto-wires ze-proof-gate for Jira Admins, detects EXI
   const reloaded = await adminStore.loadSiteSnapshot(adminRes.site.snapshot.siteId);
   assert.deepEqual(reloaded?.snapshot.workflowGateStatus, adminRes.workflowGateStatus);
 
-  // Verify the validator was attached ONLY onto the In Progress transition ("Start Work"), not Create/Complete
+  // Verify the validator was attached onto In Progress ("Start Work") and Done ("Complete"), NOT Create,
+  // using exact Jira Cloud v3 OpenAPI forge:expression-validator parameters (`key`, `config`, `id`, `disabled`, `tag`).
   const updateBody = adminMock.getLastUpdatedWorkflowBody() as {
-    workflows: Array<{ transitions: Array<{ name: string; validators: Array<{ ruleKey: string; parameters?: Record<string, string> }> }> }>;
+    workflows: Array<Record<string, unknown> & { transitions: Array<{ name: string; validators: Array<{ ruleKey: string; parameters?: Record<string, string> }> }> }>;
   };
+  assert.equal('name' in updateBody.workflows[0], false, 'Read-only workflow.name must be stripped');
+  assert.equal('isEditable' in updateBody.workflows[0], false, 'Read-only workflow.isEditable must be stripped');
   const transitions = updateBody.workflows[0].transitions;
   assert.equal(transitions.find((t) => t.name === 'Create')!.validators.length, 0);
-  assert.equal(transitions.find((t) => t.name === 'Complete')!.validators.length, 0);
-  const startWorkValidators = transitions.find((t) => t.name === 'Start Work')!.validators;
-  assert.equal(startWorkValidators.length, 1);
-  assert.equal(startWorkValidators[0].ruleKey, 'forge:expression-validator');
-  assert.ok(startWorkValidators[0].parameters?.appKey?.includes('ze-proof-gate'));
+  for (const gatedName of ['Start Work', 'Complete']) {
+    const gatedValidators = transitions.find((t) => t.name === gatedName)!.validators;
+    assert.equal(gatedValidators.length, 1);
+    assert.equal(gatedValidators[0].ruleKey, 'forge:expression-validator');
+    assert.ok(gatedValidators[0].parameters?.key?.includes('ze-proof-gate'));
+    assert.equal(gatedValidators[0].parameters?.config, '{}');
+    assert.equal(gatedValidators[0].parameters?.disabled, 'false');
+    assert.equal(gatedValidators[0].parameters?.tag, '');
+    assert.ok((gatedValidators[0].parameters?.id ?? '').length >= 10);
+  }
 
   // 2. Already-wired workflow -> EXISTING (zero unnecessary updates)
   const existingMock = makeWorkflowAwareFakeJira({ mode: 'ALREADY_WIRED' });

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import api, { NeedsAuthenticationError, getAppContext, route } from '@forge/api';
 import type { Route } from '@forge/api';
 import { createJqlSharingLockHandler, jqlBackfeedHazardHandler, jqlUnverifiedIsolationHandler } from '../handlers/jqlFunctions';
@@ -344,6 +345,16 @@ function isZeProofGateValidator(validator: RawWorkflowValidator | undefined | nu
   return haystack.includes(WORKFLOW_VALIDATOR_MODULE_KEY);
 }
 
+function buildForgeValidatorParameters(extensionAri: string): Record<string, string> {
+  return {
+    key: extensionAri,
+    config: '{}',
+    id: randomUUID(),
+    disabled: 'false',
+    tag: '',
+  };
+}
+
 function resolveDefaultProofGateRule(): { ruleKey: string; parameters: Record<string, string> } {
   let appId = DEFAULT_APP_UUID;
   let envId: string | undefined;
@@ -358,12 +369,12 @@ function resolveDefaultProofGateRule(): { ruleKey: string; parameters: Record<st
   } catch {
     // Non-Forge test runtime: fall back to manifest app UUID.
   }
-  const appKey = envId
+  const extensionAri = envId
     ? `ari:cloud:ecosystem::extension/${appId}/${envId}/static/${WORKFLOW_VALIDATOR_MODULE_KEY}`
     : `ari:cloud:ecosystem::extension/${appId}/static/${WORKFLOW_VALIDATOR_MODULE_KEY}`;
   return {
     ruleKey: 'forge:expression-validator',
-    parameters: { appKey },
+    parameters: buildForgeValidatorParameters(extensionAri),
   };
 }
 
@@ -407,14 +418,19 @@ function extractProofGateRuleFromCapabilities(
       name.toLowerCase().includes('zeroenergy zero-energy proof gate');
     if (!matches) continue;
     const resolvedRuleKey = ruleKey || 'forge:expression-validator';
-    const resolvedParams: Record<string, string> = {};
-    if (paramAppKey) resolvedParams.appKey = paramAppKey;
-    else if (paramKey) resolvedParams.key = paramKey;
-    else if (id.includes(WORKFLOW_VALIDATOR_MODULE_KEY)) resolvedParams.appKey = id;
-    else if (resolvedRuleKey === 'forge:expression-validator') {
+    const extensionAri =
+      (paramKey?.includes(WORKFLOW_VALIDATOR_MODULE_KEY) ? paramKey : undefined) ??
+      (id.includes(WORKFLOW_VALIDATOR_MODULE_KEY) ? id : undefined) ??
+      (paramAppKey?.includes(WORKFLOW_VALIDATOR_MODULE_KEY) ? paramAppKey : undefined);
+    if (extensionAri) {
+      return {
+        ruleKey: resolvedRuleKey,
+        parameters: buildForgeValidatorParameters(extensionAri),
+      };
+    }
+    if (resolvedRuleKey === 'forge:expression-validator') {
       return resolveDefaultProofGateRule();
     }
-    return { ruleKey: resolvedRuleKey, parameters: resolvedParams };
   }
   return undefined;
 }
@@ -996,14 +1012,19 @@ export class JiraAdapter {
 
       const topStatuses = Array.isArray(wfPayload.statuses) ? wfPayload.statuses : [];
       const allStatuses = [...topStatuses, ...(Array.isArray(workflow.statuses) ? workflow.statuses : [])];
-      const inProgressRefs = new Set<string>();
+      const gatedStatusRefs = new Set<string>();
       for (const st of allStatuses) {
         const ref = st.statusReference ?? st.id;
         if (!ref) continue;
         const cat = String(st.statusCategory ?? '').toUpperCase();
         const name = String(st.name ?? '');
-        if (cat === 'IN_PROGRESS' || cat === 'INDETERMINATE' || /\bin\s*progress\b/i.test(name)) {
-          inProgressRefs.add(ref);
+        if (
+          cat === 'IN_PROGRESS' ||
+          cat === 'INDETERMINATE' ||
+          cat === 'DONE' ||
+          /\b(in\s*progress|work\s*in\s*progress|done|complete|resolved)\b/i.test(name)
+        ) {
+          gatedStatusRefs.add(ref);
         }
       }
 
@@ -1015,8 +1036,8 @@ export class JiraAdapter {
         const toRef = tr.toStatusReference ?? tr.to?.statusReference;
         const name = String(tr.name ?? '');
         if (
-          (toRef && inProgressRefs.has(toRef)) ||
-          (!/^create$/i.test(name) && /\b(in\s*progress|start\s*(work|progress))\b/i.test(name))
+          (toRef && gatedStatusRefs.has(toRef)) ||
+          (!/^create$/i.test(name) && /\b(in\s*progress|work\s*in\s*progress|start\s*(work|progress)|done|complete|resolve)\b/i.test(name))
         ) {
           targetTransitionIndices.push(i);
         }
@@ -1027,7 +1048,7 @@ export class JiraAdapter {
           attached: false,
           mode: 'FALLBACK_DRIFT_ONLY',
           workflowName: workflow.name,
-          detail: `Workflow "${workflow.name ?? workflow.id ?? 'default'}" has no In Progress transition to gate; DRIFT_DETECTED monitoring remains active.`,
+          detail: `Workflow "${workflow.name ?? workflow.id ?? 'default'}" has no In Progress or Done transition to gate; DRIFT_DETECTED monitoring remains active.`,
         };
       }
 
@@ -1067,20 +1088,46 @@ export class JiraAdapter {
         if (existing.some(isZeProofGateValidator)) return tr;
         return {
           ...tr,
-          validators: [...existing, { ruleKey: ruleSpec.ruleKey, parameters: ruleSpec.parameters }],
+          validators: [
+            ...existing,
+            {
+              ruleKey: ruleSpec.ruleKey,
+              parameters: { ...ruleSpec.parameters, id: randomUUID() },
+            },
+          ],
         };
       });
+
+      // Strip read-only fields (scope, name, isEditable, deprecated) rejected by /rest/api/3/workflows/update.
+      const cleanStatuses = topStatuses.map((s) => ({
+        ...(s.id ? { id: s.id } : {}),
+        name: s.name ?? '',
+        description: typeof s.description === 'string' ? s.description : '',
+        statusCategory: s.statusCategory ?? 'TODO',
+        statusReference: s.statusReference ?? s.id ?? '',
+      }));
+      const cleanWorkflowStatuses = (workflow.statuses ?? []).map((s) => ({
+        statusReference: s.statusReference ?? s.id ?? '',
+        ...(s.layout ? { layout: s.layout } : {}),
+        ...(s.properties ? { properties: s.properties } : {}),
+      }));
+      const cleanWorkflowPayload: Record<string, unknown> = {
+        id: workflow.id,
+        version: workflow.version,
+        ...(typeof workflow.description === 'string' ? { description: workflow.description } : {}),
+        ...(workflow.startPointLayout ? { startPointLayout: workflow.startPointLayout } : {}),
+        ...(workflow.loopedTransitionContainerLayout
+          ? { loopedTransitionContainerLayout: workflow.loopedTransitionContainerLayout }
+          : {}),
+        statuses: cleanWorkflowStatuses,
+        transitions: updatedTransitions,
+      };
 
       const updateRes = await this.request(route`/rest/api/3/workflows/update`, {
         method: 'POST',
         body: {
-          statuses: topStatuses,
-          workflows: [
-            {
-              ...workflow,
-              transitions: updatedTransitions,
-            },
-          ],
+          statuses: cleanStatuses,
+          workflows: [cleanWorkflowPayload],
         },
       });
 
@@ -1094,11 +1141,12 @@ export class JiraAdapter {
         };
       }
 
+      const errSnippet = (await updateRes.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 160);
       return {
         attached: false,
         mode: 'FALLBACK_DRIFT_ONLY',
         workflowName: workflow.name,
-        detail: `Workflow update declined (${updateRes.status}) on "${workflow.name ?? opts.projectKey}"; DRIFT_DETECTED monitoring remains active.`,
+        detail: `Workflow update declined (${updateRes.status}${errSnippet ? `: ${errSnippet}` : ''}) on "${workflow.name ?? opts.projectKey}"; DRIFT_DETECTED monitoring remains active.`,
       };
     } catch (err) {
       if (isForgeAuthChallenge(err)) throw err;

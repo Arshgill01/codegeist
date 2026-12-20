@@ -33,8 +33,9 @@ export const ZEROENERGY_MCP_TOOLS: readonly McpToolDescriptor[] = [
       siteId: 'hall-4',
       restoreTargetNodeId: 'R4',
       stepsJson: JSON.stringify([
-        { deviceId: 'TB-1', desiredPosition: 'CLOSED' },
         { deviceId: 'BV4', desiredPosition: 'OPEN' },
+        { deviceId: 'TB-1', desiredPosition: 'CLOSED' },
+        { deviceId: 'VR', desiredPosition: 'OPEN' },
       ]),
     },
   },
@@ -102,7 +103,19 @@ const TESTABLE_TOOLS = ZEROENERGY_MCP_TOOLS.filter((t) => t.verb === 'GET');
 
 type ClientTab = 'claude' | 'cursor' | 'inspector';
 
-export function McpConnect() {
+export function McpConnect({
+  activeSiteId,
+  defaultIssueKey,
+}: {
+  activeSiteId?: string;
+  defaultIssueKey?: string;
+} = {}) {
+  const buildSampleInputs = (toolKey: string): Record<string, unknown> => {
+    const base = { ...(TESTABLE_TOOLS.find((t) => t.key === toolKey)?.sampleInputs ?? {}) };
+    if (activeSiteId && 'siteId' in base) base.siteId = activeSiteId;
+    if (defaultIssueKey && 'issueKey' in base) base.issueKey = defaultIssueKey;
+    return base;
+  };
   const [clientTab, setClientTab] = useState<ClientTab>('claude');
   const [copiedNote, setCopiedNote] = useState<string>('');
   const [consentStatus, setConsentStatus] = useState<string>('');
@@ -110,11 +123,7 @@ export function McpConnect() {
 
   const [selectedToolKey, setSelectedToolKey] = useState<string>('audit-proposed-mop-sequence');
   const [payloadText, setPayloadText] = useState<string>(() =>
-    JSON.stringify(
-      ZEROENERGY_MCP_TOOLS.find((t) => t.key === 'audit-proposed-mop-sequence')?.sampleInputs ?? {},
-      null,
-      2,
-    ),
+    JSON.stringify(buildSampleInputs('audit-proposed-mop-sequence'), null, 2),
   );
   const [testing, setTesting] = useState<boolean>(false);
   const [testOutput, setTestOutput] = useState<string>('');
@@ -155,8 +164,7 @@ export function McpConnect() {
 
   const handleSelectTool = (nextKey: string) => {
     setSelectedToolKey(nextKey);
-    const desc = TESTABLE_TOOLS.find((t) => t.key === nextKey);
-    setPayloadText(JSON.stringify(desc?.sampleInputs ?? {}, null, 2));
+    setPayloadText(JSON.stringify(buildSampleInputs(nextKey), null, 2));
     setTestOutput('');
   };
 
